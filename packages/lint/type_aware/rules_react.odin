@@ -29,6 +29,9 @@ import ct "mimir_check:types"
 @(private = "file")
 MAX_REACT_TYPE_WALK_DEPTH :: 12
 
+@(private = "file")
+MAX_REACT_EXPR_WALK_DEPTH :: 256
+
 @(private = "package")
 _check_react_leaked_cond_children :: proc(ctx: ^_Lint_Ctx, children: []ast.Jsx_Child) {
 	for &child in children {
@@ -39,62 +42,120 @@ _check_react_leaked_cond_children :: proc(ctx: ^_Lint_Ctx, children: []ast.Jsx_C
 	}
 }
 
+// Unwrap outer parentheses and, when `unwrap_ts_wrappers` is true (descending into a JSX child
+// container expression rather than evaluating the LHS operand of `&&`), also unwrap TS type
+// assertion / satisfies / non-null wrappers such as `{(count && <Badge />) as any}` or
+// `{(count && <Badge />)!}`.
+@(private = "file", require_results)
+_unwrap_react_cond_expr :: proc "contextless" (e: ast.Expr, unwrap_ts_wrappers: bool) -> ast.Expr {
+	cur := e
+	for cur != nil {
+		#partial switch n in cur {
+		case ^ast.Paren_Expr:
+			if n == nil {
+				return nil
+			}
+			cur = n.expression
+		case ^ast.Ts_As_Expr:
+			if !unwrap_ts_wrappers || n == nil {
+				return cur
+			}
+			cur = n.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if !unwrap_ts_wrappers || n == nil {
+				return cur
+			}
+			cur = n.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if !unwrap_ts_wrappers || n == nil {
+				return cur
+			}
+			cur = n.expression
+		case ^ast.Ts_Type_Assertion:
+			if !unwrap_ts_wrappers || n == nil {
+				return cur
+			}
+			cur = n.expression
+		case:
+			return cur
+		}
+	}
+	return nil
+}
+
 @(private = "file")
-_check_react_leaked_cond_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, is_lhs_of_and: bool) {
-	if raw_expr == nil {
-		return
-	}
-	inner := ast.expr_without_parens(raw_expr)
-	if inner == nil {
-		return
-	}
-
-	#partial switch e in inner {
-	case ^ast.Logical_Expr:
-		if e == nil {
-			return
-		}
-		if e.op == .And {
-			// In a chain `a && b && <JSX />`, every operand before the final RHS
-			// short-circuits directly into the JSX child container if falsy.
-			_check_react_leaked_cond_expr(ctx, e.left, is_lhs_of_and = true)
-			_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = is_lhs_of_and)
-			return
-		}
-		if !is_lhs_of_and && e.op == .Or {
-			// In `{fallback || (count && <Badge />)}`, a falsy numeric LHS falls through to RHS,
-			// so only the right branch can short-circuit to a falsy numeric value via `&&`.
-			_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = false)
-			return
-		}
-		if !is_lhs_of_and && e.op == .Coalesce {
-			// In `{(count && <Badge />) ?? <Fallback />}` or `{val ?? (count && <Badge />)}`,
-			// `0 ?? <Fallback />` evaluates to `0` (not nullish!) and leaks `"0"` into the DOM,
-			// so BOTH left and right branches must be checked.
-			_check_react_leaked_cond_expr(ctx, e.left, is_lhs_of_and = false)
-			_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = false)
-			return
-		}
-
-	case ^ast.Conditional_Expr:
-		if !is_lhs_of_and && e != nil {
-			// In `{show ? (count && <Badge />) : null}`, both branches flow directly into JSX.
-			_check_react_leaked_cond_expr(ctx, e.consequent, is_lhs_of_and = false)
-			_check_react_leaked_cond_expr(ctx, e.alternate, is_lhs_of_and = false)
-			return
-		}
-	}
-
-	if !is_lhs_of_and {
+_check_react_leaked_cond_expr :: proc(
+	ctx: ^_Lint_Ctx,
+	raw_expr: ast.Expr,
+	is_lhs_of_and: bool,
+	depth: int = 0,
+) {
+	if raw_expr == nil || depth >= MAX_REACT_EXPR_WALK_DEPTH {
 		return
 	}
 
-	tid := query_expr_type(ctx.chk, ctx.file_id, inner)
-	if !_type_can_leak_numeric(&ctx.chk.store, ctx.chk, tid) {
+	cur_raw := raw_expr
+	cur_is_lhs := is_lhs_of_and
+
+	// Peel left-leaning logical chains (`&&`, `??`) and tail branches (`||`, ternary alternate)
+	// iteratively so arbitrarily deep chains (e.g., 30k+ `a && a && ... && <span />`) execute
+	// in O(1) C stack space without risking stack overflow.
+	for cur_raw != nil {
+		inner := _unwrap_react_cond_expr(cur_raw, unwrap_ts_wrappers = !cur_is_lhs)
+		if inner == nil {
+			return
+		}
+
+		#partial switch e in inner {
+		case ^ast.Logical_Expr:
+			if e == nil {
+				return
+			}
+			if e.op == .And {
+				// In a chain `a && b && <JSX />`, every operand before the final RHS
+				// short-circuits directly into the JSX child container if falsy.
+				// Recurse on `e.right` (depth-bounded) and iterate down the left spine.
+				_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = cur_is_lhs, depth = depth + 1)
+				cur_raw = e.left
+				cur_is_lhs = true
+				continue
+			}
+			if !cur_is_lhs && e.op == .Or {
+				// In `{fallback || (count && <Badge />)}`, a falsy numeric LHS falls through to RHS,
+				// so only the right branch can short-circuit to a falsy numeric value via `&&`.
+				cur_raw = e.right
+				continue
+			}
+			if !cur_is_lhs && e.op == .Coalesce {
+				// In `{(count && <Badge />) ?? <Fallback />}` or `{val ?? (count && <Badge />)}`,
+				// `0 ?? <Fallback />` evaluates to `0` (not nullish!) and leaks `"0"` into the DOM,
+				// so BOTH left and right branches must be checked.
+				_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = false, depth = depth + 1)
+				cur_raw = e.left
+				continue
+			}
+
+		case ^ast.Conditional_Expr:
+			if !cur_is_lhs && e != nil {
+				// In `{show ? (count && <Badge />) : null}`, both branches flow directly into JSX.
+				_check_react_leaked_cond_expr(ctx, e.consequent, is_lhs_of_and = false, depth = depth + 1)
+				cur_raw = e.alternate
+				continue
+			}
+		}
+
+		if !cur_is_lhs {
+			return
+		}
+
+		tid := query_expr_type(ctx.chk, ctx.file_id, inner)
+		if !_type_can_leak_numeric(&ctx.chk.store, ctx.chk, tid) {
+			return
+		}
+
+		_emit_react_leaked_cond_diag(ctx, cur_raw, inner)
 		return
 	}
-
-	_emit_react_leaked_cond_diag(ctx, raw_expr, inner)
 }
 
 // Return true iff `tid` can evaluate at runtime to `0`, `-0`, `NaN`, or `0n`.

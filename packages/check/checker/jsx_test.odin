@@ -697,3 +697,131 @@ test_jsx_fragments_cfa_flags_and_import_source :: proc(t: ^testing.T) {
 		_jsx_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_jsx_generic_spread_attributes :: proc(t: ^testing.T) {
+	// 1. Generic HOC with `ComponentType<P>` (union of FunctionComponent | ComponentClass) and `<Comp {...props} />`.
+	{
+		res := _check_tsx(`
+			type ReactElement = JSX.Element;
+			interface ComponentClass<P = {}> {
+				new (props: P): { props: P; render(): ReactElement | null };
+			}
+			interface FunctionComponent<P = {}> {
+				(props: P): ReactElement | null;
+			}
+			type ComponentType<P = {}> = ComponentClass<P> | FunctionComponent<P>;
+
+			export function WithTracing<P extends object>(
+				Comp: ComponentType<P>,
+			): (props: P) => ReactElement {
+				function Traced(props: P): ReactElement {
+					return <Comp {...props} />;
+				}
+				return Traced;
+			}
+
+			export function WithKey<P extends object>(
+				Comp: FunctionComponent<P>,
+			): (props: P) => ReactElement {
+				return (props: P) => <Comp {...props} key="traced" />;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_jsx_expect_ok(t, &res)
+	}
+
+	// 2. Mixed generic spread + explicit attributes (`<Comp {...props} extra={1} />`) and constrained `P extends BaseProps`.
+	{
+		res := _check_tsx(`
+			type ReactElement = JSX.Element;
+			type ComponentType<P = {}> = (props: P) => ReactElement;
+
+			interface BaseProps {
+				id: string;
+				disabled?: boolean;
+			}
+
+			export function WithExtra<P extends object>(
+				Comp: ComponentType<P & { extra: number }>,
+			): (props: P) => ReactElement {
+				return (props: P) => <Comp {...props} extra={1} />;
+			}
+
+			export function WithBase<P extends BaseProps>(
+				Comp: ComponentType<P>,
+				BaseComp: ComponentType<BaseProps>,
+			): (props: P) => ReactElement {
+				return (props: P) => {
+					const a = <Comp {...props} />;
+					const b = <BaseComp {...props} />;
+					const c = <BaseComp {...props} disabled />;
+					void a;
+					void b;
+					return c;
+				};
+			}
+
+			interface BtnProps {
+				title: string;
+				disabled?: boolean;
+			}
+			function Btn(p: BtnProps) {
+				return <input disabled={p.disabled} value={p.title} />;
+			}
+			export function RenderBtn(p: { title: string; disabled: string }) {
+				return <Btn {...p} disabled />;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_jsx_expect_ok(t, &res)
+	}
+
+	// 3. Negative: unrelated generic type parameter `Q` spread into `ComponentType<P>` MUST emit T3131.
+	{
+		res := _check_tsx(`
+			type ComponentType<P = {}> = (props: P) => JSX.Element;
+
+			export function BadForward<P extends object, Q extends object>(
+				Comp: ComponentType<P>,
+				badProps: Q,
+			): JSX.Element {
+				return <Comp {...badProps} />;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_jsx_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 4. Negative: constrained generic `P extends { id: number }` into `ComponentType<{ id: string }>` MUST emit T3131.
+	{
+		res := _check_tsx(`
+			type ComponentType<P = {}> = (props: P) => JSX.Element;
+
+			export function BadConstrained<P extends { id: number }>(
+				Comp: ComponentType<{ id: string }>,
+				props: P,
+			): JSX.Element {
+				return <Comp {...props} />;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_jsx_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 5. Negative: missing extra prop when spreading `P` into `ComponentType<P & { extra: number }>` MUST emit T3131.
+	{
+		res := _check_tsx(`
+			type ComponentType<P = {}> = (props: P) => JSX.Element;
+
+			export function MissingExtra<P extends object>(
+				Comp: ComponentType<P & { extra: number }>,
+				props: P,
+			): JSX.Element {
+				return <Comp {...props} />;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_jsx_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}

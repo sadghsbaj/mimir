@@ -926,7 +926,7 @@ _is_empty_spread_member :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 
 // Collapse `{ ...(cond && { a: 1 }) }` (`false | { a: 1 }`) or `{ ...maybeObj }` (`Obj | undefined | null | {}`)
 // into a single optional spread without creating a union blowup (`tsgo` `tryMergeUnionOfObjectTypeAndEmptyObject`).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _try_collapse_nullable_union_spread :: proc(
 	c: ^Checker,
 	union_t: ct.Type_Id,
@@ -968,7 +968,7 @@ _try_collapse_nullable_union_spread :: proc(
 	return non_empty, saw_empty, true
 }
 
-@(private = "file")
+@(private = "package")
 _merge_optional_spread_props :: proc(
 	c: ^Checker,
 	mark: Member_Builder_Mark,
@@ -1146,7 +1146,7 @@ _merge_intersection_spread_props :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _flush_object_spread_chunk :: proc(
 	c: ^Checker,
 	mark: Member_Builder_Mark,
@@ -1184,7 +1184,7 @@ _flush_object_spread_chunk :: proc(
 
 // Left-fold object spread combining `left` and `right`, distributing over unions
 // (mirroring `tsgo`'s `getSpreadType` with a cross-product guard to prevent blowup).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _spread_combine_types :: proc(
 	c: ^Checker,
 	left, right: ct.Type_Id,
@@ -2491,7 +2491,7 @@ _widen_for_mutable_prop :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
 	return w
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_valid_spread_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
 	if id == ct.TYPE_NONE || depth >= 8 {
 		return false

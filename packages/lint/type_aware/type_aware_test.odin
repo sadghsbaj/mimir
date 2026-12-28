@@ -3951,3 +3951,142 @@ export function CoalesceCases(count: number, maybe: number | null) {
 	testing.expect(t, strings.contains(fixed, "{(Boolean(count) && <Badge />) ?? <Fallback />}"))
 	testing.expect(t, strings.contains(fixed, "{maybe ?? (Boolean(count) && <Badge />)}"))
 }
+
+@(test)
+test_react_no_leaked_cond_deep_logical_chain_no_crash :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.React_No_Leaked_Conditional_Rendering)
+
+	// Deep 2,000-chained left-associative `a && a && ... && <span />` must NEVER stack-overflow.
+	// Place a leaking `count` at the very start (deepest left leaf) to also verify iterative spine peeling.
+	b: strings.Builder
+	strings.builder_init(&b, 0, 16384, alloc)
+	defer strings.builder_destroy(&b)
+	strings.write_string(&b, "export function Deep(a: boolean, count: number) {\n\treturn <div>{count")
+	for _ in 0 ..< 2000 {
+		strings.write_string(&b, " && a")
+	}
+	strings.write_string(&b, " && <span />}</div>;\n}\n")
+
+	bag := _lint_tsx(strings.to_string(b), &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 1)
+}
+
+@(test)
+test_react_no_leaked_cond_framework_gating :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules_only := _only_rule(.React_No_Leaked_Conditional_Rendering)
+	rules_default := lint_core.default_rule_config()
+
+	// 1. SolidJS `.tsx` -> 0 X14811 diagnostics (both rule-only and default rule sets).
+	solid_src := `
+import { createSignal } from "solid-js";
+export function Counter() {
+	const [count] = createSignal(0);
+	const n: number = count();
+	return <div>{n && <span />}</div>;
+}
+`
+	solid_bag1 := _lint_tsx(solid_src, &rules_only, alloc)
+	defer diag.bag_destroy(&solid_bag1)
+	testing.expect_value(t, _count_code(&solid_bag1, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+
+	solid_bag2 := _lint_tsx(solid_src, &rules_default, alloc)
+	defer diag.bag_destroy(&solid_bag2)
+	testing.expect_value(t, _count_code(&solid_bag2, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+
+	// 2. SolidJS `import = require("solid-js")` external module reference -> 0 X14811 diagnostics.
+	solid_eq_src := `
+import Solid = require("solid-js");
+export function Counter(count: number) {
+	void Solid;
+	return <div>{count && <span />}</div>;
+}
+`
+	solid_eq_bag := _lint_tsx(solid_eq_src, &rules_only, alloc)
+	defer diag.bag_destroy(&solid_eq_bag)
+	testing.expect_value(t, _count_code(&solid_eq_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+
+	// 3. Vue JSX `.tsx` -> 0 X14811 diagnostics (both rule-only and default rule sets).
+	vue_src := `
+import { defineComponent, ref } from "vue";
+export const Counter = defineComponent(() => {
+	const count = ref(0);
+	const n: number = count.value;
+	return () => <div>{n && <span />}</div>;
+});
+`
+	vue_bag1 := _lint_tsx(vue_src, &rules_only, alloc)
+	defer diag.bag_destroy(&vue_bag1)
+	testing.expect_value(t, _count_code(&vue_bag1, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+
+	vue_bag2 := _lint_tsx(vue_src, &rules_default, alloc)
+	defer diag.bag_destroy(&vue_bag2)
+	testing.expect_value(t, _count_code(&vue_bag2, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+
+	// 4. File importing BOTH "react" and another helper (even a non-React framework helper) MUST still check normally.
+	mixed_src := `
+import { useState } from "react";
+import { createRouter } from "vue-router";
+declare function Badge(): any;
+export function Mixed(count: number) {
+	void useState;
+	void createRouter;
+	return <div>{count && <Badge />}</div>;
+}
+`
+	mixed_bag := _lint_tsx(mixed_src, &rules_only, alloc)
+	defer diag.bag_destroy(&mixed_bag)
+	testing.expect_value(t, _count_code(&mixed_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 1)
+}
+
+@(test)
+test_react_no_leaked_cond_ts_wrapper_unwrapping :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.React_No_Leaked_Conditional_Rendering)
+
+	// Outer TS assertion / non-null / satisfies wrappers around `&&` MUST be unwrapped and caught.
+	bad_src := `
+declare function Badge(): any;
+export function WrappedBad(count: number, flag: boolean) {
+	return (
+		<div>
+			{(count && <Badge />) as any}
+			{(count && <Badge />)!}
+			{(count && <Badge />) satisfies any}
+			{((count && <Badge />)! as any)}
+			{flag && ((count && <Badge />) as any)}
+		</div>
+	);
+}
+`
+	bad_bag := _lint_tsx(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bad_bag)
+	testing.expect_value(t, _count_code(&bad_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 5)
+
+	fixed, changed := _apply_fixes(bad_src, &bad_bag, .Include_Suggestions, alloc)
+	defer if changed {
+		delete(fixed, alloc)
+	}
+	testing.expect(t, changed)
+	testing.expect(t, strings.contains(fixed, "{(Boolean(count) && <Badge />) as any}"))
+	testing.expect(t, strings.contains(fixed, "{(Boolean(count) && <Badge />)!}"))
+	testing.expect(t, strings.contains(fixed, "{(Boolean(count) && <Badge />) satisfies any}"))
+
+	// LHS-level TS assertion (e.g. `(count as unknown as boolean) && <Badge />`) MUST NOT be unwrapped -> 0 FP!
+	safe_src := `
+declare function Badge(): any;
+export function WrappedSafe(count: number) {
+	return (
+		<div>
+			{(count as unknown as boolean) && <Badge />}
+			{((count as unknown) as boolean) && <Badge />}
+		</div>
+	);
+}
+`
+	safe_bag := _lint_tsx(safe_src, &rules, alloc)
+	defer diag.bag_destroy(&safe_bag)
+	testing.expect_value(t, _count_code(&safe_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+}

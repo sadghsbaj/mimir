@@ -1288,3 +1288,456 @@ export function Comp({ reactiveMethodKey, reactivePropKey, reactiveAccKey }: { r
 	defer diag.bag_destroy(&bag_good)
 	testing.expect_value(t, _count_code(&bag_good, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 0)
 }
+
+// ============================================================================
+// 10. V2 Audit Regression Tests (Fixes 1..8)
+// ============================================================================
+
+@(test)
+test_v2_fix1_deep_expression_chains_no_stack_overflow :: proc(t: ^testing.T) {
+	// 2,000-chained `&&` and 2,000-chained `+` inside JSX, iterator key, and useEffect
+	// MUST complete cleanly with zero stack overflow (including under ASan).
+	b := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&b)
+
+	strings.write_string(&b, `import { useEffect } from "react";` + "\n")
+	strings.write_string(&b, "export function DeepChains({ flag, items }: { flag: boolean; items: string[] }) {\n")
+	strings.write_string(&b, "\tconst logic = ")
+	for i in 0 ..< 2000 {
+		if i > 0 {
+			strings.write_string(&b, " && ")
+		}
+		strings.write_string(&b, "flag")
+	}
+	strings.write_string(&b, ";\n\tconst sum = ")
+	for i in 0 ..< 2000 {
+		if i > 0 {
+			strings.write_string(&b, " + ")
+		}
+		strings.write_string(&b, `"a"`)
+	}
+	strings.write_string(&b, ";\n\tuseEffect(() => {\n\t\tconst x = ")
+	for i in 0 ..< 2000 {
+		if i > 0 {
+			strings.write_string(&b, " && ")
+		}
+		strings.write_string(&b, "flag")
+	}
+	strings.write_string(&b, ";\n\t\tvoid x;\n\t}, [flag]);\n")
+	strings.write_string(&b, "\treturn <div>{logic}{sum}{items.map((it, idx) => <span key={")
+	for i in 0 ..< 2000 {
+		if i > 0 {
+			strings.write_string(&b, " + ")
+		}
+		strings.write_string(&b, `"k"`)
+	}
+	strings.write_string(&b, " + idx}>{it}</span>)}</div>;\n}\n")
+
+	bag := _lint_tsx(t, strings.to_string(b))
+	defer diag.bag_destroy(&bag)
+	// Primary assertion: completed cleanly without SIGSEGV/stack overflow and zero leaks.
+	testing.expect(t, !bag.truncated)
+}
+
+@(test)
+test_v2_fix2_named_fn_expr_assigned_to_lowercase_var :: proc(t: ^testing.T) {
+	cfg_hooks := _only_rule_cfg(.React_Rules_Of_Hooks)
+	cfg_nested := _only_rule_cfg(.React_No_Nested_Component_Definitions)
+
+	top_src := `
+import { useState } from "react";
+
+const topRef = function TopNamedComp() {
+	const [a] = useState(0);
+	return <div>{a}</div>;
+};
+
+const hookRef = function useNamedHook() {
+	const [a] = useState(0);
+	return a;
+};
+
+export { topRef, hookRef };
+`
+	bag_top := _lint_tsx(t, top_src, &cfg_hooks)
+	defer diag.bag_destroy(&bag_top)
+	testing.expect_value(t, _count_code(&bag_top, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 0)
+
+	nested_src := `
+export function Parent() {
+	const y = function InnerComp() {
+		return <div />;
+	};
+	const x = function Helper() {
+		return 42;
+	};
+	void x;
+	return <div>{y()}</div>;
+}
+
+export function useDialog() {
+	const y = function DialogInner() {
+		return <span />;
+	};
+	return y;
+}
+`
+	bag_nested := _lint_tsx(t, nested_src, &cfg_nested)
+	defer diag.bag_destroy(&bag_nested)
+	testing.expect_value(t, _count_code(&bag_nested, lint_core.DIAG_X_LINT_REACT_NO_NESTED_COMPONENT_DEFINITIONS), 2)
+}
+
+@(test)
+test_v2_fix3_fn_body_is_component_local_jsx_and_factories :: proc(t: ^testing.T) {
+	cfg_hooks := _only_rule_cfg(.React_Rules_Of_Hooks)
+	cfg_nested := _only_rule_cfg(.React_No_Nested_Component_Definitions)
+
+	// Components building JSX in locals or returning createPortal/cloneElement/createElement MUST be recognized as components.
+	valid_comps := `
+import React, { useState, createElement, cloneElement } from "react";
+import ReactDOM, { createPortal } from "react-dom";
+
+export function LocalJsxComp() {
+	const [a] = useState(0);
+	const content = <div>{a}</div>;
+	return content;
+}
+
+export function DirectPortal({ children }: any) {
+	const [ok] = useState(true);
+	return createPortal(ok ? children : null, document.body);
+}
+
+export function MemberPortal({ children }: any) {
+	const [ok] = useState(true);
+	return ReactDOM.createPortal(ok ? children : null, document.body);
+}
+
+export function DirectClone({ el }: any) {
+	const [id] = useState("1");
+	return cloneElement(el, { id });
+}
+
+export function MemberClone({ el }: any) {
+	const [id] = useState("1");
+	return React.cloneElement(el, { id });
+}
+
+export function DirectCreateEl() {
+	const [n] = useState(1);
+	return createElement("div", null, n);
+}
+`
+	bag_ok := _lint_tsx(t, valid_comps, &cfg_hooks)
+	defer diag.bag_destroy(&bag_ok)
+	testing.expect_value(t, _count_code(&bag_ok, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 0)
+
+	// HOC returning inner component stays non-component (no FP on inner Logged definition);
+	// document.createElement helper stays non-component (no FP even if nested inside a component);
+	// nested LocalBuilder / PortalBuilder DO trigger X14804.
+	hoc_and_nested := `
+import { createPortal } from "react-dom";
+
+export function WithLogger(Comp: any) {
+	const Logged = (p: any) => <Comp {...p} />;
+	return Logged;
+}
+
+export function Outer({ children }: any) {
+	function BuildDom() {
+		const el = document.createElement("div");
+		return el;
+	}
+	function VoidWithJsx() {
+		const x = <span />;
+		void x;
+		return;
+	}
+	function NestedLocalJsx() {
+		const content = <div>hi</div>;
+		return content;
+	}
+	function NestedPortal() {
+		return createPortal(children, document.body);
+	}
+	void BuildDom;
+	void VoidWithJsx;
+	return <div><NestedLocalJsx /><NestedPortal /></div>;
+}
+`
+	bag_nested := _lint_tsx(t, hoc_and_nested, &cfg_nested)
+	defer diag.bag_destroy(&bag_nested)
+	testing.expect_value(t, _count_code(&bag_nested, lint_core.DIAG_X_LINT_REACT_NO_NESTED_COMPONENT_DEFINITIONS), 2)
+}
+
+@(test)
+test_v2_fix4_try_catch_caught_throw_not_early_exit :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_Rules_Of_Hooks)
+
+	// Caught throw inside try-catch must NOT poison seen_early_exit -> 0 FP.
+	ok_src := `
+import { useState } from "react";
+
+export function CaughtThrow({ a }: { a: boolean }) {
+	let msg = "ok";
+	try {
+		if (a) throw new Error("boom");
+	} catch {
+		msg = "fallback";
+	}
+	const [x] = useState(msg);
+	return <div>{x}</div>;
+}
+`
+	bag_ok := _lint_tsx(t, ok_src, &cfg)
+	defer diag.bag_destroy(&bag_ok)
+	testing.expect_value(t, _count_code(&bag_ok, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 0)
+
+	// Return in catch, return in try, rethrow in catch, and uncaught throw in try-finally MUST still fire X14801.
+	bad_src := `
+import { useState } from "react";
+
+export function ReturnInCatch({ foo }: { foo: () => void }) {
+	try {
+		foo();
+	} catch {
+		return null;
+	}
+	const [x] = useState(0);
+	return <div>{x}</div>;
+}
+
+export function ReturnInTry({ a }: { a: boolean }) {
+	try {
+		if (a) return null;
+	} catch {
+		// ignored
+	}
+	const [x] = useState(0);
+	return <div>{x}</div>;
+}
+
+export function RethrowInCatch({ foo }: { foo: () => void }) {
+	try {
+		foo();
+	} catch (e) {
+		throw e;
+	}
+	const [x] = useState(0);
+	return <div>{x}</div>;
+}
+
+export function UncaughtThrowTryFinally({ a }: { a: boolean }) {
+	try {
+		if (a) throw new Error("uncaught");
+	} finally {
+		// no catch
+	}
+	const [x] = useState(0);
+	return <div>{x}</div>;
+}
+`
+	bag_bad := _lint_tsx(t, bad_src, &cfg)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 4)
+}
+
+@(test)
+test_v2_fix5_logical_assignment_branch_depth :: proc(t: ^testing.T) {
+	cfg_hooks := _only_rule_cfg(.React_Rules_Of_Hooks)
+	cfg_set := _only_rule_cfg(.React_No_Set_State_In_Render)
+
+	hooks_src := `
+import { useState, useRef } from "react";
+
+export function BadShortCircuitHooks() {
+	let a: any = null;
+	let b: any = true;
+	let c: any = false;
+	const ref = useRef<any>(null);
+	a ??= useState(0);
+	b &&= useState(1);
+	c ||= useState(2);
+	ref.current ??= useState(3);
+	return <div>{String(a)}{String(b)}{String(c)}</div>;
+}
+`
+	bag_hooks := _lint_tsx(t, hooks_src, &cfg_hooks)
+	defer diag.bag_destroy(&bag_hooks)
+	testing.expect_value(t, _count_code(&bag_hooks, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 4)
+
+	set_src := `
+import { useState } from "react";
+
+export function ConditionalAssignSetState({ cond }: { cond: any }) {
+	const [x, setX] = useState(0);
+	let a: any = cond;
+	let b: any = cond;
+	let c: any = cond;
+	// Short-circuit RHS is conditional -> 0 FP on X14807
+	a &&= setX(1);
+	b ||= setX(2);
+	c ??= setX(3);
+	// Unconditional plain assignment -> MUST still fire X14807
+	a = setX(4);
+	return <div>{x}{String(a)}{String(b)}{String(c)}</div>;
+}
+`
+	bag_set := _lint_tsx(t, set_src, &cfg_set)
+	defer diag.bag_destroy(&bag_set)
+	testing.expect_value(t, _count_code(&bag_set, lint_core.DIAG_X_LINT_REACT_NO_SET_STATE_IN_RENDER), 1)
+}
+
+@(test)
+test_v2_fix6_exhaustive_deps_param_defaults_and_computed_keys :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_Exhaustive_Deps)
+
+	bad_src := `
+import { useCallback } from "react";
+
+export function Comp({ fallback, keyName }: { fallback: number; keyName: string }) {
+	const cb1 = useCallback((x = fallback) => x + 1, []);
+	const cb2 = useCallback(({ [keyName]: val }: Record<string, number>) => val, []);
+	const cb3 = useCallback((a: number, b = a + fallback) => b, []);
+	const cb4 = useCallback(function(x = fallback, { [keyName]: val }: Record<string, number>) {
+		return x + val;
+	}, []);
+	void [cb1, cb2, cb3, cb4];
+	return <div />;
+}
+`
+	bag_bad := _lint_tsx(t, bad_src, &cfg)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 4)
+	if len(bag_bad.items) == 4 {
+		testing.expect_value(t, bag_bad.items[0].expected, "fallback")
+		testing.expect_value(t, bag_bad.items[1].expected, "keyName")
+		// cb3: `a` is an earlier formal param in cb_scope -> MUST NOT be reported; only `fallback`!
+		testing.expect_value(t, bag_bad.items[2].expected, "fallback")
+		testing.expect(t, strings.contains(bag_bad.items[3].expected, "fallback"))
+		testing.expect(t, strings.contains(bag_bad.items[3].expected, "keyName"))
+	}
+
+	good_src := `
+import { useCallback } from "react";
+
+export function Comp({ fallback, keyName }: { fallback: number; keyName: string }) {
+	const cb1 = useCallback((x = fallback) => x + 1, [fallback]);
+	const cb2 = useCallback(({ [keyName]: val }: Record<string, number>) => val, [keyName]);
+	const cb3 = useCallback((a: number, b = a + fallback) => b, [fallback]);
+	void [cb1, cb2, cb3];
+	return <div />;
+}
+`
+	bag_good := _lint_tsx(t, good_src, &cfg)
+	defer diag.bag_destroy(&bag_good)
+	testing.expect_value(t, _count_code(&bag_good, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 0)
+}
+
+@(test)
+test_v2_fix7_linear_hotspots_blocks_sibling_keys_deep_member :: proc(t: ^testing.T) {
+	// 7a: Nested blocks early-exit tracking stays accurate & linear
+	cfg_hooks := _only_rule_cfg(.React_Rules_Of_Hooks)
+	blocks_src := `
+import { useState } from "react";
+export function NestedBlocks({ cond }: { cond: boolean }) {
+	{ { { { const a = 1; void a; } } } }
+	const [ok] = useState(0);
+	{ { { if (cond) return null; } } }
+	const [bad] = useState(1);
+	return <div>{ok}{bad}</div>;
+}
+`
+	bag_blocks := _lint_tsx(t, blocks_src, &cfg_hooks)
+	defer diag.bag_destroy(&bag_blocks)
+	testing.expect_value(t, _count_code(&bag_blocks, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 1)
+
+	// 7b: > 16 sibling keys spills to arena-backed map and detects duplicates of BOTH inline and spilled keys
+	cfg_key := _only_rule_cfg(.React_Jsx_Key)
+	b := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&b)
+	strings.write_string(&b, "export function ManyKeys() {\n\treturn <ul>\n")
+	for i in 0 ..< 24 {
+		strings.write_string(&b, "\t\t<li key=\"k")
+		strings.write_int(&b, i)
+		strings.write_string(&b, "\">x</li>\n")
+	}
+	// Duplicate of inline key "k2" and duplicate of spilled key "k20"
+	strings.write_string(&b, "\t\t<li key=\"k2\">dup1</li>\n\t\t<li key=\"k20\">dup2</li>\n\t</ul>;\n}\n")
+
+	bag_keys := _lint_tsx(t, strings.to_string(b), &cfg_key)
+	defer diag.bag_destroy(&bag_keys)
+	testing.expect_value(t, _count_code(&bag_keys, lint_core.DIAG_X_LINT_REACT_JSX_KEY), 2)
+
+	// 7c: Deep static member chain (> 16 hops) still records root reactive binding in O(N)
+	cfg_deps := _only_rule_cfg(.React_Exhaustive_Deps)
+	deep_mem_src := `
+import { useEffect } from "react";
+export function DeepMember({ rootObj, getObj, argVal }: any) {
+	useEffect(() => {
+		const v1 = rootObj.a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t;
+		const v2 = getObj(argVal).a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t;
+		void [v1, v2];
+	}, []);
+	return <div />;
+}
+`
+	bag_deps := _lint_tsx(t, deep_mem_src, &cfg_deps)
+	defer diag.bag_destroy(&bag_deps)
+	testing.expect_value(t, _count_code(&bag_deps, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 1)
+	if len(bag_deps.items) == 1 {
+		exp := bag_deps.items[0].expected
+		testing.expect(t, strings.contains(exp, "rootObj"))
+		testing.expect(t, strings.contains(exp, "getObj"))
+		testing.expect(t, strings.contains(exp, "argVal"))
+	}
+}
+
+@(test)
+test_v2_fix8_computed_ref_current_dep_and_non_standalone_nullish_assign :: proc(t: ^testing.T) {
+	// 8a: Computed `ref["current"]` / `` ref[`current`] `` / `ref["current"].foo` in deps array flagged by X14808
+	cfg_deps := _only_rule_cfg(.React_Exhaustive_Deps)
+	dep_src :=
+		"import { useEffect, useRef } from \"react\";\n" +
+		"export function Comp() {\n" +
+		"\tconst ref = useRef<any>(null);\n" +
+		"\tuseEffect(() => {}, [ref[\"current\"]]);\n" +
+		"\tuseEffect(() => {}, [ref[\"current\"].foo]);\n" +
+		"\tuseEffect(() => {}, [ref[`current`]]);\n" +
+		"\treturn <div />;\n" +
+		"}\n"
+	bag_deps := _lint_tsx(t, dep_src, &cfg_deps)
+	defer diag.bag_destroy(&bag_deps)
+	testing.expect_value(t, _count_code(&bag_deps, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 3)
+
+	// 8b: X14810 `ref.current ??=` ONLY exempt when standalone Expr_Stmt; NOT when value is read/returned/assigned
+	cfg_refs := _only_rule_cfg(.React_No_Refs_During_Render)
+	refs_src := `
+import { useRef, useMemo } from "react";
+
+function create() {
+	return { id: 1 };
+}
+
+export function StandaloneLazyInit() {
+	const r1 = useRef<any>(null);
+	const r2 = useRef<any>(null);
+	r1.current ??= create();
+	r2["current"] ??= create();
+	return <div />;
+}
+
+export function NonStandaloneLazyInit() {
+	const r1 = useRef<any>(null);
+	const r2 = useRef<any>(null);
+	const r3 = useRef<any>(null);
+	const v = (r1.current ??= create());
+	const m = useMemo(() => (r2.current ??= create()), []);
+	void [v, m];
+	return (r3.current ??= create());
+}
+`
+	bag_refs := _lint_tsx(t, refs_src, &cfg_refs)
+	defer diag.bag_destroy(&bag_refs)
+	testing.expect_value(t, _count_code(&bag_refs, lint_core.DIAG_X_LINT_REACT_NO_REFS_DURING_RENDER), 3)
+}

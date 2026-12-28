@@ -2620,3 +2620,137 @@ test_rename_compound_subcomponent_props_across_consumers :: proc(t: ^testing.T) 
 	testing.expectf(t, strings.contains(got_app, `<Tabs.Content value="keepContent" />`), "Tabs.Content prop must stay untouched:\n%s", got_app)
 	testing.expectf(t, strings.contains(got_app, `<UI.Tabs.Content value="keepNsContent" />`), "UI.Tabs.Content prop must stay untouched:\n%s", got_app)
 }
+
+@(test)
+test_rename_contextual_logical_expr_object_and_array_literals :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "logical-expr-object-array")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/types.ts",
+		"export interface Column<T> {\n" +
+		"\tkey: keyof T & string;\n" +
+		"\theader: string;\n" +
+		"}\n" +
+		"export interface TableConfig<T> {\n" +
+		"\tprimary: Column<T>;\n" +
+		"\tcolumns: Column<T>[];\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/consumer.ts",
+		"import type { Column, TableConfig } from \"./types\";\n" +
+		"interface Row { id: string; }\n" +
+		"export function build(cols: (Column<Row> | undefined)[], maybeCols: Column<Row>[] | undefined, maybeCfg: TableConfig<Row> | undefined, cond: boolean, maybeFlag: { header: string } | undefined) {\n" +
+		"\tconst coal: Column<Row> = cols[0] ?? { key: \"id\", header: \"C\" };\n" +
+		"\tconst orOp: Column<Row> = cols[0] || { key: \"id\", header: \"O\" };\n" +
+		"\tconst leftCoal: Column<Row> = ({ key: \"id\", header: \"LC\" }) ?? { key: \"id\", header: \"RC\" };\n" +
+		"\tconst andOp: Column<Row> | undefined = maybeFlag && { key: \"id\", header: \"A\" };\n" +
+		"\tconst andLhsSkip: Column<Row> = ({ header: \"KeepLhs\" }) && { key: \"id\", header: \"AndRhs\" };\n" +
+		"\tconst nestedOp: Column<Row> = (cond && { key: \"id\", header: \"NestAnd\" }) || { key: \"id\", header: \"NestOr\" };\n" +
+		"\tconst arrCoal: Column<Row>[] = maybeCols ?? [{ key: \"id\", header: \"AC\" }];\n" +
+		"\tconst arrOr: Column<Row>[] = maybeCols || [{ key: \"id\", header: \"AO\" }];\n" +
+		"\tconst arrAnd: Column<Row>[] | undefined = maybeFlag && [{ key: \"id\", header: \"AA\" }];\n" +
+		"\tconst cfgCoal: TableConfig<Row> = maybeCfg ?? {\n" +
+		"\t\tprimary: { key: \"id\", header: \"CfgP\" },\n" +
+		"\t\tcolumns: [{ key: \"id\", header: \"CfgA\" }],\n" +
+		"\t};\n" +
+		"\treturn [coal, orOp, leftCoal, andOp, andLhsSkip, nestedOp, arrCoal, arrOr, arrAnd, cfgCoal, maybeFlag];\n" +
+		"}\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.ts#Column.header",
+		new_name     = "title",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got := _read_ws_file(t, root, "src/consumer.ts")
+	defer delete(got, context.allocator)
+	testing.expectf(t, strings.contains(got, `const coal: Column<Row> = cols[0] ?? { key: "id", title: "C" };`), "?? fallback object literal not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `const orOp: Column<Row> = cols[0] || { key: "id", title: "O" };`), "|| fallback object literal not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `({ key: "id", title: "LC" }) ?? { key: "id", title: "RC" }`), "?? both sides not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `maybeFlag && { key: "id", title: "A" }`), "&& RHS object literal not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `({ header: "KeepLhs" }) && { key: "id", title: "AndRhs" }`), "&& LHS must stay untouched while RHS renames:\n%s", got)
+	testing.expectf(t, strings.contains(got, `(cond && { key: "id", title: "NestAnd" }) || { key: "id", title: "NestOr" }`), "nested && / || not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `maybeCols ?? [{ key: "id", title: "AC" }]`), "?? array fallback not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `maybeCols || [{ key: "id", title: "AO" }]`), "|| array fallback not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `maybeFlag && [{ key: "id", title: "AA" }]`), "&& array RHS not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `primary: { key: "id", title: "CfgP" }`), "?? container object literal primary not renamed:\n%s", got)
+	testing.expectf(t, strings.contains(got, `columns: [{ key: "id", title: "CfgA" }]`), "?? container object literal columns not renamed:\n%s", got)
+}
+
+@(test)
+test_rename_cyclic_diamond_barrel_bfs_dedup :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "cyclic-diamond-barrel")
+	defer _cleanup_temp_ws(root)
+
+	// Cyclic diamond barrel graph re-exporting an interface + React component + container type.
+	_write_ws_file(
+		t,
+		root,
+		"src/types.tsx",
+		"export interface CardProps {\n" +
+		"\tcaption: string;\n" +
+		"}\n" +
+		"export interface CardGroup {\n" +
+		"\tmain: CardProps;\n" +
+		"}\n" +
+		"export function Card({ caption }: CardProps) {\n" +
+		"\treturn <div>{caption}</div>;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/b1.ts",
+		"export * from \"./types\";\n" +
+		"export * from \"./b2\";\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/b2.ts",
+		"export * from \"./types\";\n" +
+		"export * from \"./b1\";\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/mid.tsx",
+		"import { Card, type CardGroup } from \"./b1\";\n" +
+		"export const WrappedCard = Card;\n" +
+		"export interface ExtendedGroup extends CardGroup {\n" +
+		"\textra: boolean;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/app.tsx",
+		"import { WrappedCard, type ExtendedGroup } from \"./mid\";\n" +
+		"export function App(g: ExtendedGroup) {\n" +
+		"\treturn <WrappedCard caption={g.main.caption} />;\n" +
+		"}\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.tsx#CardProps.caption",
+		new_name     = "label",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got_app := _read_ws_file(t, root, "src/app.tsx")
+	defer delete(got_app, context.allocator)
+	testing.expectf(t, strings.contains(got_app, `<WrappedCard label={g.main.label} />`), "cyclic barrel propagation missed rename:\n%s", got_app)
+}

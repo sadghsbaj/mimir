@@ -151,6 +151,7 @@ _check_exhaustive_deps :: proc(
 	// Only statically analyze inline arrow or function expressions for missing deps.
 	cb_unw := _unwrap_expr(cb_arg)
 	cb_scope := syntax.SCOPE_ID_NONE
+	cb_params: ^ast.Formal_Parameters
 	cb_stmts: []ast.Stmt
 	cb_expr: ast.Expr
 
@@ -160,6 +161,7 @@ _check_exhaustive_deps :: proc(
 			return
 		}
 		cb_scope = fn.scope_id
+		cb_params = fn.params
 		switch body in fn.body {
 		case ^ast.Function_Body:
 			if body != nil {
@@ -173,13 +175,15 @@ _check_exhaustive_deps :: proc(
 			return
 		}
 		cb_scope = fn.scope_id
+		cb_params = fn.params
 		cb_stmts = fn.body.statements
 	case:
 		return
 	}
 
-	// Collect all reactive local reads inside the callback body (ignoring TS types & inner locals).
+	// Collect all reactive local reads inside the callback params & body (ignoring TS types & inner locals).
 	reads := make([dynamic]_Read_Entry, 0, 8, l.work_alloc)
+	_collect_reads_params(l, comp_frame, cb_scope, cb_params, &reads)
 	if cb_expr != nil {
 		_collect_reads_expr(l, comp_frame, cb_scope, cb_expr, &reads)
 	} else {
@@ -227,37 +231,48 @@ _dep_is_ref_current :: proc(
 	comp_frame: ^_Fn_Frame,
 	expr: ast.Expr,
 ) -> (^ast.Ident_Ref, bool) {
-	unw := expr
-	if ce, is_chain := unw.(^ast.Chain_Expr); is_chain && ce != nil {
-		if sm, is_sm := ce.expression.(^ast.Static_Member_Expr); is_sm {
-			unw = sm
-		}
-	}
-	sm, is_sm := unw.(^ast.Static_Member_Expr)
-	if !is_sm || sm == nil {
-		return nil, false
-	}
-	// Check both `ref.current` and `ref.current.foo`!
-	cur: ast.Expr = sm
+	// Check `ref.current`, `ref["current"]`, `ref.current.foo`, `ref["current"].foo`, etc.
+	cur: ast.Expr = expr
 	for cur != nil {
 		c_unw := _unwrap_expr(cur)
 		if ce, is_chain := c_unw.(^ast.Chain_Expr); is_chain && ce != nil {
-			if inner_sm, is_inner := ce.expression.(^ast.Static_Member_Expr); is_inner {
-				c_unw = inner_sm
+			switch inner in ce.expression {
+			case ^ast.Static_Member_Expr:
+				c_unw = inner
+			case ^ast.Computed_Member_Expr:
+				c_unw = inner
+			case ^ast.Call_Expr, ^ast.Private_Field_Expr, ^ast.Ts_Non_Null_Expr:
+				return nil, false
 			}
 		}
-		cur_sm, ok := c_unw.(^ast.Static_Member_Expr)
-		if !ok || cur_sm == nil {
-			break
-		}
-		if cur_sm.property.name == "current" {
-			if obj_ref, is_ref := _unwrap_expr(cur_sm.object).(^ast.Ident_Ref); is_ref && obj_ref != nil {
-				if bk, found := _lookup_tracked_binding(l, comp_frame, obj_ref); found && bk == .Ref {
-					return obj_ref, true
+		#partial switch m in c_unw {
+		case ^ast.Static_Member_Expr:
+			if m == nil {
+				return nil, false
+			}
+			if m.property.name == "current" {
+				if obj_ref, is_ref := _unwrap_expr(m.object).(^ast.Ident_Ref); is_ref && obj_ref != nil {
+					if bk, found := _lookup_tracked_binding(l, comp_frame, obj_ref); found && bk == .Ref {
+						return obj_ref, true
+					}
 				}
 			}
+			cur = m.object
+		case ^ast.Computed_Member_Expr:
+			if m == nil {
+				return nil, false
+			}
+			if prop_str, is_str := _static_string_expr(m.expression); is_str && prop_str == "current" {
+				if obj_ref, is_ref := _unwrap_expr(m.object).(^ast.Ident_Ref); is_ref && obj_ref != nil {
+					if bk, found := _lookup_tracked_binding(l, comp_frame, obj_ref); found && bk == .Ref {
+						return obj_ref, true
+					}
+				}
+			}
+			cur = m.object
+		case:
+			return nil, false
 		}
-		cur = cur_sm.object
 	}
 	return nil, false
 }
@@ -442,9 +457,13 @@ _collect_reads_stmts :: proc(
 	cb_scope: syntax.Scope_Id,
 	stmts: []ast.Stmt,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
+	if depth >= MAX_REACT_WALK_DEPTH {
+		return
+	}
 	for stmt in stmts {
-		_collect_reads_stmt(l, comp_frame, cb_scope, stmt, out)
+		_collect_reads_stmt(l, comp_frame, cb_scope, stmt, out, depth + 1)
 	}
 }
 
@@ -455,8 +474,9 @@ _collect_reads_stmt :: proc(
 	cb_scope: syntax.Scope_Id,
 	stmt: ast.Stmt,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if stmt == nil {
+	if stmt == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	switch s in stmt {
@@ -469,127 +489,127 @@ _collect_reads_stmt :: proc(
 
 	case ^ast.Block_Stmt:
 		if s != nil {
-			_collect_reads_stmts(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_stmts(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.Expr_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.expression, out, depth + 1)
 		}
 	case ^ast.Return_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.argument, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.argument, out, depth + 1)
 		}
 	case ^ast.Throw_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.argument, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.argument, out, depth + 1)
 		}
 	case ^ast.Labeled_Stmt:
 		if s != nil {
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.With_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.object, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.object, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.consequent, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.alternate, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.consequent, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.alternate, out, depth + 1)
 		}
 	case ^ast.Switch_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.discriminant, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.discriminant, out, depth + 1)
 			for sc in s.cases {
 				if sc != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, sc.test, out)
-					_collect_reads_stmts(l, comp_frame, cb_scope, sc.consequent, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, sc.test, out, depth + 1)
+					_collect_reads_stmts(l, comp_frame, cb_scope, sc.consequent, out, depth + 1)
 				}
 			}
 		}
 	case ^ast.While_Stmt:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.Do_While_Stmt:
 		if s != nil {
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out, depth + 1)
 		}
 	case ^ast.For_Stmt:
 		if s != nil {
 			if s.init != nil {
 				switch init in s.init {
 				case ^ast.Variable_Declaration:
-					_collect_reads_stmt(l, comp_frame, cb_scope, init, out)
+					_collect_reads_stmt(l, comp_frame, cb_scope, init, out, depth + 1)
 				case ast.Expr:
-					_collect_reads_expr(l, comp_frame, cb_scope, init, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, init, out, depth + 1)
 				}
 			}
-			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, s.update, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.test, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.update, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.For_In_Stmt:
 		if s != nil {
 			if s.left != nil {
 				switch left in s.left {
 				case ^ast.Variable_Declaration:
-					_collect_reads_stmt(l, comp_frame, cb_scope, left, out)
+					_collect_reads_stmt(l, comp_frame, cb_scope, left, out, depth + 1)
 				case ast.Assign_Target:
-					_collect_reads_assign_target(l, comp_frame, cb_scope, left, out)
+					_collect_reads_assign_target(l, comp_frame, cb_scope, left, out, depth + 1)
 				}
 			}
-			_collect_reads_expr(l, comp_frame, cb_scope, s.right, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.right, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.For_Of_Stmt:
 		if s != nil {
 			if s.left != nil {
 				switch left in s.left {
 				case ^ast.Variable_Declaration:
-					_collect_reads_stmt(l, comp_frame, cb_scope, left, out)
+					_collect_reads_stmt(l, comp_frame, cb_scope, left, out, depth + 1)
 				case ast.Assign_Target:
-					_collect_reads_assign_target(l, comp_frame, cb_scope, left, out)
+					_collect_reads_assign_target(l, comp_frame, cb_scope, left, out, depth + 1)
 				}
 			}
-			_collect_reads_expr(l, comp_frame, cb_scope, s.right, out)
-			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.right, out, depth + 1)
+			_collect_reads_stmt(l, comp_frame, cb_scope, s.body, out, depth + 1)
 		}
 	case ^ast.Try_Stmt:
 		if s != nil {
 			if s.block != nil {
-				_collect_reads_stmts(l, comp_frame, cb_scope, s.block.body, out)
+				_collect_reads_stmts(l, comp_frame, cb_scope, s.block.body, out, depth + 1)
 			}
 			if s.handler != nil {
 				if s.handler.param != nil {
-					_collect_reads_pattern(l, comp_frame, cb_scope, s.handler.param.pattern, out)
+					_collect_reads_pattern(l, comp_frame, cb_scope, s.handler.param.pattern, out, depth + 1)
 				}
 				if s.handler.body != nil {
-					_collect_reads_stmts(l, comp_frame, cb_scope, s.handler.body.body, out)
+					_collect_reads_stmts(l, comp_frame, cb_scope, s.handler.body.body, out, depth + 1)
 				}
 			}
 			if s.finalizer != nil {
-				_collect_reads_stmts(l, comp_frame, cb_scope, s.finalizer.body, out)
+				_collect_reads_stmts(l, comp_frame, cb_scope, s.finalizer.body, out, depth + 1)
 			}
 		}
 	case ^ast.Variable_Declaration:
 		if s != nil {
 			for &vd in s.declarations {
-				_collect_reads_pattern(l, comp_frame, cb_scope, vd.binding, out)
-				_collect_reads_expr(l, comp_frame, cb_scope, vd.init, out)
+				_collect_reads_pattern(l, comp_frame, cb_scope, vd.binding, out, depth + 1)
+				_collect_reads_expr(l, comp_frame, cb_scope, vd.init, out, depth + 1)
 			}
 		}
 	case ^ast.Function_Node:
 		if s != nil && s.body != nil {
-			_collect_reads_params(l, comp_frame, cb_scope, s.params, out)
-			_collect_reads_stmts(l, comp_frame, cb_scope, s.body.statements, out)
+			_collect_reads_params(l, comp_frame, cb_scope, s.params, out, depth + 1)
+			_collect_reads_stmts(l, comp_frame, cb_scope, s.body.statements, out, depth + 1)
 		}
 	case ^ast.Class_Node:
 		if s != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, s.super_class, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, s.super_class, out, depth + 1)
 			if s.body != nil {
 				for el in s.body.body {
 					switch m in el {
@@ -597,35 +617,35 @@ _collect_reads_stmt :: proc(
 						if m != nil {
 							if .Computed in m.flags && m.key != nil {
 								if ke, ok := ast.property_key_as_expr(m.key); ok {
-									_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+									_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 								}
 							}
 							if m.value != nil && m.value.body != nil {
-								_collect_reads_params(l, comp_frame, cb_scope, m.value.params, out)
-								_collect_reads_stmts(l, comp_frame, cb_scope, m.value.body.statements, out)
+								_collect_reads_params(l, comp_frame, cb_scope, m.value.params, out, depth + 1)
+								_collect_reads_stmts(l, comp_frame, cb_scope, m.value.body.statements, out, depth + 1)
 							}
 						}
 					case ^ast.Property_Definition:
 						if m != nil {
 							if .Computed in m.flags && m.key != nil {
 								if ke, ok := ast.property_key_as_expr(m.key); ok {
-									_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+									_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 								}
 							}
-							_collect_reads_expr(l, comp_frame, cb_scope, m.value, out)
+							_collect_reads_expr(l, comp_frame, cb_scope, m.value, out, depth + 1)
 						}
 					case ^ast.Accessor_Property:
 						if m != nil {
 							if .Computed in m.flags && m.key != nil {
 								if ke, ok := ast.property_key_as_expr(m.key); ok {
-									_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+									_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 								}
 							}
-							_collect_reads_expr(l, comp_frame, cb_scope, m.value, out)
+							_collect_reads_expr(l, comp_frame, cb_scope, m.value, out, depth + 1)
 						}
 					case ^ast.Static_Block:
 						if m != nil {
-							_collect_reads_stmts(l, comp_frame, cb_scope, m.body, out)
+							_collect_reads_stmts(l, comp_frame, cb_scope, m.body, out, depth + 1)
 						}
 					case ^ast.Ts_Index_Signature:
 					}
@@ -642,16 +662,17 @@ _collect_reads_params :: proc(
 	cb_scope: syntax.Scope_Id,
 	params: ^ast.Formal_Parameters,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if params == nil {
+	if params == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	for &item in params.items {
-		_collect_reads_pattern(l, comp_frame, cb_scope, item.pattern, out)
-		_collect_reads_expr(l, comp_frame, cb_scope, item.initializer, out)
+		_collect_reads_pattern(l, comp_frame, cb_scope, item.pattern, out, depth + 1)
+		_collect_reads_expr(l, comp_frame, cb_scope, item.initializer, out, depth + 1)
 	}
 	if params.rest != nil && params.rest.rest != nil {
-		_collect_reads_pattern(l, comp_frame, cb_scope, params.rest.rest.argument, out)
+		_collect_reads_pattern(l, comp_frame, cb_scope, params.rest.rest.argument, out, depth + 1)
 	}
 }
 
@@ -662,40 +683,41 @@ _collect_reads_pattern :: proc(
 	cb_scope: syntax.Scope_Id,
 	pat: ast.Binding_Pattern,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if pat == nil {
+	if pat == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	switch p in pat {
 	case ^ast.Invalid_Binding, ^ast.Binding_Ident:
 	case ^ast.Assignment_Pattern:
 		if p != nil {
-			_collect_reads_pattern(l, comp_frame, cb_scope, p.left, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, p.right, out)
+			_collect_reads_pattern(l, comp_frame, cb_scope, p.left, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, p.right, out, depth + 1)
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
 			for &prop in p.properties {
 				if prop.computed && prop.key != nil {
 					if ke, ok := ast.property_key_as_expr(prop.key); ok {
-						_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+						_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 					}
 				}
-				_collect_reads_pattern(l, comp_frame, cb_scope, prop.value, out)
+				_collect_reads_pattern(l, comp_frame, cb_scope, prop.value, out, depth + 1)
 			}
 			if p.rest != nil {
-				_collect_reads_pattern(l, comp_frame, cb_scope, p.rest.argument, out)
+				_collect_reads_pattern(l, comp_frame, cb_scope, p.rest.argument, out, depth + 1)
 			}
 		}
 	case ^ast.Array_Pattern:
 		if p != nil {
 			for el in p.elements {
 				if bp, ok := el.(ast.Binding_Pattern); ok {
-					_collect_reads_pattern(l, comp_frame, cb_scope, bp, out)
+					_collect_reads_pattern(l, comp_frame, cb_scope, bp, out, depth + 1)
 				}
 			}
 			if p.rest != nil {
-				_collect_reads_pattern(l, comp_frame, cb_scope, p.rest.argument, out)
+				_collect_reads_pattern(l, comp_frame, cb_scope, p.rest.argument, out, depth + 1)
 			}
 		}
 	}
@@ -708,8 +730,9 @@ _collect_reads_assign_target :: proc(
 	cb_scope: syntax.Scope_Id,
 	target: ast.Assign_Target,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if target == nil {
+	if target == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	switch t in target {
@@ -717,28 +740,28 @@ _collect_reads_assign_target :: proc(
 	case ^ast.Ident_Ref:
 		_record_read(l, comp_frame, cb_scope, t, "", out)
 	case ^ast.Static_Member_Expr:
-		_collect_reads_expr(l, comp_frame, cb_scope, t, out)
+		_collect_reads_expr(l, comp_frame, cb_scope, t, out, depth + 1)
 	case ^ast.Computed_Member_Expr:
-		_collect_reads_expr(l, comp_frame, cb_scope, t, out)
+		_collect_reads_expr(l, comp_frame, cb_scope, t, out, depth + 1)
 	case ^ast.Private_Field_Expr:
 		if t != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, t.object, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, t.object, out, depth + 1)
 		}
 	case ^ast.Ts_As_Expr:
 		if t != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if t != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if t != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Type_Assertion:
 		if t != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 		}
 	case ^ast.Array_Assign_Target:
 		if t != nil {
@@ -747,15 +770,15 @@ _collect_reads_assign_target :: proc(
 				case ^ast.Elision:
 				case ^ast.Assign_Target_With_Default:
 					if e != nil {
-						_collect_reads_assign_target(l, comp_frame, cb_scope, e.binding, out)
-						_collect_reads_expr(l, comp_frame, cb_scope, e.init, out)
+						_collect_reads_assign_target(l, comp_frame, cb_scope, e.binding, out, depth + 1)
+						_collect_reads_expr(l, comp_frame, cb_scope, e.init, out, depth + 1)
 					}
 				case ast.Assign_Target:
-					_collect_reads_assign_target(l, comp_frame, cb_scope, e, out)
+					_collect_reads_assign_target(l, comp_frame, cb_scope, e, out, depth + 1)
 				}
 			}
 			if t.rest != nil {
-				_collect_reads_assign_target(l, comp_frame, cb_scope, t.rest.target, out)
+				_collect_reads_assign_target(l, comp_frame, cb_scope, t.rest.target, out, depth + 1)
 			}
 		}
 	case ^ast.Object_Assign_Target:
@@ -765,29 +788,29 @@ _collect_reads_assign_target :: proc(
 				case ^ast.Assign_Target_Property_Ident:
 					if p != nil {
 						_record_read(l, comp_frame, cb_scope, p.binding, "", out)
-						_collect_reads_expr(l, comp_frame, cb_scope, p.init, out)
+						_collect_reads_expr(l, comp_frame, cb_scope, p.init, out, depth + 1)
 					}
 				case ^ast.Assign_Target_Property_Property:
 					if p != nil {
 						if p.computed && p.name != nil {
 							if ke, ok := ast.property_key_as_expr(p.name); ok {
-								_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+								_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 							}
 						}
 						switch b in p.binding {
 						case ^ast.Assign_Target_With_Default:
 							if b != nil {
-								_collect_reads_assign_target(l, comp_frame, cb_scope, b.binding, out)
-								_collect_reads_expr(l, comp_frame, cb_scope, b.init, out)
+								_collect_reads_assign_target(l, comp_frame, cb_scope, b.binding, out, depth + 1)
+								_collect_reads_expr(l, comp_frame, cb_scope, b.init, out, depth + 1)
 							}
 						case ast.Assign_Target:
-							_collect_reads_assign_target(l, comp_frame, cb_scope, b, out)
+							_collect_reads_assign_target(l, comp_frame, cb_scope, b, out, depth + 1)
 						}
 					}
 				}
 			}
 			if t.rest != nil {
-				_collect_reads_assign_target(l, comp_frame, cb_scope, t.rest.target, out)
+				_collect_reads_assign_target(l, comp_frame, cb_scope, t.rest.target, out, depth + 1)
 			}
 		}
 	}
@@ -800,8 +823,9 @@ _collect_reads_expr :: proc(
 	cb_scope: syntax.Scope_Id,
 	expr: ast.Expr,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if expr == nil {
+	if expr == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	switch e in expr {
@@ -821,17 +845,33 @@ _collect_reads_expr :: proc(
 			_record_read(l, comp_frame, cb_scope, root_ref, path, out)
 			return
 		}
-		_collect_reads_expr(l, comp_frame, cb_scope, e.object, out)
+		// Iteratively peel static member links down to the non-member root to avoid O(N^2) re-walks on deep chains.
+		cur: ast.Expr = e.object
+		for cur != nil {
+			c := _unwrap_expr(cur)
+			if sm, is_sm := c.(^ast.Static_Member_Expr); is_sm && sm != nil {
+				cur = sm.object
+				continue
+			}
+			if ce, is_ce := c.(^ast.Chain_Expr); is_ce && ce != nil {
+				if inner_sm, is_inner_sm := ce.expression.(^ast.Static_Member_Expr); is_inner_sm && inner_sm != nil {
+					cur = inner_sm.object
+					continue
+				}
+			}
+			_collect_reads_expr(l, comp_frame, cb_scope, c, out, depth + 1)
+			return
+		}
 
 	case ^ast.Computed_Member_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.object, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.object, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 
 	case ^ast.Private_Field_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.object, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.object, out, depth + 1)
 		}
 
 	case ^ast.Chain_Expr:
@@ -844,56 +884,73 @@ _collect_reads_expr :: proc(
 		}
 		switch ce in e.expression {
 		case ^ast.Call_Expr:
-			_collect_reads_expr(l, comp_frame, cb_scope, ce, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, ce, out, depth + 1)
 		case ^ast.Ts_Non_Null_Expr:
 			if ce != nil {
-				_collect_reads_expr(l, comp_frame, cb_scope, ce.expression, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, ce.expression, out, depth + 1)
 			}
 		case ^ast.Static_Member_Expr:
-			_collect_reads_expr(l, comp_frame, cb_scope, ce, out)
+			if ce != nil {
+				cur: ast.Expr = ce.object
+				for cur != nil {
+					c := _unwrap_expr(cur)
+					if sm, is_sm := c.(^ast.Static_Member_Expr); is_sm && sm != nil {
+						cur = sm.object
+						continue
+					}
+					if cce, is_cce := c.(^ast.Chain_Expr); is_cce && cce != nil {
+						if inner_sm, is_inner_sm := cce.expression.(^ast.Static_Member_Expr); is_inner_sm && inner_sm != nil {
+							cur = inner_sm.object
+							continue
+						}
+					}
+					_collect_reads_expr(l, comp_frame, cb_scope, c, out, depth + 1)
+					return
+				}
+			}
 		case ^ast.Computed_Member_Expr:
-			_collect_reads_expr(l, comp_frame, cb_scope, ce, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, ce, out, depth + 1)
 		case ^ast.Private_Field_Expr:
 			if ce != nil {
-				_collect_reads_expr(l, comp_frame, cb_scope, ce.object, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, ce.object, out, depth + 1)
 			}
 		}
 
 	case ^ast.Paren_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 	case ^ast.Ts_As_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Type_Assertion:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 	case ^ast.Ts_Instantiation_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.expression, out, depth + 1)
 		}
 	case ^ast.Unary_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.argument, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.argument, out, depth + 1)
 		}
 	case ^ast.Await_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.argument, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.argument, out, depth + 1)
 		}
 	case ^ast.Yield_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.argument, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.argument, out, depth + 1)
 		}
 	case ^ast.Update_Expr:
 		if e != nil {
@@ -902,74 +959,74 @@ _collect_reads_expr :: proc(
 			case ^ast.Ident_Ref:
 				_record_read(l, comp_frame, cb_scope, t, "", out)
 			case ^ast.Static_Member_Expr:
-				_collect_reads_expr(l, comp_frame, cb_scope, t, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, t, out, depth + 1)
 			case ^ast.Computed_Member_Expr:
-				_collect_reads_expr(l, comp_frame, cb_scope, t, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, t, out, depth + 1)
 			case ^ast.Private_Field_Expr:
 				if t != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, t.object, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, t.object, out, depth + 1)
 				}
 			case ^ast.Ts_As_Expr:
 				if t != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 				}
 			case ^ast.Ts_Satisfies_Expr:
 				if t != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 				}
 			case ^ast.Ts_Non_Null_Expr:
 				if t != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 				}
 			case ^ast.Ts_Type_Assertion:
 				if t != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, t.expression, out, depth + 1)
 				}
 			}
 		}
 	case ^ast.Binary_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.left, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.left, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out, depth + 1)
 		}
 	case ^ast.Private_In_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out, depth + 1)
 		}
 	case ^ast.Logical_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.left, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.left, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out, depth + 1)
 		}
 	case ^ast.Conditional_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.test, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.consequent, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.alternate, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.test, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.consequent, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.alternate, out, depth + 1)
 		}
 	case ^ast.Assignment_Expr:
 		if e != nil {
-			_collect_reads_assign_target(l, comp_frame, cb_scope, e.left, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out)
+			_collect_reads_assign_target(l, comp_frame, cb_scope, e.left, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.right, out, depth + 1)
 		}
 	case ^ast.Sequence_Expr:
 		if e != nil {
 			for sub in e.expressions {
-				_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 			}
 		}
 	case ^ast.Template_Literal:
 		if e != nil {
 			for sub in e.expressions {
-				_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 			}
 		}
 	case ^ast.Tagged_Template_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.tag, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.tag, out, depth + 1)
 			if e.quasi != nil {
 				for sub in e.quasi.expressions {
-					_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 				}
 			}
 		}
@@ -977,26 +1034,26 @@ _collect_reads_expr :: proc(
 		if e == nil {
 			return
 		}
-		_collect_reads_expr(l, comp_frame, cb_scope, e.callee, out)
+		_collect_reads_expr(l, comp_frame, cb_scope, e.callee, out, depth + 1)
 		for arg in e.arguments {
 			if sp_el, ok := arg.(^ast.Spread_Element); ok {
 				if sp_el != nil {
-					_collect_reads_expr(l, comp_frame, cb_scope, sp_el.argument, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, sp_el.argument, out, depth + 1)
 				}
 			} else if sub, ok2 := ast.argument_as_expr(arg); ok2 {
-				_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 			}
 		}
 	case ^ast.New_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.callee, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.callee, out, depth + 1)
 			for arg in e.arguments {
 				if sp_el, ok := arg.(^ast.Spread_Element); ok {
 					if sp_el != nil {
-						_collect_reads_expr(l, comp_frame, cb_scope, sp_el.argument, out)
+						_collect_reads_expr(l, comp_frame, cb_scope, sp_el.argument, out, depth + 1)
 					}
 				} else if sub, ok2 := ast.argument_as_expr(arg); ok2 {
-					_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 				}
 			}
 		}
@@ -1005,10 +1062,10 @@ _collect_reads_expr :: proc(
 			for el in e.elements {
 				if sp_el, ok := el.(^ast.Spread_Element); ok {
 					if sp_el != nil {
-						_collect_reads_expr(l, comp_frame, cb_scope, sp_el.argument, out)
+						_collect_reads_expr(l, comp_frame, cb_scope, sp_el.argument, out, depth + 1)
 					}
 				} else if sub, ok2 := ast.array_elem_as_expr(el); ok2 {
-					_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 				}
 			}
 		}
@@ -1018,27 +1075,27 @@ _collect_reads_expr :: proc(
 				switch p in prop {
 				case ^ast.Spread_Element:
 					if p != nil {
-						_collect_reads_expr(l, comp_frame, cb_scope, p.argument, out)
+						_collect_reads_expr(l, comp_frame, cb_scope, p.argument, out, depth + 1)
 					}
 				case ^ast.Object_Property:
 					if p != nil {
 						if .Computed in p.flags && p.key != nil {
 							if ke, ok := ast.property_key_as_expr(p.key); ok {
-								_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+								_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 							}
 						}
-						_collect_reads_expr(l, comp_frame, cb_scope, p.value, out)
+						_collect_reads_expr(l, comp_frame, cb_scope, p.value, out, depth + 1)
 					}
 				case ^ast.Object_Method_Property:
 					if p != nil {
 						if .Computed in p.flags && p.key != nil {
 							if ke, ok := ast.property_key_as_expr(p.key); ok {
-								_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+								_collect_reads_expr(l, comp_frame, cb_scope, ke, out, depth + 1)
 							}
 						}
 						if p.value != nil && p.value.body != nil {
-							_collect_reads_params(l, comp_frame, cb_scope, p.value.params, out)
-							_collect_reads_stmts(l, comp_frame, cb_scope, p.value.body.statements, out)
+							_collect_reads_params(l, comp_frame, cb_scope, p.value.params, out, depth + 1)
+							_collect_reads_stmts(l, comp_frame, cb_scope, p.value.body.statements, out, depth + 1)
 						}
 					}
 				}
@@ -1046,42 +1103,42 @@ _collect_reads_expr :: proc(
 		}
 	case ^ast.Arrow_Function_Expr:
 		if e != nil {
-			_collect_reads_params(l, comp_frame, cb_scope, e.params, out)
+			_collect_reads_params(l, comp_frame, cb_scope, e.params, out, depth + 1)
 			switch body in e.body {
 			case ^ast.Function_Body:
 				if body != nil {
-					_collect_reads_stmts(l, comp_frame, cb_scope, body.statements, out)
+					_collect_reads_stmts(l, comp_frame, cb_scope, body.statements, out, depth + 1)
 				}
 			case ast.Expr:
-				_collect_reads_expr(l, comp_frame, cb_scope, body, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, body, out, depth + 1)
 			}
 		}
 	case ^ast.Function_Node:
 		if e != nil && e.body != nil {
-			_collect_reads_params(l, comp_frame, cb_scope, e.params, out)
-			_collect_reads_stmts(l, comp_frame, cb_scope, e.body.statements, out)
+			_collect_reads_params(l, comp_frame, cb_scope, e.params, out, depth + 1)
+			_collect_reads_stmts(l, comp_frame, cb_scope, e.body.statements, out, depth + 1)
 		}
 	case ^ast.Class_Node:
-		_collect_reads_stmt(l, comp_frame, cb_scope, e, out)
+		_collect_reads_stmt(l, comp_frame, cb_scope, e, out, depth + 1)
 	case ^ast.Import_Expr:
 		if e != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, e.source, out)
-			_collect_reads_expr(l, comp_frame, cb_scope, e.options, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.source, out, depth + 1)
+			_collect_reads_expr(l, comp_frame, cb_scope, e.options, out, depth + 1)
 		}
 	case ^ast.V8_Intrinsic_Expr:
 		if e != nil {
 			for arg in e.arguments {
 				if sub, ok := ast.argument_as_expr(arg); ok {
-					_collect_reads_expr(l, comp_frame, cb_scope, sub, out)
+					_collect_reads_expr(l, comp_frame, cb_scope, sub, out, depth + 1)
 				}
 			}
 		}
 	case ^ast.Jsx_Element:
-		_collect_reads_jsx_element(l, comp_frame, cb_scope, e, out)
+		_collect_reads_jsx_element(l, comp_frame, cb_scope, e, out, depth + 1)
 	case ^ast.Jsx_Fragment:
 		if e != nil {
 			for &c in e.children {
-				_collect_reads_jsx_child(l, comp_frame, cb_scope, &c, out)
+				_collect_reads_jsx_child(l, comp_frame, cb_scope, &c, out, depth + 1)
 			}
 		}
 	}
@@ -1094,37 +1151,38 @@ _collect_reads_jsx_element :: proc(
 	cb_scope: syntax.Scope_Id,
 	el: ^ast.Jsx_Element,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if el == nil {
+	if el == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	#partial switch n in el.opening_element.name {
 	case ^ast.Ident_Ref:
 		_record_read(l, comp_frame, cb_scope, n, "", out)
 	case ^ast.Jsx_Member_Expression:
-		_collect_reads_jsx_member_obj(l, comp_frame, cb_scope, n, out)
+		_collect_reads_jsx_member_obj(l, comp_frame, cb_scope, n, out, depth + 1)
 	}
 	for &attr in el.opening_element.attributes {
 		switch attr.kind {
 		case .Boolean, .String:
 		case .Expr:
-			_collect_reads_expr(l, comp_frame, cb_scope, attr.value.expr, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, attr.value.expr, out, depth + 1)
 		case .Element:
-			_collect_reads_jsx_element(l, comp_frame, cb_scope, attr.value.element, out)
+			_collect_reads_jsx_element(l, comp_frame, cb_scope, attr.value.element, out, depth + 1)
 		case .Fragment:
 			if attr.value.fragment != nil {
 				for &c in attr.value.fragment.children {
-					_collect_reads_jsx_child(l, comp_frame, cb_scope, &c, out)
+					_collect_reads_jsx_child(l, comp_frame, cb_scope, &c, out, depth + 1)
 				}
 			}
 		case .Spread:
 			if attr.value.spread != nil {
-				_collect_reads_expr(l, comp_frame, cb_scope, attr.value.spread.argument, out)
+				_collect_reads_expr(l, comp_frame, cb_scope, attr.value.spread.argument, out, depth + 1)
 			}
 		}
 	}
 	for &c in el.children {
-		_collect_reads_jsx_child(l, comp_frame, cb_scope, &c, out)
+		_collect_reads_jsx_child(l, comp_frame, cb_scope, &c, out, depth + 1)
 	}
 }
 
@@ -1135,15 +1193,16 @@ _collect_reads_jsx_member_obj :: proc(
 	cb_scope: syntax.Scope_Id,
 	m: ^ast.Jsx_Member_Expression,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
-	if m == nil {
+	if m == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	switch obj in m.object {
 	case ^ast.Ident_Ref:
 		_record_read(l, comp_frame, cb_scope, obj, "", out)
 	case ^ast.Jsx_Member_Expression:
-		_collect_reads_jsx_member_obj(l, comp_frame, cb_scope, obj, out)
+		_collect_reads_jsx_member_obj(l, comp_frame, cb_scope, obj, out, depth + 1)
 	case ^ast.This_Expr:
 	}
 }
@@ -1155,24 +1214,28 @@ _collect_reads_jsx_child :: proc(
 	cb_scope: syntax.Scope_Id,
 	c: ^ast.Jsx_Child,
 	out: ^[dynamic]_Read_Entry,
+	depth: int = 0,
 ) {
+	if depth >= MAX_REACT_WALK_DEPTH {
+		return
+	}
 	switch c.kind {
 	case .Text:
 	case .Element:
-		_collect_reads_jsx_element(l, comp_frame, cb_scope, c.payload.element, out)
+		_collect_reads_jsx_element(l, comp_frame, cb_scope, c.payload.element, out, depth + 1)
 	case .Fragment:
 		if c.payload.fragment != nil {
 			for &sub in c.payload.fragment.children {
-				_collect_reads_jsx_child(l, comp_frame, cb_scope, &sub, out)
+				_collect_reads_jsx_child(l, comp_frame, cb_scope, &sub, out, depth + 1)
 			}
 		}
 	case .Expression_Container:
 		if c.payload.expr != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, c.payload.expr, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, c.payload.expr, out, depth + 1)
 		}
 	case .Spread_Child:
 		if c.payload.spread != nil {
-			_collect_reads_expr(l, comp_frame, cb_scope, c.payload.spread.expression, out)
+			_collect_reads_expr(l, comp_frame, cb_scope, c.payload.spread.expression, out, depth + 1)
 		}
 	}
 }

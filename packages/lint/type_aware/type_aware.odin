@@ -100,7 +100,7 @@ lint_checked_program :: proc(
 		if !_is_eligible_user_file(meta) {
 			continue
 		}
-		if !any_non_react && !_file_has_jsx(meta) {
+		if !any_non_react && !_file_eligible_for_react_leaked_cond(meta) {
 			continue
 		}
 
@@ -199,7 +199,7 @@ lint_checked_program_with_checker :: proc(
 		if !_is_eligible_user_file(meta) {
 			continue
 		}
-		if !any_non_react && !_file_has_jsx(meta) {
+		if !any_non_react && !_file_eligible_for_react_leaked_cond(meta) {
 			continue
 		}
 		_lint_single_file(prog, chk, meta, opts.rules, &local_bag, &wctx, work_alloc)
@@ -350,12 +350,95 @@ _file_has_jsx :: #force_inline proc "contextless" (meta: program.Program_File_Me
 }
 
 @(private = "file", require_results)
+_str_has_prefix :: #force_inline proc "contextless" (s, prefix: string) -> bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
+}
+
+@(private = "file", require_results)
+_is_react_jsx_module :: proc "contextless" (mod: string) -> bool {
+	return mod == "react" ||
+		_str_has_prefix(mod, "react/") ||
+		mod == "react-dom" ||
+		_str_has_prefix(mod, "react-dom/") ||
+		mod == "preact/hooks" ||
+		mod == "preact/compat"
+}
+
+@(private = "file", require_results)
+_is_other_jsx_framework_module :: proc "contextless" (mod: string) -> bool {
+	return mod == "solid-js" ||
+		_str_has_prefix(mod, "solid-js/") ||
+		mod == "vue" ||
+		_str_has_prefix(mod, "@vue/") ||
+		_str_has_prefix(mod, "@vueuse/") ||
+		mod == "vue-router" ||
+		mod == "pinia" ||
+		mod == "nuxt" ||
+		_str_has_prefix(mod, "nuxt/") ||
+		mod == "#imports" ||
+		mod == "svelte" ||
+		_str_has_prefix(mod, "svelte/") ||
+		_str_has_prefix(mod, "@angular/")
+}
+
+@(private = "file", require_results)
+_import_lit_utf8 :: #force_inline proc "contextless" (lit: ^ast.String_Literal) -> (string, bool) {
+	if lit == nil || .Has_Lone_Surrogate in lit.flags {
+		return "", false
+	}
+	return str.js_str_as_utf8(lit.value)
+}
+
+// Zero-alloc O(top-level statements) check matching `packages/lint/react/react.odin`.
+// Returns true iff `prog` imports a non-React JSX framework (SolidJS, Vue/Nuxt, Svelte, Angular)
+// without also importing React/Preact.
+@(private = "file", require_results)
+_file_uses_other_jsx_framework_without_react :: proc "contextless" (prog: ^ast.Program) -> bool {
+	if prog == nil {
+		return false
+	}
+	has_other := false
+	for stmt in prog.body {
+		mod_lit: ^ast.String_Literal
+		#partial switch s in stmt {
+		case ^ast.Import_Declaration:
+			if s != nil {
+				mod_lit = s.source
+			}
+		case ^ast.Ts_Import_Equals_Declaration:
+			if s != nil {
+				if ext, ok := s.module_reference.(^ast.Ts_External_Module_Reference); ok && ext != nil {
+					mod_lit = ext.expression
+				}
+			}
+		}
+		if mod_lit == nil {
+			continue
+		}
+		if mod, ok := _import_lit_utf8(mod_lit); ok {
+			if _is_react_jsx_module(mod) {
+				return false
+			}
+			if _is_other_jsx_framework_module(mod) {
+				has_other = true
+			}
+		}
+	}
+	return has_other
+}
+
+@(private = "file", require_results)
+_file_eligible_for_react_leaked_cond :: #force_inline proc "contextless" (meta: program.Program_File_Meta) -> bool {
+	return _file_has_jsx(meta) && !_file_uses_other_jsx_framework_without_react(meta.prog)
+}
+
+@(private = "file", require_results)
 _has_eligible_files :: proc(prog: ^program.Program, include_non_jsx: bool) -> bool {
 	for meta in prog.files {
 		if !_is_eligible_user_file(meta) {
 			continue
 		}
-		if include_non_jsx || _file_has_jsx(meta) {
+		if include_non_jsx || _file_eligible_for_react_leaked_cond(meta) {
 			return true
 		}
 	}
@@ -421,7 +504,10 @@ _lint_single_file :: proc(
 		en_return_await       = lint_core.rule_enabled(rules, .Ts_Return_Await),
 		en_unnecessary_assert = lint_core.rule_enabled(rules, .Ts_No_Unnecessary_Type_Assertion),
 		en_no_constant_cond   = lint_core.rule_enabled(rules, .No_Constant_Condition),
-		en_react_leaked_cond  = lint_core.rule_enabled(rules, .React_No_Leaked_Conditional_Rendering) && _file_has_jsx(meta),
+		en_react_leaked_cond =
+			lint_core.rule_enabled(rules, .React_No_Leaked_Conditional_Rendering) &&
+			_file_has_jsx(meta) &&
+			!_file_uses_other_jsx_framework_without_react(meta.prog),
 	}
 	if !(ctx.en_floating_promises ||
 		ctx.en_misused_promises ||

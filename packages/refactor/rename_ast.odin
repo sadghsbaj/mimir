@@ -1638,8 +1638,8 @@ _rename_plan_object_member_file :: proc(
 				if bi, ok := target_vd.binding.(^ast.Binding_Ident); ok && bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
 					container_syms[bi.symbol_id] = {}
 				}
-				objs := make([dynamic]^ast.Object_Expr, 0, 4, salloc)
-				_collect_declarator_compound_objects(target_vd.init, &objs)
+				objs_buf: [4]^ast.Object_Expr
+				objs := _collect_declarator_compound_objects(target_vd.init, objs_buf[:], salloc)
 				// Collision check across all compound source objects of this declarator.
 				for obj in objs {
 					for item in obj.properties {
@@ -1860,25 +1860,55 @@ _find_enclosing_var_declarator :: proc(
 	return c.best
 }
 
-@(private = "file")
-_collect_declarator_compound_objects :: proc(init: ast.Expr, out: ^[dynamic]^ast.Object_Expr) {
+@(private = "file", require_results)
+_collect_declarator_compound_objects :: proc(
+	init: ast.Expr,
+	stack_buf: []^ast.Object_Expr,
+	overflow_alloc: mem.Allocator,
+) -> []^ast.Object_Expr {
 	u := _unwrap_expr_with_ts_casts(init)
 	#partial switch e in u {
 	case ^ast.Object_Expr:
 		if e != nil {
-			_, _ = append(out, e)
+			if len(stack_buf) >= 1 {
+				stack_buf[0] = e
+				return stack_buf[:1]
+			}
+			out := make([]^ast.Object_Expr, 1, overflow_alloc)
+			out[0] = e
+			return out
 		}
 	case ^ast.Call_Expr:
 		if e != nil && len(e.arguments) >= 2 && _is_object_assign_callee(e.callee) {
+			n := 0
+			overflow: [dynamic]^ast.Object_Expr
 			for arg in e.arguments[1:] {
 				if arg_expr, ok := ast.argument_as_expr(arg); ok {
 					if obj, is_obj := _unwrap_expr_with_ts_casts(arg_expr).(^ast.Object_Expr); is_obj && obj != nil {
-						_, _ = append(out, obj)
+						if overflow.allocator.procedure == nil {
+							if n < len(stack_buf) {
+								stack_buf[n] = obj
+								n += 1
+							} else {
+								overflow = make([dynamic]^ast.Object_Expr, 0, max(len(stack_buf) * 2, 4), overflow_alloc)
+								for prev in stack_buf[:n] {
+									_, _ = append(&overflow, prev)
+								}
+								_, _ = append(&overflow, obj)
+							}
+						} else {
+							_, _ = append(&overflow, obj)
+						}
 					}
 				}
 			}
+			if overflow.allocator.procedure != nil {
+				return overflow[:]
+			}
+			return stack_buf[:n]
 		}
 	}
+	return nil
 }
 
 @(private = "file", require_results)
@@ -2395,6 +2425,7 @@ _rename_discover_reexported_react_components :: proc(
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
 	task: ^_Rename_File_Task,
+	import_sites: []_Rename_Import_Site,
 	src_text: string,
 ) -> []_Rename_Exported_React_Comp {
 	tmp := arena.temp_begin(scratch)
@@ -2417,7 +2448,7 @@ _rename_discover_reexported_react_components :: proc(
 		comp_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
 		comp_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
 		comp_deep_ns_targets := make([dynamic]_Rename_Compound_NS_Target, 0, 4, salloc)
-		_collect_imported_react_component_syms(prog, task.import_sites[:], &comp_syms, &comp_ns_targets, &comp_deep_ns_targets)
+		_collect_imported_react_component_syms(prog, import_sites, &comp_syms, &comp_ns_targets, &comp_deep_ns_targets)
 		if len(comp_syms) == 0 && len(comp_ns_targets) == 0 && len(comp_deep_ns_targets) == 0 {
 			continue
 		}
@@ -2441,6 +2472,7 @@ _rename_discover_reexported_container_props :: proc(
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
 	task: ^_Rename_File_Task,
+	import_sites: []_Rename_Import_Site,
 	src_text: string,
 ) -> []_Rename_Exported_Container_Prop {
 	tmp := arena.temp_begin(scratch)
@@ -2462,7 +2494,7 @@ _rename_discover_reexported_container_props :: proc(
 
 		cprops := make([dynamic]_Typed_Prop_Entry, 0, 8, salloc)
 		cns_props := make([dynamic]_Typed_NS_Prop_Entry, 0, 4, salloc)
-		_collect_imported_container_props(prog, task.import_sites[:], &cprops, &cns_props)
+		_collect_imported_container_props(prog, import_sites, &cprops, &cns_props)
 		if len(cprops) == 0 && len(cns_props) == 0 {
 			continue
 		}
@@ -2614,8 +2646,8 @@ _collect_react_props_components_in_program :: proc(
 						s.comp_syms, ns_slice, s.comp_deep_ns_targets, s.fc_callbacks, &s.seen_fc,
 					)
 					// Also inspect compound sub-components in `export default Object.assign(Root, { Trigger: forwardRef<..., Props>(...) })`.
-					objs := make([dynamic]^ast.Object_Expr, 0, 2, s.alloc)
-					_collect_declarator_compound_objects(expr, &objs)
+					objs_buf: [4]^ast.Object_Expr
+					objs := _collect_declarator_compound_objects(expr, objs_buf[:], s.alloc)
 					for obj in objs {
 						for item in obj.properties {
 							if _, val_expr, m_ok := _compound_obj_item_member_expr(item); m_ok {
@@ -2653,8 +2685,8 @@ _collect_react_props_components_in_program :: proc(
 					// Compound sub-component discovery & local compound aliases (`const Tabs = Object.assign(..., { Trigger })`,
 					// `const Tabs = { Trigger: TabsTrigger }`, `const T = Tabs`, `const T = UI.Tabs`).
 					if s.comp_ns_targets != nil && n.init != nil {
-						objs := make([dynamic]^ast.Object_Expr, 0, 2, s.alloc)
-						_collect_declarator_compound_objects(n.init, &objs)
+						objs_buf: [4]^ast.Object_Expr
+						objs := _collect_declarator_compound_objects(n.init, objs_buf[:], s.alloc)
 						for obj in objs {
 							for item in obj.properties {
 								kname, val_expr, m_ok := _compound_obj_item_member_expr(item)
@@ -3182,8 +3214,8 @@ _collect_exported_react_comps :: proc(
 						}
 					}
 				}
-				objs := make([dynamic]^ast.Object_Expr, 0, 2, salloc)
-				_collect_declarator_compound_objects(d, &objs)
+				objs_buf: [4]^ast.Object_Expr
+				objs := _collect_declarator_compound_objects(d, objs_buf[:], salloc)
 				for obj in objs {
 					for item in obj.properties {
 						kname, val_expr, m_ok := _compound_obj_item_member_expr(item)
@@ -4814,6 +4846,16 @@ _rename_object_expr_prop :: proc(
 		_rename_object_expr_prop(out_arena, sf, cond.alternate, old_name, new_name, edits, depth + 1)
 		return
 	}
+	if log_e, is_log := u.(^ast.Logical_Expr); is_log && log_e != nil {
+		switch log_e.op {
+		case .Coalesce, .Or:
+			_rename_object_expr_prop(out_arena, sf, log_e.left, old_name, new_name, edits, depth + 1)
+			_rename_object_expr_prop(out_arena, sf, log_e.right, old_name, new_name, edits, depth + 1)
+		case .And:
+			_rename_object_expr_prop(out_arena, sf, log_e.right, old_name, new_name, edits, depth + 1)
+		}
+		return
+	}
 	obj, is_obj := u.(^ast.Object_Expr)
 	if !is_obj || obj == nil {
 		return
@@ -4867,6 +4909,16 @@ _rename_array_expr_elem_props :: proc(
 		_rename_array_expr_elem_props(out_arena, sf, cond.alternate, old_name, new_name, edits, depth + 1)
 		return
 	}
+	if log_e, is_log := u.(^ast.Logical_Expr); is_log && log_e != nil {
+		switch log_e.op {
+		case .Coalesce, .Or:
+			_rename_array_expr_elem_props(out_arena, sf, log_e.left, old_name, new_name, edits, depth + 1)
+			_rename_array_expr_elem_props(out_arena, sf, log_e.right, old_name, new_name, edits, depth + 1)
+		case .And:
+			_rename_array_expr_elem_props(out_arena, sf, log_e.right, old_name, new_name, edits, depth + 1)
+		}
+		return
+	}
 	arr, is_arr := u.(^ast.Array_Expr)
 	if !is_arr || arr == nil {
 		return
@@ -4897,6 +4949,16 @@ _rename_container_object_expr_props :: proc(
 	if cond, is_cond := u.(^ast.Conditional_Expr); is_cond && cond != nil {
 		_rename_container_object_expr_props(out_arena, sf, cond.consequent, container_type, tctx, old_name, new_name, edits, depth + 1)
 		_rename_container_object_expr_props(out_arena, sf, cond.alternate, container_type, tctx, old_name, new_name, edits, depth + 1)
+		return
+	}
+	if log_e, is_log := u.(^ast.Logical_Expr); is_log && log_e != nil {
+		switch log_e.op {
+		case .Coalesce, .Or:
+			_rename_container_object_expr_props(out_arena, sf, log_e.left, container_type, tctx, old_name, new_name, edits, depth + 1)
+			_rename_container_object_expr_props(out_arena, sf, log_e.right, container_type, tctx, old_name, new_name, edits, depth + 1)
+		case .And:
+			_rename_container_object_expr_props(out_arena, sf, log_e.right, container_type, tctx, old_name, new_name, edits, depth + 1)
+		}
 		return
 	}
 	obj, is_obj := u.(^ast.Object_Expr)

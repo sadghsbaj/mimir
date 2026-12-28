@@ -792,13 +792,21 @@ _rename_collect_affected_files :: proc(
 		export_name:     string,
 		is_container_ns: bool,
 	}
+	push_bfs :: proc(scratch: ^arena.Arena, q: ^[dynamic]BFS_Item, vis: ^map[string]struct{}, item: BFS_Item) {
+		key := _rename_arena_fmt(scratch, "%d:%d:%s:%d", item.file_id, len(item.export_name), item.export_name, 1 if item.is_container_ns else 0)
+		if _, seen := vis[key]; seen {
+			return
+		}
+		vis[key] = {}
+		_, _ = append(q, item)
+	}
 	queue := make([dynamic]BFS_Item, 0, 16, salloc)
 	visited := make(map[string]struct{}, 32, salloc)
 
 	if (canonical.kind == "enummem" || canonical.parent_kind == "ns") && len(canonical.parent_name) > 0 {
 		// B9d: For enum & TS namespace members, discover files importing the parent container
 		// so `Enum.OldMember` / `Namespace.oldHelper()` get renamed without renaming the container!
-		_, _ = append(&queue, BFS_Item{
+		push_bfs(scratch, &queue, &visited, BFS_Item{
 			file_id         = canonical.file_id,
 			export_name     = canonical.parent_name,
 			is_container_ns = true,
@@ -806,13 +814,13 @@ _rename_collect_affected_files :: proc(
 	} else if is_object_member {
 		// Compound object / React compound component members (`Tabs.Trigger`, `Card.Header`):
 		// propagate the parent container (`Tabs` / `Card`) through named, aliased, default, barrel, and namespace imports.
-		_, _ = append(&queue, BFS_Item{
+		push_bfs(scratch, &queue, &visited, BFS_Item{
 			file_id         = canonical.file_id,
 			export_name     = canonical.parent_name,
 			is_container_ns = true,
 		})
 		if canonical.parent_is_default {
-			_, _ = append(&queue, BFS_Item{
+			push_bfs(scratch, &queue, &visited, BFS_Item{
 				file_id         = canonical.file_id,
 				export_name     = "default",
 				is_container_ns = true,
@@ -831,7 +839,7 @@ _rename_collect_affected_files :: proc(
 				for sqlite.step(&astmt) == .ROW {
 					en := _rename_arena_clone(out_arena, sqlite.column_text(&astmt, 0))
 					if len(en) > 0 {
-						_, _ = append(&queue, BFS_Item{
+						push_bfs(scratch, &queue, &visited, BFS_Item{
 							file_id         = canonical.file_id,
 							export_name     = en,
 							is_container_ns = true,
@@ -843,13 +851,13 @@ _rename_collect_affected_files :: proc(
 	} else if ((is_class_member && !is_private_member) || is_iface_member) && len(canonical.parent_name) > 0 {
 		// BUG-4A-1 & BUG-4A-6: Propagate enclosing class / interface (and transitive subclasses,
 		// sub-interfaces, and implementing classes) through the import/re-export BFS!
-		_, _ = append(&queue, BFS_Item{
+		push_bfs(scratch, &queue, &visited, BFS_Item{
 			file_id         = canonical.file_id,
 			export_name     = canonical.parent_name,
 			is_container_ns = true,
 		})
 		if canonical.parent_is_default {
-			_, _ = append(&queue, BFS_Item{
+			push_bfs(scratch, &queue, &visited, BFS_Item{
 				file_id         = canonical.file_id,
 				export_name     = "default",
 				is_container_ns = true,
@@ -868,7 +876,7 @@ _rename_collect_affected_files :: proc(
 				for sqlite.step(&astmt) == .ROW {
 					en := _rename_arena_clone(out_arena, sqlite.column_text(&astmt, 0))
 					if len(en) > 0 {
-						_, _ = append(&queue, BFS_Item{
+						push_bfs(scratch, &queue, &visited, BFS_Item{
 							file_id         = canonical.file_id,
 							export_name     = en,
 							is_container_ns = true,
@@ -915,14 +923,14 @@ _rename_collect_affected_files :: proc(
 						_, _ = append(&sub_q, sub_id)
 						_, _ = ensure_task(db, out_arena, abs_root, sub_fid, sub_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 						if len(sub_name) > 0 {
-							_, _ = append(&queue, BFS_Item{
+							push_bfs(scratch, &queue, &visited, BFS_Item{
 								file_id         = sub_fid,
 								export_name     = sub_name,
 								is_container_ns = true,
 							})
 						}
 						if sub_def {
-							_, _ = append(&queue, BFS_Item{
+							push_bfs(scratch, &queue, &visited, BFS_Item{
 								file_id         = sub_fid,
 								export_name     = "default",
 								is_container_ns = true,
@@ -936,7 +944,7 @@ _rename_collect_affected_files :: proc(
 		// B7b: Check BOTH direct named export AND same-file `export { foo }` alias even when `is_default` is true
 		// (e.g. `export default function foo() {} export { foo };`)!
 		if len(canonical.export_name) > 0 && canonical.export_name == canonical.name && canonical.export_name != "default" {
-			_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.export_name})
+			push_bfs(scratch, &queue, &visited, BFS_Item{file_id = canonical.file_id, export_name = canonical.export_name})
 		} else {
 			// Check if `export { foo }` in the same file created an `export_alias` with `export_name == canonical.name`.
 			astmt, _, arc := sqlite.prepare(
@@ -950,7 +958,7 @@ _rename_collect_affected_files :: proc(
 				_ = sqlite.bind_int64(&astmt, 2, canonical.id)
 				_ = sqlite.bind_text(&astmt, 3, canonical.name)
 				if sqlite.step(&astmt) == .ROW {
-					_, _ = append(&queue, BFS_Item{file_id = canonical.file_id, export_name = canonical.name})
+					push_bfs(scratch, &queue, &visited, BFS_Item{file_id = canonical.file_id, export_name = canonical.name})
 				}
 			}
 		}
@@ -974,12 +982,6 @@ _rename_collect_affected_files :: proc(
 			cur := queue[head]
 			head += 1
 
-			vkey := _rename_arena_fmt(scratch, "%d:%s:%d", cur.file_id, cur.export_name, 1 if cur.is_container_ns else 0)
-			if _, seen := visited[vkey]; seen {
-				continue
-			}
-			visited[vkey] = {}
-
 			_ = sqlite.reset(&estmt)
 			_ = sqlite.clear_bindings(&estmt)
 			_ = sqlite.bind_int64(&estmt, 1, cur.file_id)
@@ -999,7 +1001,7 @@ _rename_collect_affected_files :: proc(
 						eff_imported := cur.export_name if (allow_ns_container && iname == "*") else iname
 						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 						if tok {
-							_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
+							_ = _append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
 								specifier       = spec,
 								imported_name   = eff_imported,
 								line            = eline,
@@ -1014,7 +1016,7 @@ _rename_collect_affected_files :: proc(
 					if iname == cur.export_name {
 						if cur.is_container_ns {
 							// Parent enum/namespace/container re-exported: propagate under `ename` as container without editing barrel!
-							_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename, is_container_ns = true})
+							push_bfs(scratch, &queue, &visited, BFS_Item{file_id = src_fid, export_name = ename, is_container_ns = true})
 							continue
 						}
 						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
@@ -1043,7 +1045,7 @@ _rename_collect_affected_files :: proc(
 									delete(b_bytes, alloc)
 								}
 								if should_prop {
-									_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename})
+									push_bfs(scratch, &queue, &visited, BFS_Item{file_id = src_fid, export_name = ename})
 								}
 							}
 						}
@@ -1052,7 +1054,7 @@ _rename_collect_affected_files :: proc(
 				case "reexport_all":
 					// `export * from "./a"` needs no textual edit itself, but transparently re-exports non-default `cur.export_name`!
 					if cur.export_name != "default" {
-						_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = cur.export_name, is_container_ns = cur.is_container_ns})
+						push_bfs(scratch, &queue, &visited, BFS_Item{file_id = src_fid, export_name = cur.export_name, is_container_ns = cur.is_container_ns})
 					}
 				}
 			}
@@ -1082,6 +1084,30 @@ _rename_collect_affected_files :: proc(
 			prop_name:   string,
 			is_array:    bool,
 		}
+		push_comp_bfs :: proc(scratch: ^arena.Arena, q: ^[dynamic]Comp_BFS_Item, vis: ^map[string]struct{}, item: Comp_BFS_Item) {
+			key := _rename_arena_fmt(scratch, "%d:%d:%s:%d:%s", item.file_id, len(item.export_name), item.export_name, len(item.compound_member), item.compound_member)
+			if _, seen := vis[key]; seen {
+				return
+			}
+			vis[key] = {}
+			_, _ = append(q, item)
+		}
+		push_fn_bfs :: proc(scratch: ^arena.Arena, q: ^[dynamic]Fn_BFS_Item, vis: ^map[string]struct{}, item: Fn_BFS_Item) {
+			key := _rename_arena_fmt(scratch, "%d:%d:%s:%d:%d", item.file_id, len(item.export_name), item.export_name, item.param_idx, 1 if item.is_array else 0)
+			if _, seen := vis[key]; seen {
+				return
+			}
+			vis[key] = {}
+			_, _ = append(q, item)
+		}
+		push_cprop_bfs :: proc(scratch: ^arena.Arena, q: ^[dynamic]Container_Prop_BFS_Item, vis: ^map[string]struct{}, item: Container_Prop_BFS_Item) {
+			key := _rename_arena_fmt(scratch, "%d:%d:%s:%d:%s:%d", item.file_id, len(item.export_name), item.export_name, len(item.prop_name), item.prop_name, 1 if item.is_array else 0)
+			if _, seen := vis[key]; seen {
+				return
+			}
+			vis[key] = {}
+			_, _ = append(q, item)
+		}
 
 		comp_queue := make([dynamic]Comp_BFS_Item, 0, 8, salloc)
 		comp_visited := make(map[string]struct{}, 16, salloc)
@@ -1100,14 +1126,14 @@ _rename_collect_affected_files :: proc(
 				exps := _rename_discover_iface_exports(out_arena, scratch, t, canonical, string(src_bytes))
 				delete(src_bytes, alloc)
 				for rc in exps.react_comps {
-					_, _ = append(&comp_queue, Comp_BFS_Item{
+					push_comp_bfs(scratch, &comp_queue, &comp_visited, Comp_BFS_Item{
 						file_id         = t.file_id,
 						export_name     = rc.export_name,
 						compound_member = rc.compound_member,
 					})
 				}
 				for tf in exps.typed_fns {
-					_, _ = append(&fn_queue, Fn_BFS_Item{
+					push_fn_bfs(scratch, &fn_queue, &fn_visited, Fn_BFS_Item{
 						file_id     = t.file_id,
 						export_name = tf.export_name,
 						param_idx   = tf.param_idx,
@@ -1115,7 +1141,7 @@ _rename_collect_affected_files :: proc(
 					})
 				}
 				for cp in exps.container_props {
-					_, _ = append(&cprop_queue, Container_Prop_BFS_Item{
+					push_cprop_bfs(scratch, &cprop_queue, &cprop_visited, Container_Prop_BFS_Item{
 						file_id     = t.file_id,
 						export_name = cp.export_name,
 						prop_name   = cp.prop_name,
@@ -1149,12 +1175,6 @@ _rename_collect_affected_files :: proc(
 					cur := comp_queue[chead]
 					chead += 1
 
-					ckey := _rename_arena_fmt(scratch, "%d:%s:%s", cur.file_id, cur.export_name, cur.compound_member)
-					if _, seen := comp_visited[ckey]; seen {
-						continue
-					}
-					comp_visited[ckey] = {}
-
 					_ = sqlite.reset(&cstmt)
 					_ = sqlite.clear_bindings(&cstmt)
 					_ = sqlite.bind_int64(&cstmt, 1, cur.file_id)
@@ -1173,27 +1193,29 @@ _rename_collect_affected_files :: proc(
 								tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 								if tok {
 									eff_imported := cur.export_name if iname == "*" else iname
-									_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
+									new_site := _Rename_Import_Site{
 										specifier          = spec,
 										imported_name      = eff_imported,
 										line               = eline,
 										is_namespace       = iname == "*",
 										is_react_component = true,
 										compound_member    = cur.compound_member,
-									})
+									}
+									added := _append_unique_import_site(&task_list[tidx].import_sites, new_site)
 									// If this consumer file is itself imported by other files, check if it
 									// re-exports a wrapped/aliased/compound component (e.g. `export const MemoTable = memo(DataTable)`,
 									// `export const MyTabs = Object.assign(Base, { Trigger: TabsTrigger })`, or `export default DataTable`).
-									if hirc == .OK && _rename_is_js_ts_kind(task_list[tidx].file_kind) {
+									if added && hirc == .OK && _rename_is_js_ts_kind(task_list[tidx].file_kind) {
 										_ = sqlite.reset(&has_imp_stmt)
 										_ = sqlite.clear_bindings(&has_imp_stmt)
 										_ = sqlite.bind_int64(&has_imp_stmt, 1, src_fid)
 										if sqlite.step(&has_imp_stmt) == .ROW {
 											if src_bytes, r_err := os.read_entire_file(task_list[tidx].abs_path, alloc); r_err == nil {
-												re_exps := _rename_discover_reexported_react_components(out_arena, scratch, &task_list[tidx], string(src_bytes))
+												new_sites := [1]_Rename_Import_Site{new_site}
+												re_exps := _rename_discover_reexported_react_components(out_arena, scratch, &task_list[tidx], new_sites[:], string(src_bytes))
 												delete(src_bytes, alloc)
 												for re_comp in re_exps {
-													_, _ = append(&comp_queue, Comp_BFS_Item{
+													push_comp_bfs(scratch, &comp_queue, &comp_visited, Comp_BFS_Item{
 														file_id         = src_fid,
 														export_name     = re_comp.export_name,
 														compound_member = re_comp.compound_member,
@@ -1207,7 +1229,7 @@ _rename_collect_affected_files :: proc(
 
 						case "reexport_named":
 							if iname == cur.export_name {
-								_, _ = append(&comp_queue, Comp_BFS_Item{
+								push_comp_bfs(scratch, &comp_queue, &comp_visited, Comp_BFS_Item{
 									file_id         = src_fid,
 									export_name     = ename,
 									compound_member = cur.compound_member,
@@ -1216,7 +1238,7 @@ _rename_collect_affected_files :: proc(
 
 						case "reexport_all":
 							if cur.export_name != "default" {
-								_, _ = append(&comp_queue, Comp_BFS_Item{
+								push_comp_bfs(scratch, &comp_queue, &comp_visited, Comp_BFS_Item{
 									file_id         = src_fid,
 									export_name     = cur.export_name,
 									compound_member = cur.compound_member,
@@ -1244,12 +1266,6 @@ _rename_collect_affected_files :: proc(
 					cur := fn_queue[fhead]
 					fhead += 1
 
-					fkey := _rename_arena_fmt(scratch, "%d:%s:%d:%d", cur.file_id, cur.export_name, cur.param_idx, 1 if cur.is_array else 0)
-					if _, seen := fn_visited[fkey]; seen {
-						continue
-					}
-					fn_visited[fkey] = {}
-
 					_ = sqlite.reset(&fstmt)
 					_ = sqlite.clear_bindings(&fstmt)
 					_ = sqlite.bind_int64(&fstmt, 1, cur.file_id)
@@ -1268,7 +1284,7 @@ _rename_collect_affected_files :: proc(
 								tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 								if tok {
 									eff_imported := cur.export_name if iname == "*" else iname
-									_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
+									_ = _append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
 										specifier         = spec,
 										imported_name     = eff_imported,
 										line              = eline,
@@ -1282,7 +1298,7 @@ _rename_collect_affected_files :: proc(
 
 						case "reexport_named":
 							if iname == cur.export_name {
-								_, _ = append(&fn_queue, Fn_BFS_Item{
+								push_fn_bfs(scratch, &fn_queue, &fn_visited, Fn_BFS_Item{
 									file_id     = src_fid,
 									export_name = ename,
 									param_idx   = cur.param_idx,
@@ -1292,7 +1308,7 @@ _rename_collect_affected_files :: proc(
 
 						case "reexport_all":
 							if cur.export_name != "default" {
-								_, _ = append(&fn_queue, Fn_BFS_Item{
+								push_fn_bfs(scratch, &fn_queue, &fn_visited, Fn_BFS_Item{
 									file_id     = src_fid,
 									export_name = cur.export_name,
 									param_idx   = cur.param_idx,
@@ -1321,12 +1337,6 @@ _rename_collect_affected_files :: proc(
 					cur := cprop_queue[cphead]
 					cphead += 1
 
-					cpkey := _rename_arena_fmt(scratch, "%d:%s:%s:%d", cur.file_id, cur.export_name, cur.prop_name, 1 if cur.is_array else 0)
-					if _, seen := cprop_visited[cpkey]; seen {
-						continue
-					}
-					cprop_visited[cpkey] = {}
-
 					_ = sqlite.reset(&cpstmt)
 					_ = sqlite.clear_bindings(&cpstmt)
 					_ = sqlite.bind_int64(&cpstmt, 1, cur.file_id)
@@ -1345,7 +1355,7 @@ _rename_collect_affected_files :: proc(
 								tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 								if tok {
 									eff_imported := cur.export_name if iname == "*" else iname
-									_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
+									new_site := _Rename_Import_Site{
 										specifier          = spec,
 										imported_name      = eff_imported,
 										line               = eline,
@@ -1353,19 +1363,21 @@ _rename_collect_affected_files :: proc(
 										is_container_prop  = true,
 										container_prop     = cur.prop_name,
 										container_is_array = cur.is_array,
-									})
+									}
+									added := _append_unique_import_site(&task_list[tidx].import_sites, new_site)
 									// If this consumer file is itself imported by other files, check if it exports
 									// sub-interfaces / type aliases extending or aliasing the imported container type.
-									if hirc == .OK && _rename_is_js_ts_kind(task_list[tidx].file_kind) {
+									if added && hirc == .OK && _rename_is_js_ts_kind(task_list[tidx].file_kind) {
 										_ = sqlite.reset(&has_imp_stmt)
 										_ = sqlite.clear_bindings(&has_imp_stmt)
 										_ = sqlite.bind_int64(&has_imp_stmt, 1, src_fid)
 										if sqlite.step(&has_imp_stmt) == .ROW {
 											if src_bytes, r_err := os.read_entire_file(task_list[tidx].abs_path, alloc); r_err == nil {
-												re_cps := _rename_discover_reexported_container_props(out_arena, scratch, &task_list[tidx], string(src_bytes))
+												new_sites := [1]_Rename_Import_Site{new_site}
+												re_cps := _rename_discover_reexported_container_props(out_arena, scratch, &task_list[tidx], new_sites[:], string(src_bytes))
 												delete(src_bytes, alloc)
 												for re_cp in re_cps {
-													_, _ = append(&cprop_queue, Container_Prop_BFS_Item{
+													push_cprop_bfs(scratch, &cprop_queue, &cprop_visited, Container_Prop_BFS_Item{
 														file_id     = src_fid,
 														export_name = re_cp.export_name,
 														prop_name   = re_cp.prop_name,
@@ -1380,7 +1392,7 @@ _rename_collect_affected_files :: proc(
 
 						case "reexport_named":
 							if iname == cur.export_name {
-								_, _ = append(&cprop_queue, Container_Prop_BFS_Item{
+								push_cprop_bfs(scratch, &cprop_queue, &cprop_visited, Container_Prop_BFS_Item{
 									file_id     = src_fid,
 									export_name = ename,
 									prop_name   = cur.prop_name,
@@ -1390,7 +1402,7 @@ _rename_collect_affected_files :: proc(
 
 						case "reexport_all":
 							if cur.export_name != "default" {
-								_, _ = append(&cprop_queue, Container_Prop_BFS_Item{
+								push_cprop_bfs(scratch, &cprop_queue, &cprop_visited, Container_Prop_BFS_Item{
 									file_id     = src_fid,
 									export_name = cur.export_name,
 									prop_name   = cur.prop_name,
@@ -1413,7 +1425,7 @@ _rename_collect_affected_files :: proc(
 }
 
 @(private = "file")
-_append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _Rename_Import_Site) {
+_append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _Rename_Import_Site) -> bool {
 	for ex in list {
 		if ex.specifier == site.specifier &&
 		   ex.imported_name == site.imported_name &&
@@ -1428,10 +1440,11 @@ _append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _R
 		   ex.container_prop == site.container_prop &&
 		   ex.container_is_array == site.container_is_array &&
 		   ex.compound_member == site.compound_member {
-			return
+			return false
 		}
 	}
 	_, _ = append(list, site)
+	return true
 }
 
 @(private = "file")

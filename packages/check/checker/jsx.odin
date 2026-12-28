@@ -1396,6 +1396,11 @@ _build_jsx_attributes_type :: proc(
 	explicit_children_attr := false
 	has_spread := false
 	has_spread_any := false
+	generic_spreads: [dynamic]ct.Type_Id
+	defer if generic_spreads.allocator.procedure != nil {
+		delete(generic_spreads)
+	}
+	spread_acc := ct.TYPE_NONE
 
 	// Track seen explicit attribute names for duplicate attribute checking (inline buffer, zero heap for <=16 attrs).
 	seen_inline: [16]str.Atom
@@ -1414,23 +1419,42 @@ _build_jsx_attributes_type :: proc(
 			has_spread = true
 			spread_ctx := ct.TYPE_NONE
 			if contextual_props != ct.TYPE_NONE && contextual_props != ct.TYPE_ANY && contextual_props != ct.TYPE_UNKNOWN {
-				if _, is_obj := ast.expr_without_parens(sp_attr.argument).(^ast.Object_Expr); is_obj {
+				#partial switch _ in ast.expr_without_parens(sp_attr.argument) {
+				case ^ast.Object_Expr, ^ast.Conditional_Expr, ^ast.Logical_Expr:
 					spread_ctx = contextual_props
 				}
 			}
 			spread_t := check_expr(c, file_id, sp_attr.argument, spread_ctx)
-			sf := ct.store_flags(&c.store, spread_t)
-			if .Any in sf {
-				has_spread_any = true
-				continue
-			}
-			if (sf & (ct.Type_Flags{.Error_Flag, .Object, .Non_Primitive, .Intersection, .Union, .Type_Parameter})) == {} {
+			if !_is_valid_spread_type(c, spread_t) {
 				if !skip_context_sensitive {
 					emit_diag(c, file_id, sp_attr.span, diag.DIAG_T_SPREAD_TYPE, "spread_must_be_object", "object", type_string(c, spread_t))
 				}
 				continue
 			}
-			_merge_spread_props(c, mb_mark, &fresh_diffs, spread_t)
+			if spread_t == ct.TYPE_ANY {
+				has_spread_any = true
+				continue
+			}
+			if ct.store_kind(&c.store, spread_t) == .Union {
+				collapsed_t, collapsed_opt, can_collapse := _try_collapse_nullable_union_spread(c, spread_t)
+				if can_collapse {
+					if collapsed_t != ct.TYPE_NONE {
+						if collapsed_opt {
+							_merge_optional_spread_props(c, mb_mark, &fresh_diffs, collapsed_t)
+						} else {
+							_merge_spread_props(c, mb_mark, &fresh_diffs, collapsed_t, &generic_spreads)
+						}
+					}
+					continue
+				}
+				chunk := _flush_object_spread_chunk(c, mb_mark, &fresh_diffs, &generic_spreads)
+				if chunk != ct.TYPE_NONE {
+					spread_acc = _spread_combine_types(c, spread_acc, chunk, 0)
+				}
+				spread_acc = _spread_combine_types(c, spread_acc, spread_t, 0)
+				continue
+			}
+			_merge_spread_props(c, mb_mark, &fresh_diffs, spread_t, &generic_spreads)
 			continue
 		}
 
@@ -1554,6 +1578,13 @@ _build_jsx_attributes_type :: proc(
 	if has_spread_any {
 		return ct.TYPE_ANY
 	}
+	if spread_acc != ct.TYPE_NONE {
+		tail := _flush_object_spread_chunk(c, mb_mark, &fresh_diffs, &generic_spreads)
+		if tail != ct.TYPE_NONE {
+			spread_acc = _spread_combine_types(c, spread_acc, tail, 0)
+		}
+		return spread_acc
+	}
 	member_builder_freeze(c, obj_id, mb_mark)
 	_fresh_reg_diff_apply(c, mb_mark, &fresh_diffs)
 	member_builder_freeze(c, reg_id, mb_mark)
@@ -1562,6 +1593,13 @@ _build_jsx_attributes_type :: proc(
 		ct.store_header(&c.store, obj_id).object_flags -= {.Fresh_Literal}
 	}
 	ct.store_object(&c.store, obj_id).regular_type = reg_id
+	if len(generic_spreads) > 0 {
+		if obj_data := ct.store_object(&c.store, obj_id); obj_data != nil && (len(ct.object_props(&c.store, obj_data)) > 0 || len(ct.object_index_infos(&c.store, obj_data)) > 0) {
+			_, _ = append(&generic_spreads, obj_id)
+		}
+		inter, _ := ct.make_intersection(&c.store, generic_spreads[:])
+		return inter
+	}
 	return obj_id
 }
 

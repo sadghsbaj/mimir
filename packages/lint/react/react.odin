@@ -339,6 +339,9 @@ lint_source :: proc(
 // =============================================================================
 
 @(private = "package")
+MAX_REACT_WALK_DEPTH :: 512
+
+@(private = "package")
 _React_Rule :: enum u8 {
 	Rules_Of_Hooks,
 	Jsx_Key,
@@ -515,6 +518,7 @@ _React_Linter :: struct {
 	local_inited:           bool,
 	stopped:                bool,
 	enclosing_comp_or_hook: int,
+	walk_depth:             int,
 
 	// Stack-backed function & array-index-param stacks (zero memset, zero alloc).
 	fn_stack:         ^[64]_Fn_Frame,

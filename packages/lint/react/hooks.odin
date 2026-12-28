@@ -27,7 +27,13 @@ _visit_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt, track_early_exit: boo
 		}
 		_visit_stmt(l, stmt)
 		if track_early_exit && frame != nil && frame.is_render_sync && !frame.seen_early_exit {
-			if _stmt_may_exit_fn(stmt) {
+			_, is_block := stmt.(^ast.Block_Stmt)
+			block_already_tracked := is_block &&
+				frame.branch_depth == 0 &&
+				frame.loop_depth == 0 &&
+				frame.try_catch_depth == 0 &&
+				frame.finally_depth == 0
+			if !block_already_tracked && _stmt_may_exit_fn(stmt) {
 				frame.seen_early_exit = true
 			}
 		}
@@ -36,9 +42,12 @@ _visit_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt, track_early_exit: boo
 
 @(private = "package")
 _visit_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
-	if l.stopped || stmt == nil {
+	if l.stopped || stmt == nil || l.walk_depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
+	l.walk_depth += 1
+	defer l.walk_depth -= 1
+
 	frame := _cur_fn(l)
 	switch s in stmt {
 	case ^ast.Invalid_Stmt, ^ast.Empty_Stmt, ^ast.Debugger_Stmt, ^ast.Continue_Stmt, ^ast.Break_Stmt:
@@ -59,6 +68,19 @@ _visit_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 
 	case ^ast.Expr_Stmt:
 		if s != nil {
+			// X14810 lazy-init exemption: ONLY standalone statement `ref.current ??= create();`
+			// (never `return (ref.current ??= ...)` or `const v = (ref.current ??= ...)`).
+			if (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) && frame != nil && frame.is_render_sync {
+				if assign, is_assign := _unwrap_expr(s.expression).(^ast.Assignment_Expr); is_assign && assign != nil && assign.op == .Logical_Nullish {
+					bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
+					if _is_assign_target_ref_current(l, bindings_frame, assign.left) {
+						frame.branch_depth += 1
+						_visit_expr(l, assign.right)
+						frame.branch_depth -= 1
+						return
+					}
+				}
+			}
 			_visit_expr(l, s.expression)
 		}
 
@@ -399,13 +421,25 @@ _visit_var_decl :: proc(l: ^_React_Linter, decl: ^ast.Variable_Declaration) {
 			if init == nil {
 				continue
 			}
-			eff_name := var_name if len(var_name) > 0 else (init.name.name if init.name != nil else "")
+			eff_name := ""
+			diag_span := var_span
+			if _is_component_name(var_name) || _is_hook_name(var_name) {
+				eff_name = var_name
+			} else if init.name != nil && (_is_component_name(init.name.name) || _is_hook_name(init.name.name)) {
+				eff_name = init.name.name
+				diag_span = init.name.span
+			} else if len(var_name) > 0 {
+				eff_name = var_name
+			} else if init.name != nil {
+				eff_name = init.name.name
+				diag_span = init.name.span
+			}
 			kind := _classify_named_fn(l, eff_name, init.body.statements if init.body != nil else nil, nil)
 			if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(eff_name) {
 				_emit_diag(
 					l,
 					.React_No_Nested_Component_Definitions,
-					var_span,
+					diag_span,
 					expected = "top-level component definition",
 					found    = eff_name,
 					hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
@@ -597,9 +631,11 @@ _visit_formal_parameters :: proc(l: ^_React_Linter, params: ^ast.Formal_Paramete
 
 @(private = "file")
 _visit_binding_pattern :: proc(l: ^_React_Linter, pat: ast.Binding_Pattern) {
-	if pat == nil {
+	if pat == nil || l.stopped || l.walk_depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
+	l.walk_depth += 1
+	defer l.walk_depth -= 1
 	switch p in pat {
 	case ^ast.Invalid_Binding, ^ast.Binding_Ident:
 	case ^ast.Assignment_Pattern:
@@ -637,9 +673,11 @@ _visit_binding_pattern :: proc(l: ^_React_Linter, pat: ast.Binding_Pattern) {
 
 @(private = "file")
 _visit_assign_target :: proc(l: ^_React_Linter, target: ast.Assign_Target) {
-	if target == nil {
+	if target == nil || l.stopped || l.walk_depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
+	l.walk_depth += 1
+	defer l.walk_depth -= 1
 	switch t in target {
 	case ^ast.Invalid_Expr, ^ast.Ident_Ref:
 	case ^ast.Static_Member_Expr:
@@ -720,9 +758,12 @@ _visit_assign_target :: proc(l: ^_React_Linter, target: ast.Assign_Target) {
 
 @(private = "package")
 _visit_expr :: proc(l: ^_React_Linter, expr: ast.Expr) {
-	if l.stopped || expr == nil {
+	if l.stopped || expr == nil || l.walk_depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
+	l.walk_depth += 1
+	defer l.walk_depth -= 1
+
 	frame := _cur_fn(l)
 	switch e in expr {
 	case ^ast.Invalid_Expr, ^ast.Host_Expr, ^ast.Boolean_Literal, ^ast.Null_Literal,
@@ -819,18 +860,15 @@ _visit_expr :: proc(l: ^_React_Linter, expr: ast.Expr) {
 
 	case ^ast.Assignment_Expr:
 		if e != nil {
-			// X14810 lazy-init exemption: `ref.current ??= new Map()`.
-			if e.op == .Logical_Nullish && (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) {
-				if frame != nil && frame.is_render_sync {
-					bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
-					if _is_assign_target_ref_current(l, bindings_frame, e.left) {
-						_visit_expr(l, e.right)
-						return
-					}
-				}
-			}
 			_visit_assign_target(l, e.left)
+			is_short_circuit := e.op == .Logical_And || e.op == .Logical_Or || e.op == .Logical_Nullish
+			if is_short_circuit && frame != nil {
+				frame.branch_depth += 1
+			}
 			_visit_expr(l, e.right)
+			if is_short_circuit && frame != nil {
+				frame.branch_depth -= 1
+			}
 		}
 
 	case ^ast.Sequence_Expr:
@@ -1396,12 +1434,16 @@ _scan_sync_effect_stmts :: proc(
 	stmts: []ast.Stmt,
 	is_async: bool,
 	seen_await: ^bool,
+	depth: int = 0,
 ) {
+	if depth >= MAX_REACT_WALK_DEPTH {
+		return
+	}
 	for stmt in stmts {
 		if l.stopped || (is_async && seen_await^) {
 			return
 		}
-		_scan_sync_effect_stmt(l, comp_frame, stmt, is_async, seen_await)
+		_scan_sync_effect_stmt(l, comp_frame, stmt, is_async, seen_await, depth + 1)
 	}
 }
 
@@ -1412,102 +1454,103 @@ _scan_sync_effect_stmt :: proc(
 	stmt: ast.Stmt,
 	is_async: bool,
 	seen_await: ^bool,
+	depth: int = 0,
 ) {
-	if stmt == nil || l.stopped || (is_async && seen_await^) {
+	if stmt == nil || l.stopped || (is_async && seen_await^) || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	#partial switch s in stmt {
 	case ^ast.Block_Stmt:
 		if s != nil {
-			_scan_sync_effect_stmts(l, comp_frame, s.body, is_async, seen_await)
+			_scan_sync_effect_stmts(l, comp_frame, s.body, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Expr_Stmt:
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Variable_Declaration:
 		if s != nil {
 			for &vd in s.declarations {
 				if vd.init != nil {
-					_scan_sync_effect_expr(l, comp_frame, vd.init, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, vd.init, is_async, seen_await, depth + 1)
 				}
 			}
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await)
-			_scan_sync_effect_stmt(l, comp_frame, s.consequent, is_async, seen_await)
-			_scan_sync_effect_stmt(l, comp_frame, s.alternate, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await, depth + 1)
+			_scan_sync_effect_stmt(l, comp_frame, s.consequent, is_async, seen_await, depth + 1)
+			_scan_sync_effect_stmt(l, comp_frame, s.alternate, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Switch_Stmt:
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.discriminant, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.discriminant, is_async, seen_await, depth + 1)
 			for sc in s.cases {
 				if sc != nil {
-					_scan_sync_effect_expr(l, comp_frame, sc.test, is_async, seen_await)
-					_scan_sync_effect_stmts(l, comp_frame, sc.consequent, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, sc.test, is_async, seen_await, depth + 1)
+					_scan_sync_effect_stmts(l, comp_frame, sc.consequent, is_async, seen_await, depth + 1)
 				}
 			}
 		}
 	case ^ast.While_Stmt:
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await)
-			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await, depth + 1)
+			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Do_While_Stmt:
 		if s != nil {
-			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await)
+			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await, depth + 1)
 		}
 	case ^ast.For_Stmt:
 		if s != nil {
 			if s.init != nil {
 				switch init in s.init {
 				case ^ast.Variable_Declaration:
-					_scan_sync_effect_stmt(l, comp_frame, init, is_async, seen_await)
+					_scan_sync_effect_stmt(l, comp_frame, init, is_async, seen_await, depth + 1)
 				case ast.Expr:
-					_scan_sync_effect_expr(l, comp_frame, init, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, init, is_async, seen_await, depth + 1)
 				}
 			}
-			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, s.update, is_async, seen_await)
-			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.test, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, s.update, is_async, seen_await, depth + 1)
+			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await, depth + 1)
 		}
 	case ^ast.For_In_Stmt:
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.right, is_async, seen_await)
-			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.right, is_async, seen_await, depth + 1)
+			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await, depth + 1)
 		}
 	case ^ast.For_Of_Stmt:
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.right, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.right, is_async, seen_await, depth + 1)
 			if s.await {
 				seen_await^ = true
 				return
 			}
-			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await)
+			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Try_Stmt:
 		if s != nil {
 			if s.block != nil {
-				_scan_sync_effect_stmts(l, comp_frame, s.block.body, is_async, seen_await)
+				_scan_sync_effect_stmts(l, comp_frame, s.block.body, is_async, seen_await, depth + 1)
 			}
 			if s.handler != nil && s.handler.body != nil {
-				_scan_sync_effect_stmts(l, comp_frame, s.handler.body.body, is_async, seen_await)
+				_scan_sync_effect_stmts(l, comp_frame, s.handler.body.body, is_async, seen_await, depth + 1)
 			}
 			if s.finalizer != nil {
-				_scan_sync_effect_stmts(l, comp_frame, s.finalizer.body, is_async, seen_await)
+				_scan_sync_effect_stmts(l, comp_frame, s.finalizer.body, is_async, seen_await, depth + 1)
 			}
 		}
 	case ^ast.Labeled_Stmt:
 		if s != nil {
-			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await)
+			_scan_sync_effect_stmt(l, comp_frame, s.body, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Return_Stmt:
 		// Cleanup `return () => { setState(...) }` is a nested function -> never descended into.
 		// Still scan non-function expressions (e.g. `return setState(1)`).
 		if s != nil {
-			_scan_sync_effect_expr(l, comp_frame, s.argument, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, s.argument, is_async, seen_await, depth + 1)
 		}
 	}
 }
@@ -1519,8 +1562,9 @@ _scan_sync_effect_expr :: proc(
 	expr: ast.Expr,
 	is_async: bool,
 	seen_await: ^bool,
+	depth: int = 0,
 ) {
-	if expr == nil || l.stopped || (is_async && seen_await^) {
+	if expr == nil || l.stopped || (is_async && seen_await^) || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	#partial switch e in expr {
@@ -1530,7 +1574,7 @@ _scan_sync_effect_expr :: proc(
 
 	case ^ast.Await_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.argument, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.argument, is_async, seen_await, depth + 1)
 			seen_await^ = true
 		}
 
@@ -1550,70 +1594,70 @@ _scan_sync_effect_expr :: proc(
 				)
 			}
 		}
-		_scan_sync_effect_expr(l, comp_frame, e.callee, is_async, seen_await)
+		_scan_sync_effect_expr(l, comp_frame, e.callee, is_async, seen_await, depth + 1)
 		for arg in e.arguments {
 			if sp_el, ok := arg.(^ast.Spread_Element); ok {
 				if sp_el != nil {
-					_scan_sync_effect_expr(l, comp_frame, sp_el.argument, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, sp_el.argument, is_async, seen_await, depth + 1)
 				}
 			} else if sub, ok2 := ast.argument_as_expr(arg); ok2 {
-				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await, depth + 1)
 			}
 		}
 
 	case ^ast.Paren_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_As_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Type_Assertion:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Instantiation_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Unary_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.argument, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.argument, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Binary_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.left, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.left, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Logical_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.left, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.left, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Conditional_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.test, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, e.consequent, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, e.alternate, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.test, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, e.consequent, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, e.alternate, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Assignment_Expr:
 		if e != nil {
-			_scan_sync_effect_assign_target(l, comp_frame, e.left, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await)
+			_scan_sync_effect_assign_target(l, comp_frame, e.left, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Sequence_Expr:
 		if e != nil {
 			for sub in e.expressions {
-				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await, depth + 1)
 			}
 		}
 	case ^ast.Array_Expr:
@@ -1623,11 +1667,11 @@ _scan_sync_effect_expr :: proc(
 				case ^ast.Elision:
 				case ^ast.Spread_Element:
 					if item != nil {
-						_scan_sync_effect_expr(l, comp_frame, item.argument, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, item.argument, is_async, seen_await, depth + 1)
 					}
 				case:
 					if sub, ok := ast.array_elem_as_expr(el); ok {
-						_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await, depth + 1)
 					}
 				}
 			}
@@ -1638,21 +1682,21 @@ _scan_sync_effect_expr :: proc(
 				switch p in prop {
 				case ^ast.Spread_Element:
 					if p != nil {
-						_scan_sync_effect_expr(l, comp_frame, p.argument, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, p.argument, is_async, seen_await, depth + 1)
 					}
 				case ^ast.Object_Property:
 					if p != nil {
 						if .Computed in p.flags && p.key != nil {
 							if ke, ok := ast.property_key_as_expr(p.key); ok {
-								_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await)
+								_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await, depth + 1)
 							}
 						}
-						_scan_sync_effect_expr(l, comp_frame, p.value, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, p.value, is_async, seen_await, depth + 1)
 					}
 				case ^ast.Object_Method_Property:
 					if p != nil && (.Computed in p.flags) && p.key != nil {
 						if ke, ok := ast.property_key_as_expr(p.key); ok {
-							_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await)
+							_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await, depth + 1)
 						}
 					}
 				}
@@ -1661,15 +1705,15 @@ _scan_sync_effect_expr :: proc(
 	case ^ast.Template_Literal:
 		if e != nil {
 			for sub in e.expressions {
-				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await, depth + 1)
 			}
 		}
 	case ^ast.Tagged_Template_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.tag, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.tag, is_async, seen_await, depth + 1)
 			if e.quasi != nil {
 				for sub in e.quasi.expressions {
-					_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await, depth + 1)
 				}
 			}
 		}
@@ -1677,45 +1721,45 @@ _scan_sync_effect_expr :: proc(
 		if e != nil {
 			switch ce in e.expression {
 			case ^ast.Call_Expr:
-				_scan_sync_effect_expr(l, comp_frame, ce, is_async, seen_await)
+				_scan_sync_effect_expr(l, comp_frame, ce, is_async, seen_await, depth + 1)
 			case ^ast.Static_Member_Expr:
 				if ce != nil {
-					_scan_sync_effect_expr(l, comp_frame, ce.object, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, ce.object, is_async, seen_await, depth + 1)
 				}
 			case ^ast.Computed_Member_Expr:
 				if ce != nil {
-					_scan_sync_effect_expr(l, comp_frame, ce.object, is_async, seen_await)
-					_scan_sync_effect_expr(l, comp_frame, ce.expression, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, ce.object, is_async, seen_await, depth + 1)
+					_scan_sync_effect_expr(l, comp_frame, ce.expression, is_async, seen_await, depth + 1)
 				}
 			case ^ast.Private_Field_Expr:
 				if ce != nil {
-					_scan_sync_effect_expr(l, comp_frame, ce.object, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, ce.object, is_async, seen_await, depth + 1)
 				}
 			case ^ast.Ts_Non_Null_Expr:
 				if ce != nil {
-					_scan_sync_effect_expr(l, comp_frame, ce.expression, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, ce.expression, is_async, seen_await, depth + 1)
 				}
 			}
 		}
 	case ^ast.Static_Member_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.object, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.object, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Computed_Member_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.object, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.object, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.New_Expr:
 		if e != nil {
-			_scan_sync_effect_expr(l, comp_frame, e.callee, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, e.callee, is_async, seen_await, depth + 1)
 			for arg in e.arguments {
 				if sp_el, ok := arg.(^ast.Spread_Element); ok {
 					if sp_el != nil {
-						_scan_sync_effect_expr(l, comp_frame, sp_el.argument, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, sp_el.argument, is_async, seen_await, depth + 1)
 					}
 				} else if sub, ok2 := ast.argument_as_expr(arg); ok2 {
-					_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+					_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await, depth + 1)
 				}
 			}
 		}
@@ -1729,40 +1773,41 @@ _scan_sync_effect_assign_target :: proc(
 	target: ast.Assign_Target,
 	is_async: bool,
 	seen_await: ^bool,
+	depth: int = 0,
 ) {
-	if target == nil || l.stopped || (is_async && seen_await^) {
+	if target == nil || l.stopped || (is_async && seen_await^) || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	switch t in target {
 	case ^ast.Invalid_Expr, ^ast.Ident_Ref:
 	case ^ast.Static_Member_Expr:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Computed_Member_Expr:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await)
-			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await, depth + 1)
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Private_Field_Expr:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_As_Expr:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Ts_Type_Assertion:
 		if t != nil {
-			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await, depth + 1)
 		}
 	case ^ast.Array_Assign_Target:
 		if t != nil {
@@ -1771,15 +1816,15 @@ _scan_sync_effect_assign_target :: proc(
 				case ^ast.Elision:
 				case ^ast.Assign_Target_With_Default:
 					if e != nil {
-						_scan_sync_effect_assign_target(l, comp_frame, e.binding, is_async, seen_await)
-						_scan_sync_effect_expr(l, comp_frame, e.init, is_async, seen_await)
+						_scan_sync_effect_assign_target(l, comp_frame, e.binding, is_async, seen_await, depth + 1)
+						_scan_sync_effect_expr(l, comp_frame, e.init, is_async, seen_await, depth + 1)
 					}
 				case ast.Assign_Target:
-					_scan_sync_effect_assign_target(l, comp_frame, e, is_async, seen_await)
+					_scan_sync_effect_assign_target(l, comp_frame, e, is_async, seen_await, depth + 1)
 				}
 			}
 			if t.rest != nil {
-				_scan_sync_effect_assign_target(l, comp_frame, t.rest.target, is_async, seen_await)
+				_scan_sync_effect_assign_target(l, comp_frame, t.rest.target, is_async, seen_await, depth + 1)
 			}
 		}
 	case ^ast.Object_Assign_Target:
@@ -1788,29 +1833,29 @@ _scan_sync_effect_assign_target :: proc(
 				switch p in prop {
 				case ^ast.Assign_Target_Property_Ident:
 					if p != nil && p.init != nil {
-						_scan_sync_effect_expr(l, comp_frame, p.init, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, p.init, is_async, seen_await, depth + 1)
 					}
 				case ^ast.Assign_Target_Property_Property:
 					if p != nil {
 						if p.computed && p.name != nil {
 							if ke, ok := ast.property_key_as_expr(p.name); ok {
-								_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await)
+								_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await, depth + 1)
 							}
 						}
 						switch b in p.binding {
 						case ^ast.Assign_Target_With_Default:
 							if b != nil {
-								_scan_sync_effect_assign_target(l, comp_frame, b.binding, is_async, seen_await)
-								_scan_sync_effect_expr(l, comp_frame, b.init, is_async, seen_await)
+								_scan_sync_effect_assign_target(l, comp_frame, b.binding, is_async, seen_await, depth + 1)
+								_scan_sync_effect_expr(l, comp_frame, b.init, is_async, seen_await, depth + 1)
 							}
 						case ast.Assign_Target:
-							_scan_sync_effect_assign_target(l, comp_frame, b, is_async, seen_await)
+							_scan_sync_effect_assign_target(l, comp_frame, b, is_async, seen_await, depth + 1)
 						}
 					}
 				}
 			}
 			if t.rest != nil {
-				_scan_sync_effect_assign_target(l, comp_frame, t.rest.target, is_async, seen_await)
+				_scan_sync_effect_assign_target(l, comp_frame, t.rest.target, is_async, seen_await, depth + 1)
 			}
 		}
 	}
@@ -2120,18 +2165,18 @@ _check_params_unstable_defaults :: proc(l: ^_React_Linter, params: ^ast.Formal_P
 }
 
 @(private = "file")
-_check_object_pattern_unstable_defaults :: proc(l: ^_React_Linter, obj_pat: ^ast.Object_Pattern) {
-	if obj_pat == nil {
+_check_object_pattern_unstable_defaults :: proc(l: ^_React_Linter, obj_pat: ^ast.Object_Pattern, depth: int = 0) {
+	if obj_pat == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	for &prop in obj_pat.properties {
-		_check_binding_pattern_unstable_defaults(l, prop.value)
+		_check_binding_pattern_unstable_defaults(l, prop.value, depth + 1)
 	}
 }
 
 @(private = "file")
-_check_binding_pattern_unstable_defaults :: proc(l: ^_React_Linter, pat: ast.Binding_Pattern) {
-	if pat == nil {
+_check_binding_pattern_unstable_defaults :: proc(l: ^_React_Linter, pat: ast.Binding_Pattern, depth: int = 0) {
+	if pat == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	#partial switch p in pat {
@@ -2149,14 +2194,14 @@ _check_binding_pattern_unstable_defaults :: proc(l: ^_React_Linter, pat: ast.Bin
 				hint     = "hoist default objects, arrays, functions, or instances outside the component so references stay stable across renders",
 			)
 		}
-		_check_binding_pattern_unstable_defaults(l, p.left)
+		_check_binding_pattern_unstable_defaults(l, p.left, depth + 1)
 	case ^ast.Object_Pattern:
-		_check_object_pattern_unstable_defaults(l, p)
+		_check_object_pattern_unstable_defaults(l, p, depth + 1)
 	case ^ast.Array_Pattern:
 		if p != nil {
 			for el in p.elements {
 				if bp, ok := el.(ast.Binding_Pattern); ok {
-					_check_binding_pattern_unstable_defaults(l, bp)
+					_check_binding_pattern_unstable_defaults(l, bp, depth + 1)
 				}
 			}
 		}
@@ -2195,15 +2240,18 @@ _classify_unstable_default_expr :: proc "contextless" (expr: ast.Expr) -> (strin
 // =============================================================================
 
 @(private = "file")
-_prescan_hook_bindings_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt) {
+_prescan_hook_bindings_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt, depth: int = 0) {
+	if depth >= MAX_REACT_WALK_DEPTH {
+		return
+	}
 	for stmt in stmts {
-		_prescan_hook_bindings_stmt(l, stmt)
+		_prescan_hook_bindings_stmt(l, stmt, depth + 1)
 	}
 }
 
 @(private = "file")
-_prescan_hook_bindings_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
-	if stmt == nil {
+_prescan_hook_bindings_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt, depth: int = 0) {
+	if stmt == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	#partial switch s in stmt {
@@ -2245,23 +2293,23 @@ _prescan_hook_bindings_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 		}
 	case ^ast.Block_Stmt:
 		if s != nil {
-			_prescan_hook_bindings_stmts(l, s.body)
+			_prescan_hook_bindings_stmts(l, s.body, depth + 1)
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			_prescan_hook_bindings_stmt(l, s.consequent)
-			_prescan_hook_bindings_stmt(l, s.alternate)
+			_prescan_hook_bindings_stmt(l, s.consequent, depth + 1)
+			_prescan_hook_bindings_stmt(l, s.alternate, depth + 1)
 		}
 	case ^ast.Try_Stmt:
 		if s != nil {
 			if s.block != nil {
-				_prescan_hook_bindings_stmts(l, s.block.body)
+				_prescan_hook_bindings_stmts(l, s.block.body, depth + 1)
 			}
 			if s.handler != nil && s.handler.body != nil {
-				_prescan_hook_bindings_stmts(l, s.handler.body.body)
+				_prescan_hook_bindings_stmts(l, s.handler.body.body, depth + 1)
 			}
 			if s.finalizer != nil {
-				_prescan_hook_bindings_stmts(l, s.finalizer.body)
+				_prescan_hook_bindings_stmts(l, s.finalizer.body, depth + 1)
 			}
 		}
 	}
@@ -2436,33 +2484,84 @@ _arrow_body_is_component :: proc(l: ^_React_Linter, arrow: ^ast.Arrow_Function_E
 	return false
 }
 
+@(private = "file")
+_Body_Signals :: struct {
+	has_direct_jsx:   bool,
+	has_value_return: bool,
+}
+
 @(private = "file", require_results)
-_fn_body_is_component :: proc(l: ^_React_Linter, stmts: []ast.Stmt, concise_expr: ast.Expr) -> bool {
-	if concise_expr != nil {
-		return _expr_returns_jsx_or_calls_hook(l, concise_expr, true)
+_is_react_element_factory_call :: proc "contextless" (l: ^_React_Linter, call: ^ast.Call_Expr) -> bool {
+	if call == nil {
+		return false
 	}
-	for stmt in stmts {
-		if _stmt_returns_jsx_or_calls_hook(l, stmt) {
-			return true
+	callee := _unwrap_expr(call.callee)
+	#partial switch c in callee {
+	case ^ast.Ident_Ref:
+		if c != nil {
+			switch c.name {
+			case "createElement", "cloneElement", "createPortal":
+				return true
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		if c != nil {
+			switch c.property.name {
+			case "createElement", "cloneElement":
+				if obj, ok := _unwrap_expr(c.object).(^ast.Ident_Ref); ok && _is_react_namespace_ref(l, obj) {
+					return true
+				}
+			case "createPortal":
+				if obj, ok := _unwrap_expr(c.object).(^ast.Ident_Ref); ok && obj != nil {
+					if _is_react_namespace_ref(l, obj) || obj.name == "ReactDOM" || obj.name == "ReactDom" {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_stmt_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, stmt: ast.Stmt) -> bool {
-	if stmt == nil {
+_fn_body_is_component :: proc(l: ^_React_Linter, stmts: []ast.Stmt, concise_expr: ast.Expr) -> bool {
+	sig: _Body_Signals
+	if concise_expr != nil {
+		if _expr_returns_jsx_or_calls_hook(l, concise_expr, true, &sig, 0) {
+			return true
+		}
+		return sig.has_direct_jsx
+	}
+	for stmt in stmts {
+		if _stmt_returns_jsx_or_calls_hook(l, stmt, &sig, 0) {
+			return true
+		}
+	}
+	return sig.has_direct_jsx && sig.has_value_return
+}
+
+@(private = "file", require_results)
+_stmt_returns_jsx_or_calls_hook :: proc(
+	l: ^_React_Linter,
+	stmt: ast.Stmt,
+	sig: ^_Body_Signals,
+	depth: int = 0,
+) -> bool {
+	if stmt == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return false
 	}
 	#partial switch s in stmt {
 	case ^ast.Return_Stmt:
-		return s != nil && _expr_returns_jsx_or_calls_hook(l, s.argument, true)
+		if s != nil && s.argument != nil {
+			sig.has_value_return = true
+			return _expr_returns_jsx_or_calls_hook(l, s.argument, true, sig, depth + 1)
+		}
 	case ^ast.Expr_Stmt:
-		return s != nil && _expr_returns_jsx_or_calls_hook(l, s.expression, false)
+		return s != nil && _expr_returns_jsx_or_calls_hook(l, s.expression, false, sig, depth + 1)
 	case ^ast.Variable_Declaration:
 		if s != nil {
 			for &vd in s.declarations {
-				if vd.init != nil && _expr_returns_jsx_or_calls_hook(l, vd.init, false) {
+				if vd.init != nil && _expr_returns_jsx_or_calls_hook(l, vd.init, false, sig, depth + 1) {
 					return true
 				}
 			}
@@ -2470,23 +2569,23 @@ _stmt_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, stmt: ast.Stmt) -> bo
 	case ^ast.Block_Stmt:
 		if s != nil {
 			for sub in s.body {
-				if _stmt_returns_jsx_or_calls_hook(l, sub) {
+				if _stmt_returns_jsx_or_calls_hook(l, sub, sig, depth + 1) {
 					return true
 				}
 			}
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			return _expr_returns_jsx_or_calls_hook(l, s.test, false) ||
-				_stmt_returns_jsx_or_calls_hook(l, s.consequent) ||
-				_stmt_returns_jsx_or_calls_hook(l, s.alternate)
+			return _expr_returns_jsx_or_calls_hook(l, s.test, false, sig, depth + 1) ||
+				_stmt_returns_jsx_or_calls_hook(l, s.consequent, sig, depth + 1) ||
+				_stmt_returns_jsx_or_calls_hook(l, s.alternate, sig, depth + 1)
 		}
 	case ^ast.Switch_Stmt:
 		if s != nil {
 			for sc in s.cases {
 				if sc != nil {
 					for sub in sc.consequent {
-						if _stmt_returns_jsx_or_calls_hook(l, sub) {
+						if _stmt_returns_jsx_or_calls_hook(l, sub, sig, depth + 1) {
 							return true
 						}
 					}
@@ -2495,40 +2594,59 @@ _stmt_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, stmt: ast.Stmt) -> bo
 		}
 	case ^ast.Try_Stmt:
 		if s != nil {
-			if s.block != nil && _fn_body_is_component(l, s.block.body, nil) {
-				return true
+			if s.block != nil {
+				for sub in s.block.body {
+					if _stmt_returns_jsx_or_calls_hook(l, sub, sig, depth + 1) {
+						return true
+					}
+				}
 			}
-			if s.handler != nil && s.handler.body != nil && _fn_body_is_component(l, s.handler.body.body, nil) {
-				return true
+			if s.handler != nil && s.handler.body != nil {
+				for sub in s.handler.body.body {
+					if _stmt_returns_jsx_or_calls_hook(l, sub, sig, depth + 1) {
+						return true
+					}
+				}
 			}
-			if s.finalizer != nil && _fn_body_is_component(l, s.finalizer.body, nil) {
-				return true
+			if s.finalizer != nil {
+				for sub in s.finalizer.body {
+					if _stmt_returns_jsx_or_calls_hook(l, sub, sig, depth + 1) {
+						return true
+					}
+				}
 			}
 		}
 	case ^ast.For_Stmt:
-		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body)
+		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body, sig, depth + 1)
 	case ^ast.For_In_Stmt:
-		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body)
+		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body, sig, depth + 1)
 	case ^ast.For_Of_Stmt:
-		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body)
+		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body, sig, depth + 1)
 	case ^ast.While_Stmt:
-		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body)
+		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body, sig, depth + 1)
 	case ^ast.Do_While_Stmt:
-		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body)
+		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body, sig, depth + 1)
 	case ^ast.Labeled_Stmt:
-		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body)
+		return s != nil && _stmt_returns_jsx_or_calls_hook(l, s.body, sig, depth + 1)
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_expr_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, expr: ast.Expr, in_return: bool) -> bool {
-	if expr == nil {
+_expr_returns_jsx_or_calls_hook :: proc(
+	l: ^_React_Linter,
+	expr: ast.Expr,
+	in_return: bool,
+	sig: ^_Body_Signals,
+	depth: int = 0,
+) -> bool {
+	if expr == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return false
 	}
 	unw := _unwrap_expr(expr)
 	#partial switch e in unw {
 	case ^ast.Jsx_Element, ^ast.Jsx_Fragment:
+		sig.has_direct_jsx = true
 		return in_return
 	case ^ast.Call_Expr:
 		if e == nil {
@@ -2538,104 +2656,146 @@ _expr_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, expr: ast.Expr, in_re
 		if is_hook {
 			return true
 		}
-		if in_return {
-			if sm, ok := _unwrap_expr(e.callee).(^ast.Static_Member_Expr); ok && sm != nil && sm.property.name == "createElement" {
-				if obj, is_id := _unwrap_expr(sm.object).(^ast.Ident_Ref); is_id && _is_react_namespace_ref(l, obj) {
-					return true
-				}
+		if _is_react_element_factory_call(l, e) {
+			sig.has_direct_jsx = true
+			if in_return {
+				return true
 			}
 		}
-		if _expr_returns_jsx_or_calls_hook(l, e.callee, false) {
+		if _expr_returns_jsx_or_calls_hook(l, e.callee, false, sig, depth + 1) {
 			return true
 		}
 		for arg in e.arguments {
-			if sub, ok := ast.argument_as_expr(arg); ok {
-				if _expr_returns_jsx_or_calls_hook(l, sub, false) {
+			if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp {
+				if sp_el != nil && _expr_returns_jsx_or_calls_hook(l, sp_el.argument, false, sig, depth + 1) {
+					return true
+				}
+			} else if sub, ok := ast.argument_as_expr(arg); ok {
+				if _expr_returns_jsx_or_calls_hook(l, sub, false, sig, depth + 1) {
 					return true
 				}
 			}
 		}
 	case ^ast.Conditional_Expr:
 		if e != nil {
-			return _expr_returns_jsx_or_calls_hook(l, e.test, false) ||
-				_expr_returns_jsx_or_calls_hook(l, e.consequent, in_return) ||
-				_expr_returns_jsx_or_calls_hook(l, e.alternate, in_return)
+			return _expr_returns_jsx_or_calls_hook(l, e.test, false, sig, depth + 1) ||
+				_expr_returns_jsx_or_calls_hook(l, e.consequent, in_return, sig, depth + 1) ||
+				_expr_returns_jsx_or_calls_hook(l, e.alternate, in_return, sig, depth + 1)
 		}
 	case ^ast.Logical_Expr:
 		if e != nil {
-			return _expr_returns_jsx_or_calls_hook(l, e.left, in_return) ||
-				_expr_returns_jsx_or_calls_hook(l, e.right, in_return)
+			return _expr_returns_jsx_or_calls_hook(l, e.left, in_return, sig, depth + 1) ||
+				_expr_returns_jsx_or_calls_hook(l, e.right, in_return, sig, depth + 1)
 		}
 	case ^ast.Static_Member_Expr:
-		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.object, false)
+		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.object, false, sig, depth + 1)
 	case ^ast.Computed_Member_Expr:
-		return e != nil && (_expr_returns_jsx_or_calls_hook(l, e.object, false) || _expr_returns_jsx_or_calls_hook(l, e.expression, false))
+		return e != nil && (_expr_returns_jsx_or_calls_hook(l, e.object, false, sig, depth + 1) || _expr_returns_jsx_or_calls_hook(l, e.expression, false, sig, depth + 1))
 	case ^ast.Unary_Expr:
-		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.argument, false)
+		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.argument, false, sig, depth + 1)
 	case ^ast.Binary_Expr:
-		return e != nil && (_expr_returns_jsx_or_calls_hook(l, e.left, false) || _expr_returns_jsx_or_calls_hook(l, e.right, false))
+		return e != nil && (_expr_returns_jsx_or_calls_hook(l, e.left, false, sig, depth + 1) || _expr_returns_jsx_or_calls_hook(l, e.right, false, sig, depth + 1))
 	case ^ast.Assignment_Expr:
-		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.right, false)
+		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.right, false, sig, depth + 1)
 	case ^ast.Chain_Expr:
 		if e != nil {
 			switch ce in e.expression {
 			case ^ast.Call_Expr:
-				return _expr_returns_jsx_or_calls_hook(l, ce, false)
+				return _expr_returns_jsx_or_calls_hook(l, ce, in_return, sig, depth + 1)
 			case ^ast.Static_Member_Expr:
-				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.object, false)
+				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.object, false, sig, depth + 1)
 			case ^ast.Computed_Member_Expr:
-				return ce != nil && (_expr_returns_jsx_or_calls_hook(l, ce.object, false) || _expr_returns_jsx_or_calls_hook(l, ce.expression, false))
+				return ce != nil && (_expr_returns_jsx_or_calls_hook(l, ce.object, false, sig, depth + 1) || _expr_returns_jsx_or_calls_hook(l, ce.expression, false, sig, depth + 1))
 			case ^ast.Private_Field_Expr:
-				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.object, false)
+				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.object, false, sig, depth + 1)
 			case ^ast.Ts_Non_Null_Expr:
-				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.expression, false)
+				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.expression, false, sig, depth + 1)
 			}
 		}
 	case ^ast.Array_Expr:
-		if in_return && e != nil {
+		if e != nil {
 			for el in e.elements {
-				if sub, ok := ast.array_elem_as_expr(el); ok {
-					if _expr_returns_jsx_or_calls_hook(l, sub, true) {
+				if sp_el, is_sp := el.(^ast.Spread_Element); is_sp {
+					if sp_el != nil && _expr_returns_jsx_or_calls_hook(l, sp_el.argument, false, sig, depth + 1) {
 						return true
+					}
+				} else if sub, ok := ast.array_elem_as_expr(el); ok {
+					if _expr_returns_jsx_or_calls_hook(l, sub, in_return, sig, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			for prop in e.properties {
+				switch p in prop {
+				case ^ast.Spread_Element:
+					if p != nil && _expr_returns_jsx_or_calls_hook(l, p.argument, false, sig, depth + 1) {
+						return true
+					}
+				case ^ast.Object_Property:
+					if p != nil {
+						if .Computed in p.flags && p.key != nil {
+							if ke, ok := ast.property_key_as_expr(p.key); ok {
+								if _expr_returns_jsx_or_calls_hook(l, ke, false, sig, depth + 1) {
+									return true
+								}
+							}
+						}
+						if _expr_returns_jsx_or_calls_hook(l, p.value, false, sig, depth + 1) {
+							return true
+						}
+					}
+				case ^ast.Object_Method_Property:
+					if p != nil && (.Computed in p.flags) && p.key != nil {
+						if ke, ok := ast.property_key_as_expr(p.key); ok {
+							if _expr_returns_jsx_or_calls_hook(l, ke, false, sig, depth + 1) {
+								return true
+							}
+						}
 					}
 				}
 			}
 		}
 	case ^ast.Sequence_Expr:
 		if e != nil && len(e.expressions) > 0 {
-			return _expr_returns_jsx_or_calls_hook(l, e.expressions[len(e.expressions) - 1], in_return)
+			return _expr_returns_jsx_or_calls_hook(l, e.expressions[len(e.expressions) - 1], in_return, sig, depth + 1)
 		}
 	}
 	return false
 }
 
-// Return true iff `stmt` contains a `return` or `throw` belonging to the current function (never crossing nested functions).
+// Return true iff `stmt` contains a `return` or uncaught `throw` belonging to the current function (never crossing nested functions).
 @(private = "file", require_results)
-_stmt_may_exit_fn :: proc(stmt: ast.Stmt) -> bool {
-	if stmt == nil {
+_stmt_may_exit_fn :: proc(stmt: ast.Stmt, throws_caught: bool = false, depth: int = 0) -> bool {
+	if stmt == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return false
 	}
 	#partial switch s in stmt {
-	case ^ast.Return_Stmt, ^ast.Throw_Stmt:
+	case ^ast.Return_Stmt:
 		return true
+	case ^ast.Throw_Stmt:
+		return !throws_caught
 	case ^ast.Block_Stmt:
 		if s != nil {
 			for sub in s.body {
-				if _stmt_may_exit_fn(sub) {
+				if _stmt_may_exit_fn(sub, throws_caught, depth + 1) {
 					return true
 				}
 			}
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			return _stmt_may_exit_fn(s.consequent) || _stmt_may_exit_fn(s.alternate)
+			return _stmt_may_exit_fn(s.consequent, throws_caught, depth + 1) ||
+				_stmt_may_exit_fn(s.alternate, throws_caught, depth + 1)
 		}
 	case ^ast.Switch_Stmt:
 		if s != nil {
 			for sc in s.cases {
 				if sc != nil {
 					for sub in sc.consequent {
-						if _stmt_may_exit_fn(sub) {
+						if _stmt_may_exit_fn(sub, throws_caught, depth + 1) {
 							return true
 						}
 					}
@@ -2644,38 +2804,42 @@ _stmt_may_exit_fn :: proc(stmt: ast.Stmt) -> bool {
 		}
 	case ^ast.Try_Stmt:
 		if s != nil {
-			if s.block != nil && _stmts_may_exit_fn(s.block.body) {
+			block_throws_caught := throws_caught || (s.handler != nil)
+			if s.block != nil && _stmts_may_exit_fn(s.block.body, block_throws_caught, depth + 1) {
 				return true
 			}
-			if s.handler != nil && s.handler.body != nil && _stmts_may_exit_fn(s.handler.body.body) {
+			if s.handler != nil && s.handler.body != nil && _stmts_may_exit_fn(s.handler.body.body, throws_caught, depth + 1) {
 				return true
 			}
-			if s.finalizer != nil && _stmts_may_exit_fn(s.finalizer.body) {
+			if s.finalizer != nil && _stmts_may_exit_fn(s.finalizer.body, throws_caught, depth + 1) {
 				return true
 			}
 		}
 	case ^ast.For_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	case ^ast.For_In_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	case ^ast.For_Of_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	case ^ast.While_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	case ^ast.Do_While_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	case ^ast.Labeled_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	case ^ast.With_Stmt:
-		return s != nil && _stmt_may_exit_fn(s.body)
+		return s != nil && _stmt_may_exit_fn(s.body, throws_caught, depth + 1)
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_stmts_may_exit_fn :: proc(stmts: []ast.Stmt) -> bool {
+_stmts_may_exit_fn :: proc(stmts: []ast.Stmt, throws_caught: bool = false, depth: int = 0) -> bool {
+	if depth >= MAX_REACT_WALK_DEPTH {
+		return false
+	}
 	for sub in stmts {
-		if _stmt_may_exit_fn(sub) {
+		if _stmt_may_exit_fn(sub, throws_caught, depth + 1) {
 			return true
 		}
 	}

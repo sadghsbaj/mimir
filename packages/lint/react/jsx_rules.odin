@@ -17,9 +17,11 @@ import "mimir:str"
 
 @(private = "package")
 _visit_jsx_element :: proc(l: ^_React_Linter, el: ^ast.Jsx_Element) {
-	if el == nil || l.stopped {
+	if el == nil || l.stopped || l.walk_depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
+	l.walk_depth += 1
+	defer l.walk_depth -= 1
 
 	if .JSX in l.mode {
 		attrs := el.opening_element.attributes
@@ -153,9 +155,11 @@ _visit_jsx_element :: proc(l: ^_React_Linter, el: ^ast.Jsx_Element) {
 
 @(private = "package")
 _visit_jsx_fragment :: proc(l: ^_React_Linter, frag: ^ast.Jsx_Fragment) {
-	if frag == nil || l.stopped {
+	if frag == nil || l.stopped || l.walk_depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
+	l.walk_depth += 1
+	defer l.walk_depth -= 1
 	if (.JSX in l.mode) && (.Jsx_Key in l.enabled) {
 		_check_duplicate_sibling_keys_children(l, frag.children)
 	}
@@ -337,82 +341,85 @@ _visit_iterator_call :: proc(l: ^_React_Linter, call: ^ast.Call_Expr, cb_arg_idx
 }
 
 @(private = "file")
-_check_returned_jsx_key_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt) {
+_check_returned_jsx_key_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt, depth: int = 0) {
+	if depth >= MAX_REACT_WALK_DEPTH {
+		return
+	}
 	for stmt in stmts {
-		_check_returned_jsx_key_stmt(l, stmt)
+		_check_returned_jsx_key_stmt(l, stmt, depth + 1)
 	}
 }
 
 @(private = "file")
-_check_returned_jsx_key_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
-	if stmt == nil {
+_check_returned_jsx_key_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt, depth: int = 0) {
+	if stmt == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	// Do NOT descend into nested functions/classes.
 	#partial switch s in stmt {
 	case ^ast.Return_Stmt:
 		if s != nil {
-			_check_returned_jsx_key(l, s.argument)
+			_check_returned_jsx_key(l, s.argument, depth + 1)
 		}
 	case ^ast.Block_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmts(l, s.body)
+			_check_returned_jsx_key_stmts(l, s.body, depth + 1)
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.consequent)
-			_check_returned_jsx_key_stmt(l, s.alternate)
+			_check_returned_jsx_key_stmt(l, s.consequent, depth + 1)
+			_check_returned_jsx_key_stmt(l, s.alternate, depth + 1)
 		}
 	case ^ast.Switch_Stmt:
 		if s != nil {
 			for sc in s.cases {
 				if sc != nil {
-					_check_returned_jsx_key_stmts(l, sc.consequent)
+					_check_returned_jsx_key_stmts(l, sc.consequent, depth + 1)
 				}
 			}
 		}
 	case ^ast.Try_Stmt:
 		if s != nil {
 			if s.block != nil {
-				_check_returned_jsx_key_stmts(l, s.block.body)
+				_check_returned_jsx_key_stmts(l, s.block.body, depth + 1)
 			}
 			if s.handler != nil && s.handler.body != nil {
-				_check_returned_jsx_key_stmts(l, s.handler.body.body)
+				_check_returned_jsx_key_stmts(l, s.handler.body.body, depth + 1)
 			}
 			if s.finalizer != nil {
-				_check_returned_jsx_key_stmts(l, s.finalizer.body)
+				_check_returned_jsx_key_stmts(l, s.finalizer.body, depth + 1)
 			}
 		}
 	case ^ast.For_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.body)
+			_check_returned_jsx_key_stmt(l, s.body, depth + 1)
 		}
 	case ^ast.For_In_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.body)
+			_check_returned_jsx_key_stmt(l, s.body, depth + 1)
 		}
 	case ^ast.For_Of_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.body)
+			_check_returned_jsx_key_stmt(l, s.body, depth + 1)
 		}
 	case ^ast.While_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.body)
+			_check_returned_jsx_key_stmt(l, s.body, depth + 1)
 		}
 	case ^ast.Do_While_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.body)
+			_check_returned_jsx_key_stmt(l, s.body, depth + 1)
 		}
 	case ^ast.Labeled_Stmt:
 		if s != nil {
-			_check_returned_jsx_key_stmt(l, s.body)
+			_check_returned_jsx_key_stmt(l, s.body, depth + 1)
 		}
 	}
 }
 
 @(private = "file")
-_check_returned_jsx_key :: proc(l: ^_React_Linter, expr: ast.Expr) {
-	if expr == nil {
+_check_returned_jsx_key :: proc(l: ^_React_Linter, expr: ast.Expr, depth: int = 0) {
+	if expr == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return
 	}
 	unw := _unwrap_expr(expr)
@@ -441,21 +448,21 @@ _check_returned_jsx_key :: proc(l: ^_React_Linter, expr: ast.Expr) {
 		}
 	case ^ast.Conditional_Expr:
 		if e != nil {
-			_check_returned_jsx_key(l, e.consequent)
-			_check_returned_jsx_key(l, e.alternate)
+			_check_returned_jsx_key(l, e.consequent, depth + 1)
+			_check_returned_jsx_key(l, e.alternate, depth + 1)
 		}
 	case ^ast.Logical_Expr:
 		if e != nil {
 			if e.op == .And {
-				_check_returned_jsx_key(l, e.right)
+				_check_returned_jsx_key(l, e.right, depth + 1)
 			} else {
-				_check_returned_jsx_key(l, e.left)
-				_check_returned_jsx_key(l, e.right)
+				_check_returned_jsx_key(l, e.left, depth + 1)
+				_check_returned_jsx_key(l, e.right, depth + 1)
 			}
 		}
 	case ^ast.Sequence_Expr:
 		if e != nil && len(e.expressions) > 0 {
-			_check_returned_jsx_key(l, e.expressions[len(e.expressions) - 1])
+			_check_returned_jsx_key(l, e.expressions[len(e.expressions) - 1], depth + 1)
 		}
 	}
 }
@@ -481,8 +488,7 @@ _check_jsx_array_expr :: proc(l: ^_React_Linter, arr: ^ast.Array_Expr) {
 
 	seen_keys: [16]string = ---
 	seen_len := 0
-	overflow_keys: [dynamic]string
-	use_overflow := false
+	overflow_keys: ^map[string]struct{}
 
 	for el in arr.elements {
 		sub, ok := ast.array_elem_as_expr(el)
@@ -494,7 +500,7 @@ _check_jsx_array_expr :: proc(l: ^_React_Linter, arr: ^ast.Array_Expr) {
 		// Also check duplicate static literal keys among direct JSX elements in the array literal.
 		if jsx_el, is_jsx := _unwrap_expr(sub).(^ast.Jsx_Element); is_jsx && jsx_el != nil {
 			if key_val, key_span, has_static := _extract_static_jsx_key(jsx_el); has_static {
-				_check_and_record_sibling_key(l, key_val, key_span, &seen_keys, &seen_len, &overflow_keys, &use_overflow)
+				_check_and_record_sibling_key(l, key_val, key_span, &seen_keys, &seen_len, &overflow_keys)
 			}
 		}
 	}
@@ -507,15 +513,14 @@ _check_duplicate_sibling_keys_children :: proc(l: ^_React_Linter, children: []as
 	}
 	seen_keys: [16]string = ---
 	seen_len := 0
-	overflow_keys: [dynamic]string
-	use_overflow := false
+	overflow_keys: ^map[string]struct{}
 
 	for &child in children {
 		if child.kind != .Element || child.payload.element == nil {
 			continue
 		}
 		if key_val, key_span, has_static := _extract_static_jsx_key(child.payload.element); has_static {
-			_check_and_record_sibling_key(l, key_val, key_span, &seen_keys, &seen_len, &overflow_keys, &use_overflow)
+			_check_and_record_sibling_key(l, key_val, key_span, &seen_keys, &seen_len, &overflow_keys)
 		}
 	}
 }
@@ -527,9 +532,24 @@ _check_and_record_sibling_key :: proc(
 	key_span: sp.Span,
 	seen_keys: ^[16]string,
 	seen_len: ^int,
-	overflow_keys: ^[dynamic]string,
-	use_overflow: ^bool,
+	overflow_keys: ^^map[string]struct{},
 ) {
+	if overflow_keys^ != nil {
+		if key_val in overflow_keys^^ {
+			_emit_diag(
+				l,
+				.React_Jsx_Key,
+				key_span,
+				expected = "unique key among sibling elements",
+				found    = key_val,
+				hint     = "duplicate static key among sibling JSX elements causes React reconciliation bugs",
+			)
+			return
+		}
+		overflow_keys^^[key_val] = {}
+		return
+	}
+
 	for i in 0 ..< seen_len^ {
 		#no_bounds_check if seen_keys[i] == key_val {
 			_emit_diag(
@@ -543,32 +563,24 @@ _check_and_record_sibling_key :: proc(
 			return
 		}
 	}
-	if use_overflow^ {
-		for k in overflow_keys^ {
-			if k == key_val {
-				_emit_diag(
-					l,
-					.React_Jsx_Key,
-					key_span,
-					expected = "unique key among sibling elements",
-					found    = key_val,
-					hint     = "duplicate static key among sibling JSX elements causes React reconciliation bugs",
-				)
-				return
-			}
-		}
-		_, _ = append(overflow_keys, key_val)
-		return
-	}
 
 	if seen_len^ < len(seen_keys) {
 		#no_bounds_check seen_keys[seen_len^] = key_val
 		seen_len^ += 1
-	} else {
-		overflow_keys^ = make([dynamic]string, 0, 16, l.work_alloc)
-		use_overflow^ = true
-		_, _ = append(overflow_keys, key_val)
+		return
 	}
+
+	// Spill inline buffer + new key into arena-backed map for O(1) lookups.
+	m, err := new(map[string]struct{}, l.work_alloc)
+	if err != nil {
+		return
+	}
+	m^ = make(map[string]struct{}, 32, l.work_alloc)
+	for i in 0 ..< seen_len^ {
+		#no_bounds_check m^[seen_keys[i]] = {}
+	}
+	m^[key_val] = {}
+	overflow_keys^ = m
 }
 
 @(private = "file", require_results)
@@ -737,7 +749,10 @@ _is_array_ctor_expr :: proc "contextless" (e: ast.Expr) -> bool {
 // e.g. `i`, `String(i)`, `i.toString()`, `` `row-${i}` ``, `"row-" + i`.
 // Returns false for composite keys containing any other non-literal expression (e.g. `` `${item.id}-${i}` ``).
 @(private = "file", require_results)
-_is_index_only_key_expr :: proc "contextless" (l: ^_React_Linter, expr: ast.Expr) -> bool {
+_is_index_only_key_expr :: proc "contextless" (l: ^_React_Linter, expr: ast.Expr, depth: int = 0) -> bool {
+	if expr == nil || depth >= MAX_REACT_WALK_DEPTH {
+		return false
+	}
 	unw := _unwrap_expr(expr)
 	#partial switch e in unw {
 	case ^ast.Ident_Ref:
@@ -751,14 +766,14 @@ _is_index_only_key_expr :: proc "contextless" (l: ^_React_Linter, expr: ast.Expr
 		if len(e.arguments) == 1 {
 			if id, is_id := _unwrap_expr(e.callee).(^ast.Ident_Ref); is_id && id != nil && id.name == "String" {
 				if arg_e, ok := ast.argument_as_expr(e.arguments[0]); ok {
-					return _is_index_only_key_expr(l, arg_e)
+					return _is_index_only_key_expr(l, arg_e, depth + 1)
 				}
 			}
 		}
 		// `i.toString()`
 		if len(e.arguments) == 0 {
 			if sm, is_sm := _unwrap_expr(e.callee).(^ast.Static_Member_Expr); is_sm && sm != nil && sm.property.name == "toString" {
-				return _is_index_only_key_expr(l, sm.object)
+				return _is_index_only_key_expr(l, sm.object, depth + 1)
 			}
 		}
 
@@ -768,7 +783,7 @@ _is_index_only_key_expr :: proc "contextless" (l: ^_React_Linter, expr: ast.Expr
 		}
 		has_idx := false
 		for sub in e.expressions {
-			if _is_index_only_key_expr(l, sub) {
+			if _is_index_only_key_expr(l, sub, depth + 1) {
 				has_idx = true
 			} else if !_is_static_literal_expr(sub) {
 				// Composite key with another non-literal expression (`${item.id}-${i}`) -> EXEMPT!
@@ -779,8 +794,8 @@ _is_index_only_key_expr :: proc "contextless" (l: ^_React_Linter, expr: ast.Expr
 
 	case ^ast.Binary_Expr:
 		if e != nil && e.op == .Addition {
-			l_idx := _is_index_only_key_expr(l, e.left)
-			r_idx := _is_index_only_key_expr(l, e.right)
+			l_idx := _is_index_only_key_expr(l, e.left, depth + 1)
+			r_idx := _is_index_only_key_expr(l, e.right, depth + 1)
 			l_lit := _is_static_literal_expr(e.left)
 			r_lit := _is_static_literal_expr(e.right)
 			return (l_idx && (r_lit || r_idx)) || (r_idx && (l_lit || l_idx))
@@ -847,8 +862,8 @@ _jsx_has_explicit_key :: proc "contextless" (el: ^ast.Jsx_Element) -> bool {
 }
 
 @(private = "file", require_results)
-_expr_directly_produces_jsx :: proc "contextless" (expr: ast.Expr) -> bool {
-	if expr == nil {
+_expr_directly_produces_jsx :: proc "contextless" (expr: ast.Expr, depth: int = 0) -> bool {
+	if expr == nil || depth >= MAX_REACT_WALK_DEPTH {
 		return false
 	}
 	unw := _unwrap_expr(expr)
@@ -856,9 +871,9 @@ _expr_directly_produces_jsx :: proc "contextless" (expr: ast.Expr) -> bool {
 	case ^ast.Jsx_Element, ^ast.Jsx_Fragment:
 		return true
 	case ^ast.Conditional_Expr:
-		return e != nil && (_expr_directly_produces_jsx(e.consequent) || _expr_directly_produces_jsx(e.alternate))
+		return e != nil && (_expr_directly_produces_jsx(e.consequent, depth + 1) || _expr_directly_produces_jsx(e.alternate, depth + 1))
 	case ^ast.Logical_Expr:
-		return e != nil && (_expr_directly_produces_jsx(e.left) || _expr_directly_produces_jsx(e.right))
+		return e != nil && (_expr_directly_produces_jsx(e.left, depth + 1) || _expr_directly_produces_jsx(e.right, depth + 1))
 	}
 	return false
 }
