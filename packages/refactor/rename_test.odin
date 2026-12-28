@@ -2244,3 +2244,379 @@ test_rename_compound_react_component_members_and_jsx_member_tags :: proc(t: ^tes
 	defer rename_result_destroy(&res4)
 	testing.expect_value(t, err4, Rename_Error.Scope_Collision)
 }
+
+// =============================================================================
+// Red-Team Polish Tests (P1, P2-1, P2-2, P2-3, P3-2)
+// =============================================================================
+
+@(test)
+test_rename_anonymous_export_default_wrapped_react_components :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "anon-export-default-react")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/types.ts",
+		"export interface BtnProps {\n" +
+		"\tdisabled?: boolean;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/ForwardBtn.tsx",
+		"import React from \"react\";\n" +
+		"import type { BtnProps } from \"./types\";\n" +
+		"export default React.forwardRef<HTMLButtonElement, BtnProps>(({ disabled }, ref) => (\n" +
+		"\t<button disabled={disabled} ref={ref}>Click</button>\n" +
+		"));\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/MemoBtn.tsx",
+		"import React from \"react\";\n" +
+		"import type { BtnProps } from \"./types\";\n" +
+		"export default React.memo<BtnProps>(({ disabled }) => <button disabled={disabled}>Memo</button>);\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/CastBtn.tsx",
+		"import React from \"react\";\n" +
+		"import type { BtnProps } from \"./types\";\n" +
+		"export default ((props) => <button disabled={props.disabled}>Cast</button>) as React.FC<BtnProps>;\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/UnrelatedBtn.tsx",
+		"import React from \"react\";\n" +
+		"export default React.memo<{ disabled?: boolean }>(({ disabled }) => <button disabled={disabled}>Other</button>);\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/App.tsx",
+		"import ForwardBtn from \"./ForwardBtn\";\n" +
+		"import MemoBtn from \"./MemoBtn\";\n" +
+		"import CastBtn from \"./CastBtn\";\n" +
+		"import UnrelatedBtn from \"./UnrelatedBtn\";\n" +
+		"export function App() {\n" +
+		"\treturn (\n" +
+		"\t\t<div>\n" +
+		"\t\t\t<ForwardBtn disabled />\n" +
+		"\t\t\t<MemoBtn disabled={true} />\n" +
+		"\t\t\t<CastBtn disabled />\n" +
+		"\t\t\t<UnrelatedBtn disabled />\n" +
+		"\t\t</div>\n" +
+		"\t);\n" +
+		"}\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.ts#BtnProps.disabled",
+		new_name     = "isDisabled",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got_fwd := _read_ws_file(t, root, "src/ForwardBtn.tsx")
+	defer delete(got_fwd, context.allocator)
+	testing.expectf(t, strings.contains(got_fwd, "({ isDisabled: disabled }, ref)"), "forwardRef default export param not rewritten:\n%s", got_fwd)
+
+	got_memo := _read_ws_file(t, root, "src/MemoBtn.tsx")
+	defer delete(got_memo, context.allocator)
+	testing.expectf(t, strings.contains(got_memo, "({ isDisabled: disabled })"), "memo default export param not rewritten:\n%s", got_memo)
+
+	got_cast := _read_ws_file(t, root, "src/CastBtn.tsx")
+	defer delete(got_cast, context.allocator)
+	testing.expectf(t, strings.contains(got_cast, "props.isDisabled"), "as React.FC default export props access not rewritten:\n%s", got_cast)
+
+	got_unrel := _read_ws_file(t, root, "src/UnrelatedBtn.tsx")
+	defer delete(got_unrel, context.allocator)
+	testing.expectf(t, strings.contains(got_unrel, "({ disabled }) => <button disabled={disabled}>"), "unrelated default export must stay untouched:\n%s", got_unrel)
+
+	got_app := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app, context.allocator)
+	testing.expectf(t, strings.contains(got_app, "<ForwardBtn isDisabled />"), "ForwardBtn JSX prop not rewritten:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, "<MemoBtn isDisabled={true} />"), "MemoBtn JSX prop not rewritten:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, "<CastBtn isDisabled />"), "CastBtn JSX prop not rewritten:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, "<UnrelatedBtn disabled />"), "UnrelatedBtn JSX prop must stay untouched:\n%s", got_app)
+}
+
+@(test)
+test_rename_cross_file_typed_fn_call_args_and_nested_returns :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "cross-file-typed-fn-and-returns")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/cols.ts",
+		"export interface Column<T> {\n" +
+		"\tkey: keyof T & string;\n" +
+		"\theader: string;\n" +
+		"}\n" +
+		"export function renderCols<T>(cols: readonly Column<T>[]): number {\n" +
+		"\treturn cols.length;\n" +
+		"}\n" +
+		"export function useCol<T>(col: Column<T>): string {\n" +
+		"\treturn col.header;\n" +
+		"}\n" +
+		"export const buildCols = <T>(mode: string, flag: boolean): Column<T>[] => {\n" +
+		"\tconst innerArrow = () => {\n" +
+		"\t\treturn [{ header: \"KeepInnerArrow\" }];\n" +
+		"\t};\n" +
+		"\tfunction innerFn() {\n" +
+		"\t\treturn [{ header: \"KeepInnerFn\" }];\n" +
+		"\t}\n" +
+		"\tvoid innerArrow;\n" +
+		"\tvoid innerFn;\n" +
+		"\tif (flag) {\n" +
+		"\t\treturn [{ key: \"a\" as keyof T & string, header: \"FromIf\" }];\n" +
+		"\t}\n" +
+		"\tswitch (mode) {\n" +
+		"\tcase \"s\":\n" +
+		"\t\treturn [{ key: \"b\" as keyof T & string, header: \"FromSwitch\" }];\n" +
+		"\t}\n" +
+		"\ttry {\n" +
+		"\t\treturn [{ key: \"c\" as keyof T & string, header: \"FromTry\" }];\n" +
+		"\t} catch {\n" +
+		"\t\treturn [{ key: \"d\" as keyof T & string, header: \"FromCatch\" }];\n" +
+		"\t}\n" +
+		"};\n" +
+		"export function buildSingle<T>(items: boolean[]): Column<T> {\n" +
+		"\tfor (const item of items) {\n" +
+		"\t\tif (item) {\n" +
+		"\t\t\treturn { key: \"k\" as keyof T & string, header: \"FromLoop\" };\n" +
+		"\t\t}\n" +
+		"\t}\n" +
+		"\treturn { key: \"k\" as keyof T & string, header: \"Fallback\" };\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/barrel.ts",
+		"export { renderCols as drawCols } from \"./cols\";\n" +
+		"export * from \"./cols\";\n",
+	)
+	// Consumer intentionally does NOT import `Column` directly!
+	_write_ws_file(
+		t,
+		root,
+		"src/consumer.ts",
+		"import { renderCols, useCol, drawCols } from \"./barrel\";\n" +
+		"import * as Cols from \"./cols\";\n" +
+		"function unrelated(xs: { header: string }[]) { return xs.length; }\n" +
+		"export function run() {\n" +
+		"\tconst a = renderCols([{ key: \"name\", header: \"A\" }]);\n" +
+		"\tconst b = useCol({ key: \"name\", header: \"B\" });\n" +
+		"\tconst c = drawCols([{ key: \"name\", header: \"C\" }]);\n" +
+		"\tconst d = Cols.renderCols([{ key: \"name\", header: \"D\" }]);\n" +
+		"\tconst e = unrelated([{ header: \"KeepUnrelated\" }]);\n" +
+		"\treturn { a, b, c, d, e };\n" +
+		"}\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/cols.ts#Column.header",
+		new_name     = "title",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got_cols := _read_ws_file(t, root, "src/cols.ts")
+	defer delete(got_cols, context.allocator)
+	testing.expectf(t, strings.contains(got_cols, `title: "FromIf"`), "nested if return not renamed:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `title: "FromSwitch"`), "nested switch return not renamed:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `title: "FromTry"`), "nested try return not renamed:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `title: "FromCatch"`), "nested catch return not renamed:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `title: "FromLoop"`), "nested loop return not renamed:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `title: "Fallback"`), "top-level return not renamed:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `header: "KeepInnerArrow"`), "inner arrow return must stay untouched:\n%s", got_cols)
+	testing.expectf(t, strings.contains(got_cols, `header: "KeepInnerFn"`), "inner function return must stay untouched:\n%s", got_cols)
+
+	got_cons := _read_ws_file(t, root, "src/consumer.ts")
+	defer delete(got_cons, context.allocator)
+	testing.expectf(t, strings.contains(got_cons, `renderCols([{ key: "name", title: "A" }])`), "cross-file array call-arg not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `useCol({ key: "name", title: "B" })`), "cross-file object call-arg not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `drawCols([{ key: "name", title: "C" }])`), "barrel aliased fn call-arg not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `Cols.renderCols([{ key: "name", title: "D" }])`), "namespace fn call-arg not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `unrelated([{ header: "KeepUnrelated" }])`), "unrelated fn call-arg must stay untouched:\n%s", got_cons)
+}
+
+@(test)
+test_rename_cross_file_container_interface_and_type_alias_props :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "cross-file-container-props")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/types.ts",
+		"export interface Column<T> {\n" +
+		"\tkey: keyof T & string;\n" +
+		"\theader: string;\n" +
+		"}\n" +
+		"export interface TableConfig<T> {\n" +
+		"\tcolumns: readonly Column<T>[];\n" +
+		"\tprimary: Column<T>;\n" +
+		"\theader: string;\n" +
+		"}\n" +
+		"export type TableAlias<T> = {\n" +
+		"\titems: Column<T>[];\n" +
+		"\tlead: Column<T>;\n" +
+		"};\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/barrel.ts",
+		"export type { TableConfig, TableAlias } from \"./types\";\n",
+	)
+	// Consumer imports ONLY `TableConfig` & `TableAlias` (NOT `Column`)!
+	_write_ws_file(
+		t,
+		root,
+		"src/consumer.ts",
+		"import type { TableConfig, TableAlias } from \"./barrel\";\n" +
+		"import type * as Types from \"./types\";\n" +
+		"interface UnrelatedCfg { primary: { header: string }; columns: { header: string }[]; }\n" +
+		"export function useConfig(cfg: TableConfig<unknown>, alias: TableAlias<unknown>, nsCfg: Types.TableConfig<unknown>, unrel: UnrelatedCfg) {\n" +
+		"\tconst a = cfg.primary.header;\n" +
+		"\tconst b = cfg.columns.map((c) => c.header);\n" +
+		"\tconst { columns, primary } = cfg;\n" +
+		"\tconst c = primary.header;\n" +
+		"\tconst d = columns.map(({ header }) => header);\n" +
+		"\tconst e = alias.lead.header + alias.items[0].header;\n" +
+		"\tconst f = nsCfg.primary.header;\n" +
+		"\tconst keepSelfHeader = cfg.header;\n" +
+		"\tconst keepUnrel = unrel.primary.header;\n" +
+		"\treturn { a, b, c, d, e, f, keepSelfHeader, keepUnrel };\n" +
+		"}\n" +
+		"export function useDestructured({ columns, primary }: TableConfig<unknown>) {\n" +
+		"\treturn [primary.header, ...columns.map((c) => c.header)];\n" +
+		"}\n" +
+		"export const literalCfg: TableConfig<unknown> = {\n" +
+		"\tprimary: { key: \"id\" as never, header: \"ID\" },\n" +
+		"\tcolumns: [{ key: \"name\" as never, header: \"Name\" }],\n" +
+		"\theader: \"KeepTableTitle\",\n" +
+		"};\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.ts#Column.header",
+		new_name     = "title",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got_cons := _read_ws_file(t, root, "src/consumer.ts")
+	defer delete(got_cons, context.allocator)
+	testing.expectf(t, strings.contains(got_cons, "const a = cfg.primary.title;"), "cfg.primary.header not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "cfg.columns.map((c) => c.title)"), "cfg.columns.map not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "const c = primary.title;"), "destructured primary.header not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "columns.map(({ title: header }) => header)"), "destructured columns.map not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "alias.lead.title + alias.items[0].title"), "type alias container props not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "const f = nsCfg.primary.title;"), "namespace container type prop not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "[primary.title, ...columns.map((c) => c.title)]"), "destructured param container props not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `primary: { key: "id" as never, title: "ID" }`), "container object literal primary not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `columns: [{ key: "name" as never, title: "Name" }]`), "container object literal columns not renamed:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "const keepSelfHeader = cfg.header;"), "TableConfig's own header prop must stay untouched:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, `header: "KeepTableTitle"`), "TableConfig literal's own header must stay untouched:\n%s", got_cons)
+	testing.expectf(t, strings.contains(got_cons, "const keepUnrel = unrel.primary.header;"), "unrelated container must stay untouched:\n%s", got_cons)
+}
+
+@(test)
+test_rename_compound_subcomponent_props_across_consumers :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "compound-subcomp-props")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/Tabs.tsx",
+		"export interface TabsTriggerProps {\n" +
+		"\tvalue: string;\n" +
+		"}\n" +
+		"function TabsRoot({ value, children }: { value?: string; children?: any }) {\n" +
+		"\treturn <div data-val={value}>{children}</div>;\n" +
+		"}\n" +
+		"function TabsTrigger({ value }: TabsTriggerProps) {\n" +
+		"\treturn <button>{value}</button>;\n" +
+		"}\n" +
+		"function TabsContent({ value }: { value: string }) {\n" +
+		"\treturn <section>{value}</section>;\n" +
+		"}\n" +
+		"export const Tabs = Object.assign(TabsRoot, { Trigger: TabsTrigger, Content: TabsContent });\n" +
+		"export const PlainTabs = { Root: TabsRoot, Trigger: TabsTrigger, Content: TabsContent };\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/barrel.ts",
+		"export * from \"./Tabs\";\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/App.tsx",
+		"import { Tabs, Tabs as T, PlainTabs } from \"./barrel\";\n" +
+		"import * as UI from \"./Tabs\";\n" +
+		"const LocalTabs = Tabs;\n" +
+		"const { Trigger } = Tabs;\n" +
+		"export function App() {\n" +
+		"\treturn (\n" +
+		"\t\t<Tabs value=\"keepRoot\">\n" +
+		"\t\t\t<Tabs.Trigger value=\"a\" />\n" +
+		"\t\t\t<T.Trigger value=\"b\" />\n" +
+		"\t\t\t<UI.Tabs.Trigger value=\"c\" />\n" +
+		"\t\t\t<LocalTabs.Trigger value=\"d\" />\n" +
+		"\t\t\t<Trigger value=\"e\" />\n" +
+		"\t\t\t<PlainTabs.Trigger value=\"f\" />\n" +
+		"\t\t\t<UI.PlainTabs.Trigger value=\"g\" />\n" +
+		"\t\t\t<Tabs.Content value=\"keepContent\" />\n" +
+		"\t\t\t<UI.Tabs.Content value=\"keepNsContent\" />\n" +
+		"\t\t</Tabs>\n" +
+		"\t);\n" +
+		"}\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/Tabs.tsx#TabsTriggerProps.value",
+		new_name     = "tabValue",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got_tabs := _read_ws_file(t, root, "src/Tabs.tsx")
+	defer delete(got_tabs, context.allocator)
+	testing.expectf(t, strings.contains(got_tabs, "tabValue: string;"), "TabsTriggerProps.value not renamed:\n%s", got_tabs)
+	testing.expectf(t, strings.contains(got_tabs, "function TabsTrigger({ tabValue: value }: TabsTriggerProps)"), "TabsTrigger param not renamed:\n%s", got_tabs)
+	testing.expectf(t, strings.contains(got_tabs, "function TabsRoot({ value, children }"), "TabsRoot must stay untouched:\n%s", got_tabs)
+	testing.expectf(t, strings.contains(got_tabs, "function TabsContent({ value }: { value: string })"), "TabsContent must stay untouched:\n%s", got_tabs)
+
+	got_app := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app, context.allocator)
+	testing.expectf(t, strings.contains(got_app, `<Tabs.Trigger tabValue="a" />`), "Tabs.Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<T.Trigger tabValue="b" />`), "T.Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<UI.Tabs.Trigger tabValue="c" />`), "UI.Tabs.Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<LocalTabs.Trigger tabValue="d" />`), "LocalTabs.Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<Trigger tabValue="e" />`), "destructured Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<PlainTabs.Trigger tabValue="f" />`), "PlainTabs.Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<UI.PlainTabs.Trigger tabValue="g" />`), "UI.PlainTabs.Trigger prop not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<Tabs value="keepRoot">`), "Tabs root prop must stay untouched:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<Tabs.Content value="keepContent" />`), "Tabs.Content prop must stay untouched:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<UI.Tabs.Content value="keepNsContent" />`), "UI.Tabs.Content prop must stay untouched:\n%s", got_app)
+}

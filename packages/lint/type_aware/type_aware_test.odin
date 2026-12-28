@@ -3908,3 +3908,46 @@ export function GenericStr<T extends string>(v: T) {
 	testing.expect(t, app_changed)
 	testing.expect(t, strings.contains(fixed_app, "{Boolean(count) && <Badge />}"))
 }
+
+@(test)
+test_rt_p2_7_and_p3_9_react_leaked_cond_coalesce_and_summary :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.React_No_Leaked_Conditional_Rendering)
+
+	// P3-9: Rule summary accurately reports numeric/bigint/NaN (not string).
+	summary := lint_core.ALL_RULES[.React_No_Leaked_Conditional_Rendering].summary
+	testing.expect(t, strings.contains(summary, "numeric/bigint/NaN"))
+	testing.expect(t, !strings.contains(summary, "numeric/string/NaN"))
+
+	// P2-7: `0 ?? <Fallback />` evaluates to `0` and leaks `"0"` into DOM -> MUST flag LHS of `??`!
+	// By contrast, `0 || <Fallback />` falls through to `<Fallback />` -> MUST NOT flag LHS of `||`!
+	src := `
+declare function Badge(): any;
+declare function Fallback(): any;
+export function CoalesceCases(count: number, maybe: number | null) {
+	return (
+		<div>
+			{(count && <Badge />) ?? <Fallback />}
+			{maybe ?? (count && <Badge />)}
+			{(count && <Badge />) || <Fallback />}
+			{count ?? <Fallback />}
+		</div>
+	);
+}
+`
+	bag := _lint_tsx(src, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	// Line 1: count in `(count && <Badge />) ?? <Fallback />` -> 1
+	// Line 2: count in `maybe ?? (count && <Badge />)` -> 1
+	// Line 3: `(count && <Badge />) || <Fallback />` -> 0 (|| catches 0)
+	// Line 4: `count ?? <Fallback />` -> 0 (no &&)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 2)
+
+	fixed, changed := _apply_fixes(src, &bag, .Include_Suggestions, alloc)
+	defer if changed {
+		delete(fixed, alloc)
+	}
+	testing.expect(t, changed)
+	testing.expect(t, strings.contains(fixed, "{(Boolean(count) && <Badge />) ?? <Fallback />}"))
+	testing.expect(t, strings.contains(fixed, "{maybe ?? (Boolean(count) && <Badge />)}"))
+}

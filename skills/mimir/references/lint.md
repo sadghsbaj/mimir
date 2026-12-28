@@ -202,7 +202,7 @@ typos = false
 | `X14808` | `react/exhaustive-deps` | `warn` | `none` | Enforce complete and valid dependency arrays in React effect, memo, and callback hooks. |
 | `X14809` | `react/no-set-state-in-effect` | `warn` | `none` | Disallow synchronous `setState` or `dispatch` calls directly in `useEffect` bodies. |
 | `X14810` | `react/no-refs-during-render` | `warn` | `none` | Disallow reading or writing `ref.current` synchronously during render (allows lazy init). |
-| `X14811` | `react/no-leaked-conditional-rendering` | `warn` | `suggestion` | Disallow potentially falsy numeric/string/NaN left operands in JSX `&&` expressions (type-aware). |
+| `X14811` | `react/no-leaked-conditional-rendering` | `warn` | `suggestion` | Disallow potentially falsy numeric/bigint/NaN left operands in JSX `&&` expressions (type-aware). |
 | `X14812` | `react/no-array-index-key` | `warn` | `none` | Disallow using bare array iterator index parameters as JSX `key` props. |
 | `X14813` | `react/no-unstable-default-props` | `warn` | `none` | Disallow unstable object, array, function, or class defaults in component prop destructuring. |
 | `X14814` | `react/no-children-prop` | `warn` | `none` | Disallow passing `children` as a JSX prop instead of nesting JSX children. |

@@ -48,22 +48,33 @@ classify_program :: proc "contextless" (
 	eff_jsx := is_jsx || source.descriptor_is_jsx(prog.source_desc)
 	has_jsx_nodes := (.Jsx_Element in prog.present_kinds) || (.Jsx_Fragment in prog.present_kinds)
 
+	jsx_cand := eff_jsx && has_jsx_nodes && ((enabled & _JSX_RULE_MASK) != {})
+	hooks_cand := ((enabled & _HOOK_RULE_MASK) != {}) && (.Call_Expr in prog.present_kinds)
+	if !jsx_cand && !hooks_cand {
+		return {}
+	}
+
+	has_react_import, has_other_fw, has_local_custom_hook, has_imported_hook := _prescan_program_signals(prog)
+	not_other_fw := has_react_import || !has_other_fw
+
 	mode: React_Run_Mode
 
-	// .JSX: ONLY if is_jsx AND JSX nodes are present AND at least one JSX/component rule is enabled.
-	if eff_jsx && has_jsx_nodes && ((enabled & _JSX_RULE_MASK) != {}) {
+	// .JSX: ONLY if is_jsx AND JSX nodes are present AND at least one JSX/component rule is enabled
+	// AND the file is not owned by another JSX framework (SolidJS / Vue JSX).
+	if jsx_cand && not_other_fw {
 		mode += {.JSX}
 	}
 
-	// .Hooks: O(1) reject if no hook/state/ref rule is enabled OR no Call_Expr exists in the file.
-	if ((enabled & _HOOK_RULE_MASK) != {}) && (.Call_Expr in prog.present_kinds) {
-		has_react_import, has_other_fw, has_custom_hook := _prescan_program_signals(prog)
+	// .Hooks:
+	// - In JSX files: activate on react import, local/imported custom hook, or JSX nodes (unless other framework).
+	// - In non-JSX files: activate ONLY on react import OR local custom hook declaration (never on imported non-React `use*` utils).
+	if hooks_cand && not_other_fw {
 		if eff_jsx {
-			if (has_react_import || has_custom_hook || has_jsx_nodes) && (has_react_import || !has_other_fw) {
+			if has_react_import || has_local_custom_hook || has_imported_hook || has_jsx_nodes {
 				mode += {.Hooks}
 			}
 		} else {
-			if has_react_import || (has_custom_hook && !has_other_fw) {
+			if has_react_import || has_local_custom_hook {
 				mode += {.Hooks}
 			}
 		}
@@ -426,6 +437,7 @@ _React_Api :: enum u8 {
 	Use_Imperative_Handle,
 	Use_Transition,
 	Use_Action_State,
+	Use_Optimistic,
 	Use_Effect_Event,
 	Memo,
 	Forward_Ref,
@@ -437,6 +449,7 @@ _Fn_Context_Kind :: enum u8 {
 	Component,
 	Custom_Hook,
 	Render_Hook,
+	Memo_Callback,
 	Class_Render,
 	Other,
 }
@@ -470,6 +483,7 @@ _Fn_Frame :: struct {
 	bindings_start:  int,
 	seen_early_exit: bool,
 	is_hook_host:    bool,
+	is_render_sync:  bool,
 	is_comp_or_hook: bool,
 }
 
@@ -546,6 +560,11 @@ _is_other_framework_module :: proc "contextless" (mod: string) -> bool {
 	return mod == "vue" ||
 		_str_has_prefix(mod, "@vue/") ||
 		_str_has_prefix(mod, "@vueuse/") ||
+		mod == "vue-router" ||
+		mod == "pinia" ||
+		mod == "nuxt" ||
+		_str_has_prefix(mod, "nuxt/") ||
+		mod == "#imports" ||
 		mod == "svelte" ||
 		_str_has_prefix(mod, "svelte/") ||
 		mod == "solid-js" ||
@@ -643,7 +662,8 @@ _prescan_program_signals :: proc "contextless" (
 ) -> (
 	has_react_import: bool,
 	has_other_fw: bool,
-	has_custom_hook: bool,
+	has_local_custom_hook: bool,
+	has_imported_hook: bool,
 ) {
 	for stmt in prog.body {
 		#partial switch s in stmt {
@@ -661,18 +681,18 @@ _prescan_program_signals :: proc "contextless" (
 			for spec in s.specifiers {
 				if sp_item, ok := spec.(^ast.Import_Specifier); ok && sp_item != nil && sp_item.import_kind != .Type {
 					if sp_item.local != nil && _is_hook_name(sp_item.local.name) {
-						has_custom_hook = true
+						has_imported_hook = true
 					} else if _is_hook_name(_module_export_name_str(sp_item.imported)) {
-						has_custom_hook = true
+						has_imported_hook = true
 					}
 				}
 			}
 		case ^ast.Function_Node:
 			if s != nil && s.name != nil && _is_hook_name(s.name.name) {
-				has_custom_hook = true
+				has_local_custom_hook = true
 			}
 		case ^ast.Variable_Declaration:
-			_prescan_var_decl_signals(s, &has_react_import, &has_other_fw, &has_custom_hook)
+			_prescan_var_decl_signals(s, &has_react_import, &has_other_fw, &has_local_custom_hook)
 		case ^ast.Export_Declaration:
 			if s == nil || s.export_kind == .Type {
 				continue
@@ -680,15 +700,15 @@ _prescan_program_signals :: proc "contextless" (
 			#partial switch d in s.declaration {
 			case ^ast.Function_Node:
 				if d != nil && d.name != nil && _is_hook_name(d.name.name) {
-					has_custom_hook = true
+					has_local_custom_hook = true
 				}
 			case ^ast.Variable_Declaration:
-				_prescan_var_decl_signals(d, &has_react_import, &has_other_fw, &has_custom_hook)
+				_prescan_var_decl_signals(d, &has_react_import, &has_other_fw, &has_local_custom_hook)
 			}
 		case ^ast.Export_Default_Declaration:
 			if s != nil {
 				if fn, ok := s.declaration.(^ast.Function_Node); ok && fn != nil && fn.name != nil && _is_hook_name(fn.name.name) {
-					has_custom_hook = true
+					has_local_custom_hook = true
 				}
 			}
 		}
@@ -729,6 +749,8 @@ _api_from_name :: proc "contextless" (name: string, allow_use: bool) -> _React_A
 		return .Use_Transition
 	case "useActionState":
 		return .Use_Action_State
+	case "useOptimistic":
+		return .Use_Optimistic
 	case "useEffectEvent":
 		return .Use_Effect_Event
 	case "memo":
@@ -1002,7 +1024,14 @@ _push_fn_frame :: proc(l: ^_React_Linter, frame: _Fn_Frame) -> bool {
 	f := frame
 	f.bindings_start = len(l.tracked_bindings)
 	f.is_hook_host = f.kind == .Component || f.kind == .Custom_Hook || f.kind == .Render_Hook
+	f.is_render_sync = f.is_hook_host || f.kind == .Memo_Callback
 	f.is_comp_or_hook = f.kind == .Component || f.kind == .Custom_Hook || f.kind == .Class_Render
+	if f.kind == .Memo_Callback && l.fn_len > 0 {
+		#no_bounds_check parent := l.fn_stack[l.fn_len - 1]
+		f.branch_depth = parent.branch_depth
+		f.loop_depth = parent.loop_depth
+		f.seen_early_exit = parent.seen_early_exit
+	}
 	if f.is_comp_or_hook {
 		l.enclosing_comp_or_hook += 1
 	}

@@ -632,6 +632,7 @@ _static_key_literal_str :: proc "contextless" (expr: ast.Expr) -> (string, bool)
 
 // Exempt static skeletons:
 // `Array.from({ length: N }, (_, i) => ...)`
+// `Array.from({ length: N }).map((_, i) => ...)`
 // `Array(n).fill(...).map((_, i) => ...)`
 // `[...Array(n)].map((_, i) => ...)`
 @(private = "file", require_results)
@@ -653,27 +654,12 @@ _is_static_skeleton_iterator :: proc "contextless" (
 	// Case 1: `Array.from({ length: N }, (_, i) => ...)` or `Array.from(Array(n), (_, i) => ...)`.
 	if cb_arg_idx == 1 && len(call.arguments) >= 2 {
 		if src_expr, ok := ast.argument_as_expr(call.arguments[0]); ok {
-			src_unw := _unwrap_expr(src_expr)
-			if obj, is_obj := src_unw.(^ast.Object_Expr); is_obj && obj != nil {
-				for prop in obj.properties {
-					if op, is_op := prop.(^ast.Object_Property); is_op && op != nil && !(.Computed in op.flags) {
-						if op.key == nil && op.ident_key.name == "length" {
-							return true
-						}
-						if kn, is_kn := op.key.(^ast.Ident_Name); is_kn && kn != nil && kn.name == "length" {
-							return true
-						}
-					}
-				}
-			}
-			if _is_array_ctor_expr(src_unw) {
-				return true
-			}
+			return _is_length_like_array_source(_unwrap_expr(src_expr))
 		}
 		return false
 	}
 
-	// Case 2: `Array(n).fill(...).map((_, i) => ...)` or `[...Array(n)].map((_, i) => ...)`.
+	// Case 2: `Array(n).fill(...).map(...)`, `Array.from({ length: N }).map(...)`, or `[...Array(n)].map(...)`.
 	sm, is_sm := _unwrap_expr(call.callee).(^ast.Static_Member_Expr)
 	if !is_sm || sm == nil {
 		return false
@@ -682,9 +668,20 @@ _is_static_skeleton_iterator :: proc "contextless" (
 	#partial switch r in recv {
 	case ^ast.Call_Expr:
 		if r != nil {
-			if fill_sm, is_fill := _unwrap_expr(r.callee).(^ast.Static_Member_Expr); is_fill && fill_sm != nil && fill_sm.property.name == "fill" {
-				if _is_array_ctor_expr(_unwrap_expr(fill_sm.object)) {
-					return true
+			if recv_sm, is_recv_sm := _unwrap_expr(r.callee).(^ast.Static_Member_Expr); is_recv_sm && recv_sm != nil {
+				switch recv_sm.property.name {
+				case "fill":
+					if _is_array_ctor_expr(_unwrap_expr(recv_sm.object)) {
+						return true
+					}
+				case "from":
+					if obj, is_obj_id := _unwrap_expr(recv_sm.object).(^ast.Ident_Ref); is_obj_id && obj != nil && obj.name == "Array" && len(r.arguments) >= 1 {
+						if src_expr, ok := ast.argument_as_expr(r.arguments[0]); ok {
+							if _is_length_like_array_source(_unwrap_expr(src_expr)) {
+								return true
+							}
+						}
+					}
 				}
 			}
 		}
@@ -698,6 +695,23 @@ _is_static_skeleton_iterator :: proc "contextless" (
 		}
 	}
 	return false
+}
+
+@(private = "file", require_results)
+_is_length_like_array_source :: proc "contextless" (src_unw: ast.Expr) -> bool {
+	if obj, is_obj := src_unw.(^ast.Object_Expr); is_obj && obj != nil {
+		for prop in obj.properties {
+			if op, is_op := prop.(^ast.Object_Property); is_op && op != nil && !(.Computed in op.flags) {
+				if op.key == nil && op.ident_key.name == "length" {
+					return true
+				}
+				if kn, is_kn := op.key.(^ast.Ident_Name); is_kn && kn != nil && kn.name == "length" {
+					return true
+				}
+			}
+		}
+	}
+	return _is_array_ctor_expr(src_unw)
 }
 
 @(private = "file", require_results)

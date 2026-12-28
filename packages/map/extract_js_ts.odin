@@ -1597,6 +1597,26 @@ _emit_compound_object_props :: proc(
 	}
 }
 
+@(private = "file", require_results)
+_obj_has_compound_member_value :: proc "contextless" (obj: ^ast.Object_Expr) -> bool {
+	if obj == nil || len(obj.properties) == 0 {
+		return false
+	}
+	for item in obj.properties {
+		#partial switch p in item {
+		case ^ast.Object_Method_Property:
+			if p != nil && !(.Computed in p.flags) {
+				return true
+			}
+		case ^ast.Object_Property:
+			if p != nil && !(.Computed in p.flags) && _expr_is_compound_member_value(p.value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Extract sub-members for compound React components and PascalCase namespace objects:
 // - `export const Tabs = Object.assign(TabsRoot, { Trigger: TabsTrigger })` -> `Tabs.Trigger`
 // - `export const Card = { Root: CardRoot, Header: CardHeader }` -> `Card.Root`, `Card.Header`
@@ -1611,6 +1631,21 @@ _extract_compound_object_members :: proc(
 		return
 	}
 	if call, is_assign := _is_object_assign_call(init); is_assign {
+		if !_is_pascal_case_ident(name) {
+			return
+		}
+		has_compound_val := false
+		for arg in call.arguments[1:] {
+			if arg_expr, ok := ast.argument_as_expr(arg); ok {
+				if obj, is_obj := _unwrap_ts_expr(arg_expr).(^ast.Object_Expr); is_obj && _obj_has_compound_member_value(obj) {
+					has_compound_val = true
+					break
+				}
+			}
+		}
+		if !has_compound_val {
+			return
+		}
 		_push_enclosing(ctx, sym_idx, name)
 		parent_chain := _current_parent_chain(ctx)
 		for arg in call.arguments[1:] {
@@ -1628,23 +1663,7 @@ _extract_compound_object_members :: proc(
 		if !_is_pascal_case_ident(name) {
 			return
 		}
-		has_compound_val := false
-		for item in obj.properties {
-			#partial switch p in item {
-			case ^ast.Object_Method_Property:
-				if p != nil && !(.Computed in p.flags) {
-					has_compound_val = true
-				}
-			case ^ast.Object_Property:
-				if p != nil && !(.Computed in p.flags) && _expr_is_compound_member_value(p.value) {
-					has_compound_val = true
-				}
-			}
-			if has_compound_val {
-				break
-			}
-		}
-		if !has_compound_val {
+		if !_obj_has_compound_member_value(obj) {
 			return
 		}
 		_push_enclosing(ctx, sym_idx, name)

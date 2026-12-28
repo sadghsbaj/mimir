@@ -61,9 +61,17 @@ _check_react_leaked_cond_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, is_lh
 			_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = is_lhs_of_and)
 			return
 		}
-		if !is_lhs_of_and && (e.op == .Or || e.op == .Coalesce) {
-			// In `{fallback || (count && <Badge />)}` or `{val ?? (count && <Badge />)}`,
-			// only the right branch can short-circuit to a falsy numeric value via `&&`.
+		if !is_lhs_of_and && e.op == .Or {
+			// In `{fallback || (count && <Badge />)}`, a falsy numeric LHS falls through to RHS,
+			// so only the right branch can short-circuit to a falsy numeric value via `&&`.
+			_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = false)
+			return
+		}
+		if !is_lhs_of_and && e.op == .Coalesce {
+			// In `{(count && <Badge />) ?? <Fallback />}` or `{val ?? (count && <Badge />)}`,
+			// `0 ?? <Fallback />` evaluates to `0` (not nullish!) and leaks `"0"` into the DOM,
+			// so BOTH left and right branches must be checked.
+			_check_react_leaked_cond_expr(ctx, e.left, is_lhs_of_and = false)
 			_check_react_leaked_cond_expr(ctx, e.right, is_lhs_of_and = false)
 			return
 		}

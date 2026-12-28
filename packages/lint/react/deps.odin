@@ -594,16 +594,33 @@ _collect_reads_stmt :: proc(
 				for el in s.body.body {
 					switch m in el {
 					case ^ast.Method_Definition:
-						if m != nil && m.value != nil && m.value.body != nil {
-							_collect_reads_params(l, comp_frame, cb_scope, m.value.params, out)
-							_collect_reads_stmts(l, comp_frame, cb_scope, m.value.body.statements, out)
+						if m != nil {
+							if .Computed in m.flags && m.key != nil {
+								if ke, ok := ast.property_key_as_expr(m.key); ok {
+									_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+								}
+							}
+							if m.value != nil && m.value.body != nil {
+								_collect_reads_params(l, comp_frame, cb_scope, m.value.params, out)
+								_collect_reads_stmts(l, comp_frame, cb_scope, m.value.body.statements, out)
+							}
 						}
 					case ^ast.Property_Definition:
 						if m != nil {
+							if .Computed in m.flags && m.key != nil {
+								if ke, ok := ast.property_key_as_expr(m.key); ok {
+									_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+								}
+							}
 							_collect_reads_expr(l, comp_frame, cb_scope, m.value, out)
 						}
 					case ^ast.Accessor_Property:
 						if m != nil {
+							if .Computed in m.flags && m.key != nil {
+								if ke, ok := ast.property_key_as_expr(m.key); ok {
+									_collect_reads_expr(l, comp_frame, cb_scope, ke, out)
+								}
+							}
 							_collect_reads_expr(l, comp_frame, cb_scope, m.value, out)
 						}
 					case ^ast.Static_Block:

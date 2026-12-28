@@ -933,7 +933,7 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		category         = .Type_Aware,
 		default_severity = .Warning,
 		fixable          = .Suggestion,
-		summary          = "disallow potentially falsy numeric/string/NaN left operands in JSX && expressions",
+		summary          = "disallow potentially falsy numeric/bigint/NaN left operands in JSX && expressions",
 	},
 	.React_No_Array_Index_Key = {
 		id               = .React_No_Array_Index_Key,

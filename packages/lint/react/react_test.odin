@@ -116,11 +116,47 @@ test_classify_program_gating_zero_alloc :: proc(t: ^testing.T) {
 		React_Run_Mode{},
 	)
 
-	// SolidJS in .tsx -> .JSX active for JSX nodes, .Hooks blocked by solid-js import!
+	// SolidJS in .tsx -> BOTH .JSX and .Hooks blocked by solid-js import!
 	testing.expect_value(
 		t,
 		_parse_and_classify(t, `import { createSignal } from "solid-js"; export function App() { const [c] = createSignal(0); return <div>{c()}</div>; }`, true),
-		React_Run_Mode{.JSX},
+		React_Run_Mode{},
+	)
+
+	// Vue JSX in .tsx -> BOTH .JSX and .Hooks blocked by vue import!
+	testing.expect_value(
+		t,
+		_parse_and_classify(t, `import { defineComponent } from "vue"; export const App = defineComponent(() => () => <div />);`, true),
+		React_Run_Mode{},
+	)
+
+	// Plain .ts importing a non-React use* helper -> ZERO React modes!
+	testing.expect_value(
+		t,
+		_parse_and_classify(t, `import { useLogger } from "./logger"; export function boot() { return useLogger(); }`, false),
+		React_Run_Mode{},
+	)
+
+	// Vue Router / Pinia / Nuxt / #imports composables in .ts -> blocked by other-framework modules!
+	testing.expect_value(
+		t,
+		_parse_and_classify(t, `import { useRoute } from "vue-router"; export function useMyRoute() { return useRoute(); }`, false),
+		React_Run_Mode{},
+	)
+	testing.expect_value(
+		t,
+		_parse_and_classify(t, `import { defineStore } from "pinia"; export const useUserStore = defineStore("u", () => ({}));`, false),
+		React_Run_Mode{},
+	)
+	testing.expect_value(
+		t,
+		_parse_and_classify(t, `import { useAsyncData } from "nuxt/app"; export function useItems() { return useAsyncData("k", () => 1); }`, false),
+		React_Run_Mode{},
+	)
+	testing.expect_value(
+		t,
+		_parse_and_classify(t, `import { useRuntimeConfig } from "#imports"; export function useCfg() { return useRuntimeConfig(); }`, false),
+		React_Run_Mode{},
 	)
 
 	// React custom hook in .ts (via react import) -> .Hooks ONLY.
@@ -872,4 +908,383 @@ export function useCounter(step: number) {
 		testing.expect(t, saw_step)
 		testing.expect_value(t, arena.total_used(&scratch), uint(0))
 	}
+}
+
+// ============================================================================
+// 15. Red-Team Regression Suite (P1-1..P3-12)
+// ============================================================================
+
+@(test)
+test_rt_p1_1_use_optimistic_stable_dispatch :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_Exhaustive_Deps)
+
+	// addOptimistic (2nd tuple elem of useOptimistic) is stable -> 0 X14808!
+	// optItems (1st tuple elem) is reactive -> 1 X14808 when missing from deps!
+	src := `
+import { useOptimistic, useCallback, useEffect } from "react";
+
+export function Thread({ messages }: { messages: string[] }) {
+	const [optMessages, addOptimistic] = useOptimistic(messages, (state: string[], next: string) => [...state, next]);
+
+	const send = useCallback((msg: string) => {
+		addOptimistic(msg);
+	}, []);
+
+	useEffect(() => {
+		console.log(optMessages.length);
+	}, []);
+
+	return <button onClick={() => send("hi")}>{optMessages.length}</button>;
+}
+`
+	bag := _lint_tsx(t, src, &cfg)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 1)
+	if len(bag.items) == 1 {
+		testing.expect(t, strings.contains(bag.items[0].expected, "optMessages"))
+		testing.expect(t, !strings.contains(bag.items[0].expected, "addOptimistic"))
+	}
+}
+
+@(test)
+test_rt_p1_2_and_p1_3_other_frameworks_and_non_react_ts :: proc(t: ^testing.T) {
+	// P1-2: SolidJS & Vue JSX .tsx files must produce 0 react/* diagnostics.
+	solid_src := `
+import { createSignal } from "solid-js";
+export function Counter({ items = [] }: any) {
+	const [count] = createSignal(0);
+	return <div>{items.map((x: any, i: number) => <span key={i}>{x}</span>)}{count()}</div>;
+}
+`
+	bag_solid := _lint_tsx(t, solid_src)
+	defer diag.bag_destroy(&bag_solid)
+	testing.expect_value(t, len(bag_solid.items), 0)
+
+	vue_jsx_src := `
+import { defineComponent } from "vue";
+export const Panel = defineComponent(() => {
+	return () => <div>{[1, 2].map((n) => <span>{n}</span>)}</div>;
+});
+`
+	bag_vue := _lint_tsx(t, vue_jsx_src)
+	defer diag.bag_destroy(&bag_vue)
+	testing.expect_value(t, len(bag_vue.items), 0)
+
+	// P1-3: Plain .ts importing non-React useLogger/useConnection must produce 0 X14801.
+	plain_ts_src := `
+import { useLogger } from "./logger";
+import { useConnection } from "./db";
+export function handleRequest(ok: boolean) {
+	if (ok) {
+		const log = useLogger();
+		const conn = useConnection();
+		log.info(conn);
+	}
+}
+`
+	bag_ts := _lint_ts(t, plain_ts_src)
+	defer diag.bag_destroy(&bag_ts)
+	testing.expect_value(t, len(bag_ts.items), 0)
+}
+
+@(test)
+test_rt_p2_4_pascalcase_helpers_hocs_and_expr_components :: proc(t: ^testing.T) {
+	// 1. Non-component PascalCase formatter & arrow -> 0 X14813!
+	//    PascalCase HOC returning an inner component -> 0 X14804!
+	clean_src := `
+export function FormatUser({ tags = [] }: { tags?: string[] }): string {
+	return tags.join(",");
+}
+
+export const FormatBadge = ({ items = [] }: { items?: string[] }): string => items.join("|");
+
+export function WithLogger(Comp: any) {
+	const Logged = (p: any) => <Comp {...p} />;
+	return Logged;
+}
+
+export function RealComp() {
+	const helpers = {
+		Format: (x: number) => String(x),
+		renderItem: (x: string) => <span>{x}</span>,
+	};
+	return <div>{helpers.Format(1)}{helpers.renderItem("a")}</div>;
+}
+`
+	bag_clean := _lint_tsx(t, clean_src)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_REACT_NO_UNSTABLE_DEFAULT_PROPS), 0)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_REACT_NO_NESTED_COMPONENT_DEFINITIONS), 0)
+
+	// 2. X14804 MUST catch named Function_Node expressions & PascalCase Object_Expr properties/methods inside components.
+	cfg_nested := _only_rule_cfg(.React_No_Nested_Component_Definitions)
+	bad_src := `
+export function Parent({ Slot }: any) {
+	const map = {
+		ChildArrow: () => <div />,
+		ChildFn: function() { return <span />; },
+		ChildMethod() { return <p />; },
+		NotComp: (n: number) => n + 1,
+	};
+	return (
+		<div>
+			<Slot Comp={function PropNamedComp() { return <span />; }} />
+			<map.ChildArrow />
+		</div>
+	);
+}
+`
+	bag_bad := _lint_tsx(t, bad_src, &cfg_nested)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_REACT_NO_NESTED_COMPONENT_DEFINITIONS), 4)
+}
+
+@(test)
+test_rt_p2_5_chained_array_from_skeleton_key :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_No_Array_Index_Key)
+
+	// Chained 1-arg Array.from({ length: N }).map(...) & Array.from(Array(N)).map(...) are static skeletons -> 0 X14812.
+	// Real data Array.from(items).map((_, i) => ...) still flags X14812 -> 1 diagnostic.
+	src := `
+export function Skeletons({ items }: { items: string[] }) {
+	return (
+		<div>
+			{Array.from({ length: 5 }).map((_, i) => <div key={i} />)}
+			{Array.from(Array(3)).map((_, idx) => <div key={idx} />)}
+			{Array.from(items).map((_, i) => <div key={i} />)}
+		</div>
+	);
+}
+`
+	bag := _lint_tsx(t, src, &cfg)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_ARRAY_INDEX_KEY), 1)
+}
+
+@(test)
+test_rt_p2_6_nullish_assign_lazy_ref_init :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_No_Refs_During_Render)
+
+	src := `
+import { useRef } from "react";
+
+export function LazyRef() {
+	const mapRef = useRef<Map<string, number> | null>(null);
+	const arrRef = useRef<number[] | null>(null);
+	const otherRef = useRef(0);
+
+	mapRef.current ??= new Map();
+	arrRef["current"] ??= [];
+	// RHS ref read MUST still be flagged!
+	mapRef.current ??= (otherRef.current as any);
+
+	return <div />;
+}
+`
+	bag := _lint_tsx(t, src, &cfg)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_REFS_DURING_RENDER), 1)
+}
+
+@(test)
+test_rt_p2_8_hook_after_early_return_in_block_stmt :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_Rules_Of_Hooks)
+
+	src := `
+import { useState } from "react";
+
+export function InsideBlock({ cond }: { cond: boolean }) {
+	{
+		if (cond) return null;
+		useState(0);
+	}
+	return <div />;
+}
+
+export function AfterBlock({ cond }: { cond: boolean }) {
+	{
+		if (cond) return null;
+	}
+	useState(0);
+	return <div />;
+}
+
+export function NestedBlock({ cond }: { cond: boolean }) {
+	{
+		{
+			if (cond) return null;
+		}
+		useState(0);
+	}
+	return <div />;
+}
+
+export function BlockWithoutExit({ cond }: { cond: boolean }) {
+	{
+		if (cond) {
+			const x = 1;
+			void x;
+		}
+		useState(0);
+	}
+	return <div />;
+}
+`
+	bag := _lint_tsx(t, src, &cfg)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 3)
+}
+
+@(test)
+test_rt_p3_10_set_state_in_effect_compound_exprs :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_No_Set_State_In_Effect)
+
+	src :=
+		"import { useState, useEffect } from \"react\";\n" +
+		"declare function tag(s: TemplateStringsArray, ...v: any[]): string;\n" +
+		"declare function makeBox<T>(x: T): any;\n" +
+		"export function Compound({ obj, arr }: any) {\n" +
+		"\tconst [v, setV] = useState(0);\n" +
+		"\tuseEffect(() => {\n" +
+		"\t\tconst a = [setV(1)];\n" +
+		"\t\tconst b = { val: setV(2) };\n" +
+		"\t\tconst c = `${setV(3)}`;\n" +
+		"\t\tconst d = tag`${setV(4)}`;\n" +
+		"\t\tconst e = (makeBox(setV(5)))<string>;\n" +
+		"\t\tarr[setV(6)] = 1;\n" +
+		"\t\t// Nested functions inside compound expressions remain exempt:\n" +
+		"\t\tconst okObj = { onClick: () => setV(99) };\n" +
+		"\t\tconst okArr = [() => setV(100)];\n" +
+		"\t\tvoid [a, b, c, d, e, okObj, okArr, obj];\n" +
+		"\t}, [arr, obj]);\n" +
+		"\treturn <div>{v}</div>;\n" +
+		"}\n"
+
+	bag := _lint_tsx(t, src, &cfg)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_SET_STATE_IN_EFFECT), 6)
+}
+
+@(test)
+test_rt_p3_11_use_memo_sync_refs_and_set_state :: proc(t: ^testing.T) {
+	bad_src := `
+import { useState, useReducer, useRef, useMemo, useCallback, useEffect } from "react";
+
+export function MemoChecks({ cond }: { cond: boolean }) {
+	const [count, setCount] = useState(0);
+	const [, dispatch] = useReducer((x: number) => x + 1, 0);
+	const countRef = useRef(0);
+	const lazyRef = useRef<Map<string, number> | null>(null);
+
+	// Bad: sync ref read/write and unconditional setState/dispatch inside useMemo
+	const a = useMemo(() => countRef.current + 1, []);
+	const b = useMemo(() => {
+		countRef.current = 2;
+		setCount(1);
+		return 1;
+	}, []);
+	const c = useMemo(() => dispatch(), []);
+
+	// Exempt: lazy ref init in useMemo, conditional setState in useMemo, returned closure in useMemo, useCallback, useEffect
+	const okLazy = useMemo(() => {
+		lazyRef.current ??= new Map();
+		if (cond) {
+			setCount(2);
+		}
+		return {
+			onClick: () => {
+				countRef.current = 9;
+				setCount(3);
+			},
+		};
+	}, [cond]);
+
+	const okCb = useCallback(() => {
+		countRef.current = 5;
+		setCount(4);
+	}, []);
+
+	useEffect(() => {
+		countRef.current = 6;
+	}, []);
+
+	return <button onClick={okCb}>{count}{a}{b}{c}{okLazy.onClick ? 1 : 0}</button>;
+}
+`
+	cfg_refs := _only_rule_cfg(.React_No_Refs_During_Render)
+	bag_refs := _lint_tsx(t, bad_src, &cfg_refs)
+	defer diag.bag_destroy(&bag_refs)
+	testing.expect_value(t, _count_code(&bag_refs, lint_core.DIAG_X_LINT_REACT_NO_REFS_DURING_RENDER), 2)
+
+	cfg_set := _only_rule_cfg(.React_No_Set_State_In_Render)
+	bag_set := _lint_tsx(t, bad_src, &cfg_set)
+	defer diag.bag_destroy(&bag_set)
+	testing.expect_value(t, _count_code(&bag_set, lint_core.DIAG_X_LINT_REACT_NO_SET_STATE_IN_RENDER), 2)
+
+	// Calling a hook inside useMemo MUST still trigger X14801 (useMemo is NOT a hook host).
+	cfg_hooks := _only_rule_cfg(.React_Rules_Of_Hooks)
+	hook_in_memo := `
+import { useState, useMemo } from "react";
+export function BadHookInMemo() {
+	const v = useMemo(() => {
+		const [x] = useState(0);
+		return x;
+	}, []);
+	return <div>{v}</div>;
+}
+`
+	bag_hooks := _lint_tsx(t, hook_in_memo, &cfg_hooks)
+	defer diag.bag_destroy(&bag_hooks)
+	testing.expect_value(t, _count_code(&bag_hooks, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 1)
+}
+
+@(test)
+test_rt_p3_12_exhaustive_deps_computed_class_keys :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.React_Exhaustive_Deps)
+
+	bad_src := `
+import { useEffect } from "react";
+
+export function Comp({ reactiveMethodKey, reactivePropKey, reactiveAccKey }: { reactiveMethodKey: string; reactivePropKey: string; reactiveAccKey: string }) {
+	useEffect(() => {
+		class C {
+			[reactiveMethodKey]() {}
+			[reactivePropKey] = 1;
+			accessor [reactiveAccKey] = 2;
+			staticName() {}
+		}
+		void C;
+	}, []);
+	return <div />;
+}
+`
+	bag_bad := _lint_tsx(t, bad_src, &cfg)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 1)
+	if len(bag_bad.items) == 1 {
+		exp := bag_bad.items[0].expected
+		testing.expect(t, strings.contains(exp, "reactiveMethodKey"))
+		testing.expect(t, strings.contains(exp, "reactivePropKey"))
+		testing.expect(t, strings.contains(exp, "reactiveAccKey"))
+		testing.expect(t, !strings.contains(exp, "staticName"))
+	}
+
+	good_src := `
+import { useEffect } from "react";
+
+export function Comp({ reactiveMethodKey, reactivePropKey, reactiveAccKey }: { reactiveMethodKey: string; reactivePropKey: string; reactiveAccKey: string }) {
+	useEffect(() => {
+		class C {
+			[reactiveMethodKey]() {}
+			[reactivePropKey] = 1;
+			accessor [reactiveAccKey] = 2;
+		}
+		void C;
+	}, [reactiveMethodKey, reactivePropKey, reactiveAccKey]);
+	return <div />;
+}
+`
+	bag_good := _lint_tsx(t, good_src, &cfg)
+	defer diag.bag_destroy(&bag_good)
+	testing.expect_value(t, _count_code(&bag_good, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 0)
 }

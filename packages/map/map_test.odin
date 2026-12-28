@@ -4769,6 +4769,59 @@ test_map_outline_compound_react_components :: proc(t: ^testing.T) {
 	testing.expect_value(t, hdr_parent, i64(1))
 }
 
+@(test)
+test_map_object_assign_ignores_lowercase_and_primitive_config_objects :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-object-assign-guard-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(
+		t,
+		root,
+		"src/config.tsx",
+		"function TabsRoot() { return <div />; }\n" +
+		"function TabsTrigger() { return <button />; }\n" +
+		"export const Tabs = Object.assign(TabsRoot, { Trigger: TabsTrigger });\n" +
+		"export const mergedCfg = Object.assign({}, { timeout: 1000, retries: 3 });\n" +
+		"export const lowerComp = Object.assign(TabsRoot, { Trigger: TabsTrigger });\n" +
+		"export const DefaultConfig = Object.assign({}, { timeout: 500, label: \"default\" });\n",
+	)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+
+	oerr := run_outline(strings.to_writer(&b), opts, Outline_Options{
+		target = "src/config.tsx",
+		format = .Compact,
+	}, context.allocator)
+	testing.expect_value(t, oerr, Map_Error.None)
+	out := strings.to_string(b)
+
+	testing.expectf(t, strings.contains(out, "[internal prop] Tabs.Trigger"), "expected PascalCase compound Tabs.Trigger:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "mergedCfg.timeout"), "lowercase Object.assign config must not pollute outline:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "mergedCfg.retries"), "lowercase Object.assign config must not pollute outline:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "lowerComp.Trigger"), "lowercase Object.assign binding must not pollute outline:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "DefaultConfig.timeout"), "primitive-only PascalCase Object.assign config must not pollute outline:\n%s", out)
+
+	db := _open_test_db_ro(t, root)
+	defer _ = sqlite.close(&db)
+
+	polluted, ok_p := _query_single_i64(
+		t,
+		&db,
+		`SELECT COUNT(*) FROM symbols WHERE qualname IN ('mergedCfg.timeout', 'mergedCfg.retries', 'lowerComp.Trigger', 'DefaultConfig.timeout', 'DefaultConfig.label');`,
+	)
+	testing.expect(t, ok_p)
+	testing.expect_value(t, polluted, i64(0))
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

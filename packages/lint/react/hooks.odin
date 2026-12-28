@@ -26,7 +26,7 @@ _visit_stmts :: proc(l: ^_React_Linter, stmts: []ast.Stmt, track_early_exit: boo
 			return
 		}
 		_visit_stmt(l, stmt)
-		if track_early_exit && frame != nil && frame.is_hook_host && !frame.seen_early_exit {
+		if track_early_exit && frame != nil && frame.is_render_sync && !frame.seen_early_exit {
 			if _stmt_may_exit_fn(stmt) {
 				frame.seen_early_exit = true
 			}
@@ -48,7 +48,13 @@ _visit_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 
 	case ^ast.Block_Stmt:
 		if s != nil {
-			_visit_stmts(l, s.body, false)
+			track := frame != nil &&
+				frame.is_render_sync &&
+				frame.branch_depth == 0 &&
+				frame.loop_depth == 0 &&
+				frame.try_catch_depth == 0 &&
+				frame.finally_depth == 0
+			_visit_stmts(l, s.body, track)
 		}
 
 	case ^ast.Expr_Stmt:
@@ -82,8 +88,9 @@ _visit_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 			return
 		}
 		// X14810 lazy-init exemption: `if (ref.current === null) { ref.current = ... }` / `if (!ref.current) { ref.current = ... }`.
-		if (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) && frame != nil && frame.is_hook_host {
-			if lazy_sym, lazy_name, is_lazy := _match_lazy_ref_init(l, frame, s); is_lazy {
+		if (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) && frame != nil && frame.is_render_sync {
+			bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
+			if lazy_sym, lazy_name, is_lazy := _match_lazy_ref_init(l, bindings_frame, s); is_lazy {
 				_visit_lazy_ref_if_stmt(l, frame, s, lazy_sym, lazy_name)
 				return
 			}
@@ -250,19 +257,17 @@ _visit_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 			return
 		}
 		name := s.name.name if s.name != nil else ""
-		kind := _classify_named_fn(name, s.body.statements, nil)
+		kind := _classify_named_fn(l, name, s.body.statements, nil)
 		// X14804: nested PascalCase component definition inside enclosing component/hook.
-		if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && _is_component_name(name) {
-			if _fn_body_is_component(l, s.body.statements, nil) {
-				_emit_diag(
-					l,
-					.React_No_Nested_Component_Definitions,
-					s.name.span if s.name != nil else s.span,
-					expected = "top-level component definition",
-					found    = name,
-					hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
-				)
-			}
+		if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(name) {
+			_emit_diag(
+				l,
+				.React_No_Nested_Component_Definitions,
+				s.name.span if s.name != nil else s.span,
+				expected = "top-level component definition",
+				found    = name,
+				hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+			)
 		}
 		_visit_function_node(l, s, kind)
 
@@ -294,7 +299,7 @@ _visit_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 		case ^ast.Function_Node:
 			if d != nil && d.body != nil && (.Declare not_in d.flags) {
 				name := d.name.name if d.name != nil else ""
-				kind := _classify_named_fn(name, d.body.statements, nil)
+				kind := _classify_named_fn(l, name, d.body.statements, nil)
 				if kind == .Other && len(name) == 0 && _fn_body_is_component(l, d.body.statements, nil) {
 					kind = .Component
 				}
@@ -377,18 +382,16 @@ _visit_var_decl :: proc(l: ^_React_Linter, decl: ^ast.Variable_Declaration) {
 			if init == nil {
 				continue
 			}
-			kind := _classify_named_arrow(var_name, init)
-			if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && _is_component_name(var_name) {
-				if _arrow_body_is_component(l, init) {
-					_emit_diag(
-						l,
-						.React_No_Nested_Component_Definitions,
-						var_span,
-						expected = "top-level component definition",
-						found    = var_name,
-						hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
-					)
-				}
+			kind := _classify_named_arrow(l, var_name, init)
+			if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(var_name) {
+				_emit_diag(
+					l,
+					.React_No_Nested_Component_Definitions,
+					var_span,
+					expected = "top-level component definition",
+					found    = var_name,
+					hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+				)
 			}
 			_visit_arrow_expr(l, init, kind)
 
@@ -397,18 +400,16 @@ _visit_var_decl :: proc(l: ^_React_Linter, decl: ^ast.Variable_Declaration) {
 				continue
 			}
 			eff_name := var_name if len(var_name) > 0 else (init.name.name if init.name != nil else "")
-			kind := _classify_named_fn(eff_name, init.body.statements if init.body != nil else nil, nil)
-			if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && _is_component_name(eff_name) {
-				if init.body != nil && _fn_body_is_component(l, init.body.statements, nil) {
-					_emit_diag(
-						l,
-						.React_No_Nested_Component_Definitions,
-						var_span,
-						expected = "top-level component definition",
-						found    = eff_name,
-						hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
-					)
-				}
+			kind := _classify_named_fn(l, eff_name, init.body.statements if init.body != nil else nil, nil)
+			if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(eff_name) {
+				_emit_diag(
+					l,
+					.React_No_Nested_Component_Definitions,
+					var_span,
+					expected = "top-level component definition",
+					found    = eff_name,
+					hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+				)
 			}
 			_visit_function_node(l, init, kind)
 
@@ -450,7 +451,15 @@ _visit_class_node :: proc(l: ^_React_Linter, cls: ^ast.Class_Node, assigned_name
 	for elem in cls.body.body {
 		switch m in elem {
 		case ^ast.Method_Definition:
-			if m == nil || m.value == nil {
+			if m == nil {
+				continue
+			}
+			if .Computed in m.flags && m.key != nil {
+				if ke, ok := ast.property_key_as_expr(m.key); ok {
+					_visit_expr(l, ke)
+				}
+			}
+			if m.value == nil {
 				continue
 			}
 			m_kind := _Fn_Context_Kind.Other
@@ -461,12 +470,26 @@ _visit_class_node :: proc(l: ^_React_Linter, cls: ^ast.Class_Node, assigned_name
 			}
 			_visit_function_node(l, m.value, m_kind)
 		case ^ast.Property_Definition:
-			if m != nil && m.value != nil {
-				_visit_expr(l, m.value)
+			if m != nil {
+				if .Computed in m.flags && m.key != nil {
+					if ke, ok := ast.property_key_as_expr(m.key); ok {
+						_visit_expr(l, ke)
+					}
+				}
+				if m.value != nil {
+					_visit_expr(l, m.value)
+				}
 			}
 		case ^ast.Accessor_Property:
-			if m != nil && m.value != nil {
-				_visit_expr(l, m.value)
+			if m != nil {
+				if .Computed in m.flags && m.key != nil {
+					if ke, ok := ast.property_key_as_expr(m.key); ok {
+						_visit_expr(l, ke)
+					}
+				}
+				if m.value != nil {
+					_visit_expr(l, m.value)
+				}
 			}
 		case ^ast.Static_Block:
 			if m != nil {
@@ -796,6 +819,16 @@ _visit_expr :: proc(l: ^_React_Linter, expr: ast.Expr) {
 
 	case ^ast.Assignment_Expr:
 		if e != nil {
+			// X14810 lazy-init exemption: `ref.current ??= new Map()`.
+			if e.op == .Logical_Nullish && (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) {
+				if frame != nil && frame.is_render_sync {
+					bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
+					if _is_assign_target_ref_current(l, bindings_frame, e.left) {
+						_visit_expr(l, e.right)
+						return
+					}
+				}
+			}
 			_visit_assign_target(l, e.left)
 			_visit_expr(l, e.right)
 		}
@@ -898,13 +931,39 @@ _visit_expr :: proc(l: ^_React_Linter, expr: ast.Expr) {
 				}
 				prop_name := _object_prop_static_name(p)
 				unwrapped_v := _unwrap_expr(p.value)
-				if arrow, ok := unwrapped_v.(^ast.Arrow_Function_Expr); ok && arrow != nil && len(prop_name) > 0 {
-					_visit_arrow_expr(l, arrow, _classify_named_arrow(prop_name, arrow))
-				} else if fn, ok2 := unwrapped_v.(^ast.Function_Node); ok2 && fn != nil && len(prop_name) > 0 {
-					_visit_function_node(l, fn, _classify_named_fn(prop_name, fn.body.statements if fn.body != nil else nil, nil))
-				} else {
-					_visit_expr(l, p.value)
+				if _is_component_name(prop_name) || _is_hook_name(prop_name) {
+					if arrow, ok := unwrapped_v.(^ast.Arrow_Function_Expr); ok && arrow != nil {
+						kind := _classify_named_arrow(l, prop_name, arrow)
+						if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(prop_name) {
+							_emit_diag(
+								l,
+								.React_No_Nested_Component_Definitions,
+								p.span,
+								expected = "top-level component definition",
+								found    = prop_name,
+								hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+							)
+						}
+						_visit_arrow_expr(l, arrow, kind)
+						continue
+					}
+					if fn, ok2 := unwrapped_v.(^ast.Function_Node); ok2 && fn != nil {
+						kind := _classify_named_fn(l, prop_name, fn.body.statements if fn.body != nil else nil, nil)
+						if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(prop_name) {
+							_emit_diag(
+								l,
+								.React_No_Nested_Component_Definitions,
+								p.span,
+								expected = "top-level component definition",
+								found    = prop_name,
+								hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+							)
+						}
+						_visit_function_node(l, fn, kind)
+						continue
+					}
 				}
+				_visit_expr(l, p.value)
 			case ^ast.Object_Method_Property:
 				if p == nil || p.value == nil {
 					continue
@@ -926,6 +985,16 @@ _visit_expr :: proc(l: ^_React_Linter, expr: ast.Expr) {
 				} else if _is_component_name(m_name) && p.value.body != nil && _fn_body_is_component(l, p.value.body.statements, nil) {
 					kind = .Component
 				}
+				if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component {
+					_emit_diag(
+						l,
+						.React_No_Nested_Component_Definitions,
+						p.span,
+						expected = "top-level component definition",
+						found    = m_name,
+						hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+					)
+				}
 				_visit_function_node(l, p.value, kind)
 			}
 		}
@@ -933,7 +1002,18 @@ _visit_expr :: proc(l: ^_React_Linter, expr: ast.Expr) {
 	case ^ast.Function_Node:
 		if e != nil && e.body != nil {
 			name := e.name.name if e.name != nil else ""
-			_visit_function_node(l, e, _classify_named_fn(name, e.body.statements, nil))
+			kind := _classify_named_fn(l, name, e.body.statements, nil)
+			if (.No_Nested_Component_Definitions in l.enabled) && l.enclosing_comp_or_hook > 0 && kind == .Component && _is_component_name(name) {
+				_emit_diag(
+					l,
+					.React_No_Nested_Component_Definitions,
+					e.name.span if e.name != nil else e.span,
+					expected = "top-level component definition",
+					found    = name,
+					hint     = "move component definition outside the enclosing component or hook to avoid remounting on every render",
+				)
+			}
+			_visit_function_node(l, e, kind)
 		}
 
 	case ^ast.Arrow_Function_Expr:
@@ -1038,11 +1118,12 @@ _visit_call_expr :: proc(l: ^_React_Linter, call: ^ast.Call_Expr) {
 		_check_rules_of_hooks(l, frame, call, is_react_use, hook_name)
 	}
 
-	// 2. X14807: react/no-set-state-in-render (ONLY unconditional render body: cf_depth == 0 && !seen_early_exit)
-	if (.Hooks in l.mode) && (.No_Set_State_In_Render in l.enabled) && frame != nil && frame.is_hook_host {
+	// 2. X14807: react/no-set-state-in-render (ONLY unconditional render body / useMemo callback: cf_depth == 0 && !seen_early_exit)
+	if (.Hooks in l.mode) && (.No_Set_State_In_Render in l.enabled) && frame != nil && frame.is_render_sync {
 		if frame.branch_depth == 0 && frame.loop_depth == 0 && !frame.seen_early_exit {
 			if callee_id, ok := _unwrap_expr(call.callee).(^ast.Ident_Ref); ok && callee_id != nil {
-				if bk, found := _lookup_tracked_binding(l, frame, callee_id); found && bk == .State_Setter {
+				bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
+				if bk, found := _lookup_tracked_binding(l, bindings_frame, callee_id); found && bk == .State_Setter {
 					_emit_diag(
 						l,
 						.React_No_Set_State_In_Render,
@@ -1143,7 +1224,7 @@ _visit_call_expr :: proc(l: ^_React_Linter, call: ^ast.Call_Expr) {
 		return
 	}
 
-	// 5. X14808 (`react/exhaustive-deps`) & X14809 (`react/no-set-state-in-effect`)
+	// 5. X14808 (`react/exhaustive-deps`), X14809 (`react/no-set-state-in-effect`), & sync `useMemo` callback
 	if (.Hooks in l.mode) && frame != nil && frame.is_hook_host {
 		if (.Exhaustive_Deps in l.enabled) && _is_deps_hook_api(api) {
 			_check_exhaustive_deps(l, frame, call, api, hook_name)
@@ -1153,6 +1234,28 @@ _visit_call_expr :: proc(l: ^_React_Linter, call: ^ast.Call_Expr) {
 			if cb_expr, ok := ast.argument_as_expr(call.arguments[0]); ok {
 				_check_set_state_in_effect(l, frame, _unwrap_expr(cb_expr))
 			}
+		}
+		// `useMemo(() => ..., deps)` executes synchronously during render; visit its callback with
+		// `.Memo_Callback` so X14810 (ref .current) and X14807 (unconditional setState) apply.
+		if api == .Use_Memo && len(call.arguments) >= 1 {
+			_visit_expr(l, call.callee)
+			for arg, i in call.arguments {
+				if i == 0 {
+					if arg_expr, ok := ast.argument_as_expr(arg); ok {
+						unw := _unwrap_expr(arg_expr)
+						if arrow, is_a := unw.(^ast.Arrow_Function_Expr); is_a && arrow != nil {
+							_visit_arrow_expr(l, arrow, .Memo_Callback)
+							continue
+						}
+						if fn, is_f := unw.(^ast.Function_Node); is_f && fn != nil {
+							_visit_function_node(l, fn, .Memo_Callback)
+							continue
+						}
+					}
+				}
+				_visit_argument(l, arg)
+			}
+			return
 		}
 	}
 
@@ -1478,6 +1581,10 @@ _scan_sync_effect_expr :: proc(
 		if e != nil {
 			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
 		}
+	case ^ast.Ts_Instantiation_Expr:
+		if e != nil {
+			_scan_sync_effect_expr(l, comp_frame, e.expression, is_async, seen_await)
+		}
 	case ^ast.Unary_Expr:
 		if e != nil {
 			_scan_sync_effect_expr(l, comp_frame, e.argument, is_async, seen_await)
@@ -1500,12 +1607,70 @@ _scan_sync_effect_expr :: proc(
 		}
 	case ^ast.Assignment_Expr:
 		if e != nil {
+			_scan_sync_effect_assign_target(l, comp_frame, e.left, is_async, seen_await)
 			_scan_sync_effect_expr(l, comp_frame, e.right, is_async, seen_await)
 		}
 	case ^ast.Sequence_Expr:
 		if e != nil {
 			for sub in e.expressions {
 				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+			}
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			for el in e.elements {
+				#partial switch item in el {
+				case ^ast.Elision:
+				case ^ast.Spread_Element:
+					if item != nil {
+						_scan_sync_effect_expr(l, comp_frame, item.argument, is_async, seen_await)
+					}
+				case:
+					if sub, ok := ast.array_elem_as_expr(el); ok {
+						_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+					}
+				}
+			}
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			for prop in e.properties {
+				switch p in prop {
+				case ^ast.Spread_Element:
+					if p != nil {
+						_scan_sync_effect_expr(l, comp_frame, p.argument, is_async, seen_await)
+					}
+				case ^ast.Object_Property:
+					if p != nil {
+						if .Computed in p.flags && p.key != nil {
+							if ke, ok := ast.property_key_as_expr(p.key); ok {
+								_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await)
+							}
+						}
+						_scan_sync_effect_expr(l, comp_frame, p.value, is_async, seen_await)
+					}
+				case ^ast.Object_Method_Property:
+					if p != nil && (.Computed in p.flags) && p.key != nil {
+						if ke, ok := ast.property_key_as_expr(p.key); ok {
+							_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await)
+						}
+					}
+				}
+			}
+		}
+	case ^ast.Template_Literal:
+		if e != nil {
+			for sub in e.expressions {
+				_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+			}
+		}
+	case ^ast.Tagged_Template_Expr:
+		if e != nil {
+			_scan_sync_effect_expr(l, comp_frame, e.tag, is_async, seen_await)
+			if e.quasi != nil {
+				for sub in e.quasi.expressions {
+					_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
+				}
 			}
 		}
 	case ^ast.Chain_Expr:
@@ -1545,9 +1710,107 @@ _scan_sync_effect_expr :: proc(
 		if e != nil {
 			_scan_sync_effect_expr(l, comp_frame, e.callee, is_async, seen_await)
 			for arg in e.arguments {
-				if sub, ok := ast.argument_as_expr(arg); ok {
+				if sp_el, ok := arg.(^ast.Spread_Element); ok {
+					if sp_el != nil {
+						_scan_sync_effect_expr(l, comp_frame, sp_el.argument, is_async, seen_await)
+					}
+				} else if sub, ok2 := ast.argument_as_expr(arg); ok2 {
 					_scan_sync_effect_expr(l, comp_frame, sub, is_async, seen_await)
 				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_scan_sync_effect_assign_target :: proc(
+	l: ^_React_Linter,
+	comp_frame: ^_Fn_Frame,
+	target: ast.Assign_Target,
+	is_async: bool,
+	seen_await: ^bool,
+) {
+	if target == nil || l.stopped || (is_async && seen_await^) {
+		return
+	}
+	switch t in target {
+	case ^ast.Invalid_Expr, ^ast.Ident_Ref:
+	case ^ast.Static_Member_Expr:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await)
+		}
+	case ^ast.Computed_Member_Expr:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await)
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+		}
+	case ^ast.Private_Field_Expr:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.object, is_async, seen_await)
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			_scan_sync_effect_expr(l, comp_frame, t.expression, is_async, seen_await)
+		}
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			for el in t.elements {
+				switch e in el {
+				case ^ast.Elision:
+				case ^ast.Assign_Target_With_Default:
+					if e != nil {
+						_scan_sync_effect_assign_target(l, comp_frame, e.binding, is_async, seen_await)
+						_scan_sync_effect_expr(l, comp_frame, e.init, is_async, seen_await)
+					}
+				case ast.Assign_Target:
+					_scan_sync_effect_assign_target(l, comp_frame, e, is_async, seen_await)
+				}
+			}
+			if t.rest != nil {
+				_scan_sync_effect_assign_target(l, comp_frame, t.rest.target, is_async, seen_await)
+			}
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			for prop in t.properties {
+				switch p in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					if p != nil && p.init != nil {
+						_scan_sync_effect_expr(l, comp_frame, p.init, is_async, seen_await)
+					}
+				case ^ast.Assign_Target_Property_Property:
+					if p != nil {
+						if p.computed && p.name != nil {
+							if ke, ok := ast.property_key_as_expr(p.name); ok {
+								_scan_sync_effect_expr(l, comp_frame, ke, is_async, seen_await)
+							}
+						}
+						switch b in p.binding {
+						case ^ast.Assign_Target_With_Default:
+							if b != nil {
+								_scan_sync_effect_assign_target(l, comp_frame, b.binding, is_async, seen_await)
+								_scan_sync_effect_expr(l, comp_frame, b.init, is_async, seen_await)
+							}
+						case ast.Assign_Target:
+							_scan_sync_effect_assign_target(l, comp_frame, b, is_async, seen_await)
+						}
+					}
+				}
+			}
+			if t.rest != nil {
+				_scan_sync_effect_assign_target(l, comp_frame, t.rest.target, is_async, seen_await)
 			}
 		}
 	}
@@ -1564,9 +1827,10 @@ _visit_static_member_expr :: proc(l: ^_React_Linter, mem_expr: ^ast.Static_Membe
 	}
 	if (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) && mem_expr.property.name == "current" {
 		frame := _cur_fn(l)
-		if frame != nil && frame.is_hook_host {
+		if frame != nil && frame.is_render_sync {
 			if obj_ref, ok := _unwrap_expr(mem_expr.object).(^ast.Ident_Ref); ok && obj_ref != nil {
-				if bk, found := _lookup_tracked_binding(l, frame, obj_ref); found && bk == .Ref {
+				bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
+				if bk, found := _lookup_tracked_binding(l, bindings_frame, obj_ref); found && bk == .Ref {
 					_emit_diag(
 						l,
 						.React_No_Refs_During_Render,
@@ -1589,10 +1853,11 @@ _visit_computed_member_expr :: proc(l: ^_React_Linter, mem_expr: ^ast.Computed_M
 	}
 	if (.Hooks in l.mode) && (.No_Refs_During_Render in l.enabled) {
 		frame := _cur_fn(l)
-		if frame != nil && frame.is_hook_host {
+		if frame != nil && frame.is_render_sync {
 			if prop_str, is_str := _static_string_expr(mem_expr.expression); is_str && prop_str == "current" {
 				if obj_ref, ok := _unwrap_expr(mem_expr.object).(^ast.Ident_Ref); ok && obj_ref != nil {
-					if bk, found := _lookup_tracked_binding(l, frame, obj_ref); found && bk == .Ref {
+					bindings_frame := frame if frame.is_hook_host else _active_comp_frame(l)
+					if bk, found := _lookup_tracked_binding(l, bindings_frame, obj_ref); found && bk == .Ref {
 						_emit_diag(
 							l,
 							.React_No_Refs_During_Render,
@@ -1608,6 +1873,39 @@ _visit_computed_member_expr :: proc(l: ^_React_Linter, mem_expr: ^ast.Computed_M
 	}
 	_visit_expr(l, mem_expr.object)
 	_visit_expr(l, mem_expr.expression)
+}
+
+// Match ES2021+ lazy ref initialization target (`ref.current ??= ...` or `ref["current"] ??= ...`).
+@(private = "file", require_results)
+_is_assign_target_ref_current :: proc(
+	l: ^_React_Linter,
+	bindings_frame: ^_Fn_Frame,
+	target: ast.Assign_Target,
+) -> bool {
+	if target == nil || bindings_frame == nil {
+		return false
+	}
+	#partial switch t in target {
+	case ^ast.Static_Member_Expr:
+		if t != nil && t.property.name == "current" {
+			if obj_ref, ok := _unwrap_expr(t.object).(^ast.Ident_Ref); ok && obj_ref != nil {
+				if bk, found := _lookup_tracked_binding(l, bindings_frame, obj_ref); found && bk == .Ref {
+					return true
+				}
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if t != nil {
+			if prop_str, is_str := _static_string_expr(t.expression); is_str && prop_str == "current" {
+				if obj_ref, ok := _unwrap_expr(t.object).(^ast.Ident_Ref); ok && obj_ref != nil {
+					if bk, found := _lookup_tracked_binding(l, bindings_frame, obj_ref); found && bk == .Ref {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Match the official React lazy-init idiom:
@@ -1925,7 +2223,7 @@ _prescan_hook_bindings_stmt :: proc(l: ^_React_Linter, stmt: ast.Stmt) {
 			#partial switch api {
 			case .Use_State, .Use_Reducer:
 				_record_array_elem_binding(l, vd.binding, 1, .State_Setter)
-			case .Use_Transition, .Use_Action_State:
+			case .Use_Transition, .Use_Action_State, .Use_Optimistic:
 				_record_array_elem_binding(l, vd.binding, 1, .Stable_Dispatch)
 			case .Use_Ref, .Create_Ref:
 				if id, ok := vd.binding.(^ast.Binding_Ident); ok && id != nil {
@@ -1997,32 +2295,31 @@ _record_array_elem_binding :: proc(
 }
 
 @(private = "file", require_results)
-_classify_named_fn :: proc "contextless" (
+_classify_named_fn :: proc(
+	l: ^_React_Linter,
 	name: string,
 	stmts: []ast.Stmt,
 	expr: ast.Expr,
 ) -> _Fn_Context_Kind {
-	_ = stmts
-	_ = expr
 	if _is_hook_name(name) {
 		return .Custom_Hook
 	}
-	if _is_component_name(name) {
+	if _is_component_name(name) && _fn_body_is_component(l, stmts, expr) {
 		return .Component
 	}
 	return .Other
 }
 
 @(private = "file", require_results)
-_classify_named_arrow :: proc "contextless" (
+_classify_named_arrow :: proc(
+	l: ^_React_Linter,
 	name: string,
 	arrow: ^ast.Arrow_Function_Expr,
 ) -> _Fn_Context_Kind {
-	_ = arrow
 	if _is_hook_name(name) {
 		return .Custom_Hook
 	}
-	if _is_component_name(name) {
+	if _is_component_name(name) && _arrow_body_is_component(l, arrow) {
 		return .Component
 	}
 	return .Other
@@ -2180,7 +2477,8 @@ _stmt_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, stmt: ast.Stmt) -> bo
 		}
 	case ^ast.If_Stmt:
 		if s != nil {
-			return _stmt_returns_jsx_or_calls_hook(l, s.consequent) ||
+			return _expr_returns_jsx_or_calls_hook(l, s.test, false) ||
+				_stmt_returns_jsx_or_calls_hook(l, s.consequent) ||
 				_stmt_returns_jsx_or_calls_hook(l, s.alternate)
 		}
 	case ^ast.Switch_Stmt:
@@ -2247,15 +2545,51 @@ _expr_returns_jsx_or_calls_hook :: proc(l: ^_React_Linter, expr: ast.Expr, in_re
 				}
 			}
 		}
+		if _expr_returns_jsx_or_calls_hook(l, e.callee, false) {
+			return true
+		}
+		for arg in e.arguments {
+			if sub, ok := ast.argument_as_expr(arg); ok {
+				if _expr_returns_jsx_or_calls_hook(l, sub, false) {
+					return true
+				}
+			}
+		}
 	case ^ast.Conditional_Expr:
 		if e != nil {
-			return _expr_returns_jsx_or_calls_hook(l, e.consequent, in_return) ||
+			return _expr_returns_jsx_or_calls_hook(l, e.test, false) ||
+				_expr_returns_jsx_or_calls_hook(l, e.consequent, in_return) ||
 				_expr_returns_jsx_or_calls_hook(l, e.alternate, in_return)
 		}
 	case ^ast.Logical_Expr:
 		if e != nil {
 			return _expr_returns_jsx_or_calls_hook(l, e.left, in_return) ||
 				_expr_returns_jsx_or_calls_hook(l, e.right, in_return)
+		}
+	case ^ast.Static_Member_Expr:
+		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.object, false)
+	case ^ast.Computed_Member_Expr:
+		return e != nil && (_expr_returns_jsx_or_calls_hook(l, e.object, false) || _expr_returns_jsx_or_calls_hook(l, e.expression, false))
+	case ^ast.Unary_Expr:
+		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.argument, false)
+	case ^ast.Binary_Expr:
+		return e != nil && (_expr_returns_jsx_or_calls_hook(l, e.left, false) || _expr_returns_jsx_or_calls_hook(l, e.right, false))
+	case ^ast.Assignment_Expr:
+		return e != nil && _expr_returns_jsx_or_calls_hook(l, e.right, false)
+	case ^ast.Chain_Expr:
+		if e != nil {
+			switch ce in e.expression {
+			case ^ast.Call_Expr:
+				return _expr_returns_jsx_or_calls_hook(l, ce, false)
+			case ^ast.Static_Member_Expr:
+				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.object, false)
+			case ^ast.Computed_Member_Expr:
+				return ce != nil && (_expr_returns_jsx_or_calls_hook(l, ce.object, false) || _expr_returns_jsx_or_calls_hook(l, ce.expression, false))
+			case ^ast.Private_Field_Expr:
+				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.object, false)
+			case ^ast.Ts_Non_Null_Expr:
+				return ce != nil && _expr_returns_jsx_or_calls_hook(l, ce.expression, false)
+			}
 		}
 	case ^ast.Array_Expr:
 		if in_return && e != nil {
