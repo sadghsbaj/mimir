@@ -2875,3 +2875,397 @@ declare const APP_COUNT: number;
 		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
 	}
 }
+
+// =============================================================================
+// Polyglot Root Regression Tests (P0-4, P0-5, P1-8)
+// =============================================================================
+
+@(test)
+test_polyglot_single_frontend_type_aware_and_unused :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, mk_err := os.make_directory_temp("", "mimir-lint-polyglot-single-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Polyglot root: NO root package.json and NO root tsconfig.json — only apps/desktop/frontend/.
+	pkg_json_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "package.json"}, `{
+  "name": "desktop-frontend",
+  "private": true,
+  "dependencies": {
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0",
+    "zod": "^3.23.0",
+    "unused-fe-dep": "^1.0.0"
+  },
+  "devDependencies": {
+    "vite": "^6.0.0",
+    "@vitejs/plugin-react": "^4.3.0",
+    "unused-fe-dev": "^1.0.0"
+  }
+}
+`, alloc)
+	defer delete(pkg_json_p, alloc)
+
+	ts_cfg_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "tsconfig.json"}, `{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "jsx": "react-jsx",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": ["src"]
+}
+`, alloc)
+	defer delete(ts_cfg_p, alloc)
+
+	env_dts_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "vite-env.d.ts"}, `declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		div: { children?: unknown };
+		button: { onClick?: () => void; children?: unknown };
+	}
+}
+declare const FRONTEND_VER: number;
+`, alloc)
+	defer delete(env_dts_p, alloc)
+
+	vite_cfg_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "vite.config.ts"}, `import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+export default defineConfig({ plugins: [react()] });
+`, alloc)
+	defer delete(vite_cfg_p, alloc)
+
+	helper_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "lib", "schema.ts"}, `import { z } from "zod";
+export const UserSchema = z.object({ name: z.string() });
+export function formatVer(v: number): string {
+	return String(v);
+}
+`, alloc)
+	defer delete(helper_p, alloc)
+
+	clean_tsx_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "CleanCard.tsx"}, `import { formatVer } from "@/lib/schema";
+export function CleanCard(props: { label: string | undefined }) {
+	const text = props.label ?? formatVer(FRONTEND_VER);
+	const handleClick = (): void => {
+		console.log(text);
+	};
+	return <button onClick={handleClick}>{text}</button>;
+}
+`, alloc)
+	defer delete(clean_tsx_p, alloc)
+
+	buggy_tsx_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "BuggyPanel.tsx"}, `export function BuggyPanel() {
+	const redundant = FRONTEND_VER ?? 0;
+	return <button onClick={async () => { await Promise.resolve(redundant); }}>go</button>;
+}
+`, alloc)
+	defer delete(buggy_tsx_p, alloc)
+
+	main_tsx_p := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "main.tsx"}, `import { createRoot } from "react-dom/client";
+import { UserSchema } from "@/lib/schema";
+import { CleanCard } from "@/CleanCard";
+import { BuggyPanel } from "@/BuggyPanel";
+
+console.log(UserSchema);
+createRoot(document.getElementById("root")!).render(
+	<div>
+		<CleanCard label="ok" />
+		<BuggyPanel />
+	</div>,
+);
+`, alloc)
+	defer delete(main_tsx_p, alloc)
+
+	file_opts := default_file_lint_options()
+	file_opts.parts = {.Type_Aware, .Unused}
+	file_opts.rules = lint_core.default_rule_config()
+
+	all_targets := [5]Workspace_Target{
+		{abs_path = vite_cfg_p, rel_path = "apps/desktop/frontend/vite.config.ts", dialect = .TS, opts = file_opts},
+		{abs_path = helper_p, rel_path = "apps/desktop/frontend/src/lib/schema.ts", dialect = .TS, opts = file_opts},
+		{abs_path = clean_tsx_p, rel_path = "apps/desktop/frontend/src/CleanCard.tsx", dialect = .TSX, opts = file_opts},
+		{abs_path = buggy_tsx_p, rel_path = "apps/desktop/frontend/src/BuggyPanel.tsx", dialect = .TSX, opts = file_opts},
+		{abs_path = main_tsx_p, rel_path = "apps/desktop/frontend/src/main.tsx", dialect = .TSX, opts = file_opts},
+	}
+
+	// Case A: include = ["apps/desktop/frontend/**"]
+	{
+		inc_ign := [1]string{"\x01include:apps/desktop/frontend/**"}
+		res := lint_workspace(
+			Workspace_Lint_Options{
+				targets      = all_targets[:],
+				project_root = tmp_root,
+				ignore       = inc_ign[:],
+				base_rules   = file_opts.rules,
+				parts        = file_opts.parts,
+				threads      = 1,
+			},
+			alloc,
+		)
+		defer workspace_lint_result_destroy(&res)
+
+		testing.expect_value(t, res.io_errors, 0)
+		// CleanCard.tsx: 0 type-aware FPs, 0 unresolved imports, 0 unused file diags.
+		testing.expect_value(t, len(res.files[2].diags.items), 0)
+		// BuggyPanel.tsx: fires BOTH X15004 (FRONTEND_VER ?? 0) and X15002 (async onClick).
+		testing.expect_value(t, _count_code(&res.files[3].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+		testing.expect_value(t, _count_code(&res.files[3].diags, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+		// main.tsx: @/* resolved cleanly (0 X17008), recognized as entry (0 X17001).
+		testing.expect_value(t, _count_code(&res.files[4].diags, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+		testing.expect_value(t, _count_code(&res.files[4].diags, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		// vite.config.ts: recognized as entry (0 X17001).
+		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+
+		rendered := _render_workspace_diags(&res, alloc)
+		defer delete(rendered, alloc)
+		testing.expect(t, strings.contains(rendered, "unused-fe-dep"), "expected unused-fe-dep flagged in apps/desktop/frontend/package.json")
+		testing.expect(t, strings.contains(rendered, "unused-fe-dev"), "expected unused-fe-dev flagged in apps/desktop/frontend/package.json")
+		testing.expect(t, !strings.contains(rendered, "vite\""), "vite used in vite.config.ts must NOT be flagged")
+		testing.expect(t, !strings.contains(rendered, "@vitejs/plugin-react"), "@vitejs/plugin-react used in vite.config.ts must NOT be flagged")
+		testing.expect(t, !strings.contains(rendered, "\"zod\""), "zod used in schema.ts must NOT be flagged")
+	}
+
+	// Case B: narrowed include = ["apps/desktop/frontend/src/**"] (vite.config.ts NOT in targets!)
+	{
+		src_targets := all_targets[1:]
+		inc_ign := [1]string{"\x01include:apps/desktop/frontend/src/**"}
+		res := lint_workspace(
+			Workspace_Lint_Options{
+				targets      = src_targets,
+				project_root = tmp_root,
+				ignore       = inc_ign[:],
+				base_rules   = file_opts.rules,
+				parts        = file_opts.parts,
+				threads      = 1,
+			},
+			alloc,
+		)
+		defer workspace_lint_result_destroy(&res)
+
+		testing.expect_value(t, res.io_errors, 0)
+		// CleanCard.tsx: 0 FPs.
+		testing.expect_value(t, len(res.files[1].diags.items), 0)
+		// BuggyPanel.tsx: fires real X15004 & X15002 via auto-discovered apps/desktop/frontend/tsconfig.json.
+		testing.expect_value(t, _count_code(&res.files[2].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+		testing.expect_value(t, _count_code(&res.files[2].diags, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+
+		// Verify vite.config.ts was probed as a package config entry: vite & @vitejs/plugin-react credited,
+		// while unused-fe-dep & unused-fe-dev are flagged in apps/desktop/frontend/package.json!
+		found_unused_fe_dep := false
+		found_unused_fe_dev := false
+		found_vite := false
+		found_plugin_react := false
+		for &ef in res.extra_files {
+			for &d in ef.diags.items {
+				if d.code == lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES {
+					switch d.found {
+					case "unused-fe-dep":
+						found_unused_fe_dep = true
+					case "unused-fe-dev":
+						found_unused_fe_dev = true
+					case "vite":
+						found_vite = true
+					case "@vitejs/plugin-react":
+						found_plugin_react = true
+					}
+				}
+			}
+		}
+		testing.expect(t, found_unused_fe_dep, "expected X17004 for unused-fe-dep")
+		testing.expect(t, found_unused_fe_dev, "expected X17004 for unused-fe-dev")
+		testing.expect(t, !found_vite, "vite must be credited by depth-1 apps/desktop/frontend/vite.config.ts")
+		testing.expect(t, !found_plugin_react, "@vitejs/plugin-react must be credited by depth-1 apps/desktop/frontend/vite.config.ts")
+	}
+}
+
+@(test)
+test_polyglot_two_frontends_partition_and_fix_convergence :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, mk_err := os.make_directory_temp("", "mimir-lint-polyglot-two-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Package 1: apps/desktop/frontend (React TSX with its own tsconfig + ambient env + zod used)
+	p1_pkg := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "package.json"}, `{
+  "name": "desktop-fe",
+  "dependencies": {
+    "react": "^18.3.0",
+    "zod": "^3.23.0"
+  }
+}
+`, alloc)
+	defer delete(p1_pkg, alloc)
+
+	p1_ts := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "tsconfig.json"}, `{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "jsx": "react-jsx",
+    "paths": { "@/*": ["./src/*"] }
+  },
+  "include": ["src"]
+}
+`, alloc)
+	defer delete(p1_ts, alloc)
+
+	p1_dts := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "env.d.ts"}, `declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		button: { onClick?: () => void };
+	}
+}
+declare const DESKTOP_ID: number;
+`, alloc)
+	defer delete(p1_dts, alloc)
+
+	p1_main := _write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "main.tsx"}, `import { z } from "zod";
+export const schema = z.string();
+export async function renderDesktop() {
+	const id = await DESKTOP_ID;
+	return <button onClick={async () => { await Promise.resolve(id); }} />;
+}
+`, alloc)
+	defer delete(p1_main, alloc)
+
+	// Package 2: apps/web (pure Node TS with its own tsconfig + ambient env + zod UNUSED)
+	p2_pkg := _write_file(t, tmp_root, {"apps", "web", "package.json"}, `{
+  "name": "web-api",
+  "dependencies": {
+    "zod": "^3.23.0",
+    "react": "^18.3.0"
+  }
+}
+`, alloc)
+	defer delete(p2_pkg, alloc)
+
+	p2_ts := _write_file(t, tmp_root, {"apps", "web", "tsconfig.json"}, `{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022"
+  },
+  "include": ["src"]
+}
+`, alloc)
+	defer delete(p2_ts, alloc)
+
+	p2_dts := _write_file(t, tmp_root, {"apps", "web", "src", "env.d.ts"}, `declare const WEB_PORT: number;
+`, alloc)
+	defer delete(p2_dts, alloc)
+
+	p2_index := _write_file(t, tmp_root, {"apps", "web", "src", "index.ts"}, `export async function startWeb(): Promise<number> {
+	const port = WEB_PORT ?? 3000;
+	return await port;
+}
+`, alloc)
+	defer delete(p2_index, alloc)
+
+	file_opts := default_file_lint_options()
+	file_opts.parts = {.Type_Aware, .Unused}
+	file_opts.rules = lint_core.default_rule_config()
+
+	targets := [2]Workspace_Target{
+		{abs_path = p1_main, rel_path = "apps/desktop/frontend/src/main.tsx", dialect = .TSX, opts = file_opts},
+		{abs_path = p2_index, rel_path = "apps/web/src/index.ts", dialect = .TS, opts = file_opts},
+	}
+
+	// 1. Check both groups partition cleanly (each sees its own ambient env + compilerOptions)
+	//    AND `zod` + `react` in apps/web/package.json are flagged as unused (zero cross-package leakage!).
+	{
+		res := lint_workspace(
+			Workspace_Lint_Options{
+				targets      = targets[:],
+				project_root = tmp_root,
+				base_rules   = file_opts.rules,
+				parts        = file_opts.parts,
+				threads      = 1,
+			},
+			alloc,
+		)
+		defer workspace_lint_result_destroy(&res)
+
+		testing.expect_value(t, res.io_errors, 0)
+		// Group 1 (apps/desktop/frontend): X15003 (`await DESKTOP_ID`) + X15002 (`onClick={async ...}`)
+		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 1)
+		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+		// Group 2 (apps/web): X15004 (`WEB_PORT ?? 3000`) + X15003 (`await port`)
+		testing.expect_value(t, _count_code(&res.files[1].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+		testing.expect_value(t, _count_code(&res.files[1].diags, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 1)
+
+		web_zod_unused := false
+		web_react_unused := false
+		fe_zod_unused := false
+		for &ef in res.extra_files {
+			for &d in ef.diags.items {
+				if d.code != lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES {
+					continue
+				}
+				if strings.has_suffix(ef.rel_path, "apps/web/package.json") {
+					if d.found == "zod" {
+						web_zod_unused = true
+					} else if d.found == "react" {
+						web_react_unused = true
+					}
+				} else if strings.has_suffix(ef.rel_path, "apps/desktop/frontend/package.json") {
+					if d.found == "zod" {
+						fe_zod_unused = true
+					}
+				}
+			}
+		}
+		testing.expect(t, web_zod_unused, "zod in apps/web/package.json must be flagged unused (no leakage from frontend)")
+		testing.expect(t, web_react_unused, "react in apps/web/package.json must be flagged unused (no JSX leakage from frontend)")
+		testing.expect(t, !fe_zod_unused, "zod in apps/desktop/frontend/package.json is used and must NOT be flagged")
+	}
+
+	// 2. Verify `--fix` converges cleanly across BOTH partitioned tsconfig groups in one run.
+	{
+		fix_opts := default_file_lint_options()
+		fix_opts.parts = {.Type_Aware}
+		fix_opts.rules = lint_core.default_rule_config()
+
+		fix_targets := [2]Workspace_Target{
+			{abs_path = p1_main, rel_path = "apps/desktop/frontend/src/main.tsx", dialect = .TSX, opts = fix_opts},
+			{abs_path = p2_index, rel_path = "apps/web/src/index.ts", dialect = .TS, opts = fix_opts},
+		}
+
+		res := lint_workspace(
+			Workspace_Lint_Options{
+				targets      = fix_targets[:],
+				project_root = tmp_root,
+				base_rules   = fix_opts.rules,
+				parts        = fix_opts.parts,
+				fix_mode     = .Include_Suggestions,
+				write_fixes  = true,
+				threads      = 1,
+			},
+			alloc,
+		)
+		defer workspace_lint_result_destroy(&res)
+
+		testing.expect_value(t, res.io_errors, 0)
+		testing.expect(t, res.files[0].fixed, "expected ts/await-thenable fix in Group 1 (apps/desktop/frontend)")
+		testing.expect(t, res.files[1].fixed, "expected ts/await-thenable fix in Group 2 (apps/web)")
+		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 0)
+		testing.expect_value(t, _count_code(&res.files[1].diags, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 0)
+
+		disk_p1, r1_err := os.read_entire_file(p1_main, alloc)
+		testing.expect_value(t, r1_err, nil)
+		defer delete(disk_p1, alloc)
+		testing.expect(t, !strings.contains(string(disk_p1), "await DESKTOP_ID"), "expected fixed Group 1 file flushed to disk")
+
+		disk_p2, r2_err := os.read_entire_file(p2_index, alloc)
+		testing.expect_value(t, r2_err, nil)
+		defer delete(disk_p2, alloc)
+		testing.expect(t, !strings.contains(string(disk_p2), "await port"), "expected fixed Group 2 file flushed to disk")
+	}
+}

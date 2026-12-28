@@ -3657,3 +3657,112 @@ test_v8_source_map_cache_transformed_ts :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_polyglot_wrapper_fs_allow_shared_v8_out_and_merge_reports :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-cov-polyglot-wrap", alloc)
+	testing.expect(t, ok, "create root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	pkg_root, _ := _join_path_alloc(root, "apps/desktop/frontend", alloc)
+	defer delete(pkg_root, alloc)
+	_ = os.make_directory_all(pkg_root)
+
+	pkg_run_dir, _ := _join_path_alloc(root, ".mimir/cache/test/run-1/pkg-0", alloc)
+	defer delete(pkg_run_dir, alloc)
+	v8_out_dir, _ := _join_path_alloc(root, ".mimir/cache/test/run-1/v8-out", alloc)
+	defer delete(v8_out_dir, alloc)
+
+	wf, gok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root   = pkg_root,
+		workspace_root = root,
+		run_dir        = pkg_run_dir,
+		v8_out_dir     = v8_out_dir,
+	}, alloc)
+	testing.expect(t, gok, "generate polyglot wrapper")
+	defer wrapper_files_destroy(&wf)
+
+	testing.expect(t, strings.has_prefix(wf.config_path, pkg_run_dir), "vitest.cov.mjs in pkg-0")
+	testing.expect(t, strings.has_prefix(wf.setup_path, pkg_run_dir), "setup-cov.mjs in pkg-0")
+	testing.expect(t, strings.has_prefix(wf.sourcemaps_path, v8_out_dir), "sourcemaps directed to shared v8-out")
+	testing.expect(t, os.is_directory(v8_out_dir), "shared v8-out dir created")
+
+	cfg_bytes, r1 := os.read_entire_file(wf.config_path, alloc)
+	testing.expect(t, r1 == nil, "read vitest.cov.mjs")
+	if r1 == nil {
+		defer delete(cfg_bytes, alloc)
+		cfg_s := string(cfg_bytes)
+		testing.expect(t, strings.contains(cfg_s, "const projectRoot ="), "has projectRoot")
+		testing.expect(t, strings.contains(cfg_s, "apps/desktop/frontend"), "projectRoot is pkg_root")
+		testing.expect(t, strings.contains(cfg_s, "const workspaceRoot ="), "has workspaceRoot")
+		testing.expect(t, strings.contains(cfg_s, "patchServerConfig"), "patches server.fs.allow")
+		testing.expect(t, strings.contains(cfg_s, "[projectRoot, workspaceRoot, path.dirname(setupFile)]"), "exact server.fs.allow scope")
+	}
+
+	setup_bytes, r2 := os.read_entire_file(wf.setup_path, alloc)
+	testing.expect(t, r2 == nil, "read setup-cov.mjs")
+	if r2 == nil {
+		defer delete(setup_bytes, alloc)
+		testing.expect(t, strings.contains(string(setup_bytes), "v8-out"), "setup-cov.mjs writes snapshots into v8-out")
+	}
+
+	// Verify `merge_coverage_reports` combines disjoint & overlapping files cleanly!
+	shared_path, _ := _join_path_alloc(root, "packages/shared/u.ts", alloc)
+	defer delete(shared_path, alloc)
+	desk_a_path, _ := _join_path_alloc(root, "apps/desktop/frontend/src/a.ts", alloc)
+	defer delete(desk_a_path, alloc)
+	web_b_path, _ := _join_path_alloc(root, "apps/web/src/b.ts", alloc)
+	defer delete(web_b_path, alloc)
+
+	ist1 := fmt.aprintf(
+		`{{%q:{{"path":%q,"statementMap":{{"0":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":10}}}},"1":{{"start":{{"line":2,"column":0}},"end":{{"line":2,"column":10}}}}}},"fnMap":{{"0":{{"name":"f1","decl":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":5}}}},"loc":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":10}}}},"line":1}},"1":{{"name":"f2","decl":{{"start":{{"line":2,"column":0}},"end":{{"line":2,"column":5}}}},"loc":{{"start":{{"line":2,"column":0}},"end":{{"line":2,"column":10}}}},"line":2}}}},"branchMap":{{}},"s":{{"0":1,"1":0}},"f":{{"0":1,"1":0}},"b":{{}}}},%q:{{"path":%q,"statementMap":{{"0":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":10}}}}}},"fnMap":{{}},"branchMap":{{}},"s":{{"0":1}},"f":{{}},"b":{{}}}}}}`,
+		shared_path, shared_path,
+		desk_a_path, desk_a_path,
+		allocator = alloc,
+	)
+	defer delete(ist1, alloc)
+
+	ist2 := fmt.aprintf(
+		`{{%q:{{"path":%q,"statementMap":{{"0":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":10}}}},"1":{{"start":{{"line":2,"column":0}},"end":{{"line":2,"column":10}}}}}},"fnMap":{{"0":{{"name":"f1","decl":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":5}}}},"loc":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":10}}}},"line":1}},"1":{{"name":"f2","decl":{{"start":{{"line":2,"column":0}},"end":{{"line":2,"column":5}}}},"loc":{{"start":{{"line":2,"column":0}},"end":{{"line":2,"column":10}}}},"line":2}}}},"branchMap":{{}},"s":{{"0":0,"1":1}},"f":{{"0":0,"1":1}},"b":{{}}}},%q:{{"path":%q,"statementMap":{{"0":{{"start":{{"line":1,"column":0}},"end":{{"line":1,"column":10}}}}}},"fnMap":{{}},"branchMap":{{}},"s":{{"0":0}},"f":{{}},"b":{{}}}}}}`,
+		shared_path, shared_path,
+		web_b_path, web_b_path,
+		allocator = alloc,
+	)
+	defer delete(ist2, alloc)
+
+	rep1, e1 := parse_istanbul_coverage(ist1, root, .Vitest_V8, alloc)
+	testing.expect_value(t, e1, Coverage_Error.None)
+	defer coverage_report_destroy(&rep1)
+
+	rep2, e2 := parse_istanbul_coverage(ist2, root, .Vitest_V8, alloc)
+	testing.expect_value(t, e2, Coverage_Error.None)
+	defer coverage_report_destroy(&rep2)
+
+	reps := [2]Coverage_Report{rep1, rep2}
+	merged, me := merge_coverage_reports(reps[:], root, .Vitest_V8, alloc)
+	testing.expect_value(t, me, Coverage_Error.None)
+	defer coverage_report_destroy(&merged)
+
+	testing.expect_value(t, len(merged.files), 3)
+	testing.expect_value(t, merged.totals.files_total, 3)
+	// `apps/web/src/b.ts` is 0% (sorted first), `apps/desktop/frontend/src/a.ts` is 100%, `packages/shared/u.ts` merged to 100% (L1 from rep1 + L2 from rep2)!
+	if len(merged.files) == 3 {
+		testing.expect_value(t, merged.files[0].rel_path, "apps/web/src/b.ts")
+		testing.expect_value(t, merged.files[0].lines_hit, u32(0))
+		for fc in merged.files {
+			if fc.rel_path == "packages/shared/u.ts" {
+				testing.expect_value(t, fc.lines_hit, u32(2))
+				testing.expect_value(t, fc.lines_total, u32(2))
+				testing.expect_value(t, len(fc.uncovered_lines), 0)
+				testing.expect_value(t, len(fc.uncovered_funcs), 0)
+			}
+		}
+	}
+}

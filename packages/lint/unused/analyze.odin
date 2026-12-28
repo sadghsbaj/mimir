@@ -103,15 +103,38 @@ analyze_unused :: proc(
 	}
 
 	// 2. Discover project files (either caller-supplied `opts.files` or via `mimir_workspace.walk_workspace`).
-	all_rel_paths, source_files := _collect_project_files(&res._arena, scratch, root_dir, opts)
+	col := _collect_project_files(&res._arena, scratch, root_dir, opts)
 
-	// 3. Discover root & monorepo workspace packages (`package.json`, `pnpm-workspace.yaml`, `tsconfig.json`).
-	pkgs, ws_ok := discover_workspaces(&res._arena, scratch, root_dir, all_rel_paths)
+	// 3. Discover root & monorepo/polyglot workspace packages (`package.json`, `pnpm-workspace.yaml`, `tsconfig.json`).
+	pkgs, ws_ok := discover_workspaces(&res._arena, scratch, root_dir, col.all_rel_paths[:], col.source_files[:])
 	if !ws_ok || len(pkgs) == 0 {
 		res.oom_hit = true
 		return res
 	}
 	res.workspaces_found = u32(len(pkgs))
+
+	// 3b. When `[workspace].include` narrows discovery (e.g. `["apps/desktop/frontend/src/**"]`),
+	// probe depth-1 config entry files (`vite.config.*`, `vitest.config.*`, `tailwind.config.*`, etc.)
+	// in `root_dir` AND every discovered child `pkg.dir` (skipping nested `mimir.toml` dirs).
+	if !col.from_explicit && len(col.includes) > 0 {
+		if _collect_workspace_config_files(
+			&res._arena,
+			scratch,
+			root_dir,
+			pkgs,
+			col.ignores,
+			opts.respect_gitignore,
+			&col.seen_abs,
+			&col.all_rel_paths,
+			&col.source_files,
+		) && len(col.source_files) > 1 {
+			slice.sort_by(col.source_files[:], proc(a, b: File_Module_Info) -> bool {
+				return a.abs_path < b.abs_path
+			})
+		}
+	}
+
+	source_files := col.source_files[:]
 
 	// 4. Assign each source file to its deepest enclosing Workspace_Pkg and index by absolute path.
 	file_index_by_abs := make(map[string]int, len(source_files) * 2 + 8, scratch_alloc)
@@ -311,12 +334,32 @@ build_project_graph :: proc(
 	}
 	defer arena.destroy(&info_arena)
 
-	all_rel_paths, source_files := _collect_project_files(&info_arena, scratch, root_dir, opts)
-	pkgs, ws_ok := discover_workspaces(&info_arena, scratch, root_dir, all_rel_paths)
+	col := _collect_project_files(&info_arena, scratch, root_dir, opts)
+	pkgs, ws_ok := discover_workspaces(&info_arena, scratch, root_dir, col.all_rel_paths[:], col.source_files[:])
 	if !ws_ok || len(pkgs) == 0 {
 		g.oom_hit = true
 		return g
 	}
+
+	if !col.from_explicit && len(col.includes) > 0 {
+		if _collect_workspace_config_files(
+			&info_arena,
+			scratch,
+			root_dir,
+			pkgs,
+			col.ignores,
+			opts.respect_gitignore,
+			&col.seen_abs,
+			&col.all_rel_paths,
+			&col.source_files,
+		) && len(col.source_files) > 1 {
+			slice.sort_by(col.source_files[:], proc(a, b: File_Module_Info) -> bool {
+				return a.abs_path < b.abs_path
+			})
+		}
+	}
+
+	source_files := col.source_files[:]
 
 	file_index_by_abs := make(map[string]int, len(source_files) * 2 + 8, scratch_alloc)
 	for &f, fi in source_files {
@@ -847,7 +890,7 @@ _emit_unused_deps_and_binaries :: proc(
 		if pkg.has_astro_files || (pkg.is_root && any_astro) {
 			used^["astro"] = {}
 		}
-		if any_jsx && ("react" in declared_per_ws[pi]) {
+		if (pkg.has_jsx_files || (pkg.is_root && any_jsx)) && ("react" in declared_per_ws[pi]) {
 			used^["react"] = {}
 		}
 
@@ -996,21 +1039,34 @@ _resolve_script_binary_provider :: proc(
 // Project File Discovery & Workspace Ownership Helpers
 // =============================================================================
 
+@(private = "file")
+_Project_File_Collection :: struct {
+	all_rel_paths: [dynamic]string,
+	source_files:  [dynamic]File_Module_Info,
+	seen_abs:      map[string]struct{},
+	includes:      []string,
+	ignores:       []string,
+	from_explicit: bool,
+}
+
 @(private = "file", require_results)
 _collect_project_files :: proc(
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
 	root_dir: string,
 	opts: Unused_Options,
-) -> (all_rel_paths: []string, source_files: []File_Module_Info) {
+) -> _Project_File_Collection {
 	scratch_alloc := arena.allocator(scratch)
 	out_alloc := arena.allocator(out_arena)
 
-	rels, _ := make([dynamic]string, 0, 64, scratch_alloc)
-	srcs, _ := make([dynamic]File_Module_Info, 0, 64, out_alloc)
+	col := _Project_File_Collection{
+		all_rel_paths = make([dynamic]string, 0, 64, scratch_alloc),
+		source_files  = make([dynamic]File_Module_Info, 0, 64, out_alloc),
+	}
 
 	if len(opts.files) > 0 {
-		seen_abs := make(map[string]struct{}, len(opts.files) * 2 + 8, scratch_alloc)
+		col.from_explicit = true
+		col.seen_abs = make(map[string]struct{}, len(opts.files) * 2 + 8, scratch_alloc)
 		for raw_path in opts.files {
 			if len(raw_path) == 0 {
 				continue
@@ -1019,20 +1075,20 @@ _collect_project_files :: proc(
 			if !str_has_prefix(abs_p, "/") {
 				abs_p = resolver.join_path(scratch, root_dir, abs_p)
 			}
-			if abs_p in seen_abs {
+			if abs_p in col.seen_abs {
 				continue
 			}
-			seen_abs[abs_p] = {}
+			col.seen_abs[abs_p] = {}
 			rel_p := _compute_pkg_rel_path(root_dir, abs_p)
 			if len(rel_p) > 0 {
-				_, _ = append(&rels, rel_p)
+				_, _ = append(&col.all_rel_paths, rel_p)
 			}
 			kind := workspace.classify_path(abs_p)
 			if _is_analyzable_source_kind(kind) {
 				owned_abs, aerr := arena.alloc_string(out_arena, abs_p)
 				owned_rel, rerr := arena.alloc_string(out_arena, rel_p if len(rel_p) > 0 else abs_p)
 				if aerr == nil && rerr == nil {
-					_, _ = append(&srcs, File_Module_Info{
+					_, _ = append(&col.source_files, File_Module_Info{
 						abs_path            = owned_abs,
 						rel_path            = owned_rel,
 						kind                = kind,
@@ -1041,12 +1097,12 @@ _collect_project_files :: proc(
 				}
 			}
 		}
-		if len(srcs) > 1 {
-			slice.sort_by(srcs[:], proc(a, b: File_Module_Info) -> bool {
+		if len(col.source_files) > 1 {
+			slice.sort_by(col.source_files[:], proc(a, b: File_Module_Info) -> bool {
 				return a.abs_path < b.abs_path
 			})
 		}
-		return rels[:], srcs[:]
+		return col
 	}
 
 	// Build ignore & include lists: defaults + caller `opts.ignore` / `opts.include`.
@@ -1071,6 +1127,8 @@ _collect_project_files :: proc(
 		}
 		_, _ = append(&ignores, pat)
 	}
+	col.includes = includes[:]
+	col.ignores = ignores[:]
 
 	default_skip_dirs := [1]string{".mimir/cache"}
 	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
@@ -1081,12 +1139,12 @@ _collect_project_files :: proc(
 		respect_gitignore = opts.respect_gitignore,
 	}, scratch_alloc)
 	if walk_err != .None {
-		return nil, nil
+		return col
 	}
 	defer workspace.walk_result_destroy(&walk_res)
 
 	nested_mimir_cache := make(map[string]bool, 32, scratch_alloc)
-	seen_abs := make(map[string]struct{}, len(walk_res.entries) + 16, scratch_alloc)
+	col.seen_abs = make(map[string]struct{}, len(walk_res.entries) + 16, scratch_alloc)
 
 	for ent in walk_res.entries {
 		// Skip files inside nested standalone sub-projects that have their own `mimir.toml`.
@@ -1095,14 +1153,14 @@ _collect_project_files :: proc(
 		}
 		owned_rel_s, rserr := arena.alloc_string(scratch, ent.rel_path)
 		if rserr == nil {
-			_, _ = append(&rels, owned_rel_s)
+			_, _ = append(&col.all_rel_paths, owned_rel_s)
 		}
 		if _is_analyzable_source_kind(ent.kind) {
 			owned_abs, aerr := arena.alloc_string(out_arena, ent.abs_path)
 			owned_rel, rerr := arena.alloc_string(out_arena, ent.rel_path)
 			if aerr == nil && rerr == nil {
-				seen_abs[owned_abs] = {}
-				_, _ = append(&srcs, File_Module_Info{
+				col.seen_abs[owned_abs] = {}
+				_, _ = append(&col.source_files, File_Module_Info{
 					abs_path            = owned_abs,
 					rel_path            = owned_rel,
 					kind                = ent.kind,
@@ -1110,40 +1168,22 @@ _collect_project_files :: proc(
 				})
 			}
 		} else if abs_key, kerr := arena.alloc_string(scratch, ent.abs_path); kerr == nil {
-			seen_abs[abs_key] = {}
+			col.seen_abs[abs_key] = {}
 		}
 	}
 
-	// When `[workspace].include` narrows discovery (e.g. `["src/**"]`), still discover top-level
-	// root config files (depth 1 ONLY — never recursing into nested sub-projects like `astro/`)
-	// so their imports mark devDependencies and local helpers as used while being treated as entries.
-	if len(includes) > 0 {
-		if _collect_root_config_files(
-			out_arena,
-			scratch,
-			root_dir,
-			ignores[:],
-			opts.respect_gitignore,
-			&seen_abs,
-			&rels,
-			&srcs,
-		) && len(srcs) > 1 {
-			slice.sort_by(srcs[:], proc(a, b: File_Module_Info) -> bool {
-				return a.abs_path < b.abs_path
-			})
-		}
-	}
-
-	return rels[:], srcs[:]
+	return col
 }
 
-// Discover top-level root config files directly inside `root_dir` (depth 1 only, non-recursive)
-// when `[workspace].include` excludes the project root. Respects explicit `ignores` and root `.gitignore`.
+// Discover depth-1 config entry files (`vite.config.*`, `vitest.config.*`, `tailwind.config.*`, etc.)
+// directly inside `root_dir` AND every discovered child `pkg.dir` when `[workspace].include` excludes
+// package roots. Never recurses into nested `mimir.toml` subprojects and respects `ignores` & `.gitignore`.
 @(private = "file")
-_collect_root_config_files :: proc(
+_collect_workspace_config_files :: proc(
 	out_arena: ^arena.Arena,
 	scratch: ^arena.Arena,
 	root_dir: string,
+	pkgs: []Workspace_Pkg,
 	ignores: []string,
 	respect_gitignore: bool,
 	seen_abs: ^map[string]struct{},
@@ -1151,29 +1191,103 @@ _collect_root_config_files :: proc(
 	srcs: ^[dynamic]File_Module_Info,
 ) -> bool {
 	scratch_alloc := arena.allocator(scratch)
-	entries, rd_err := os.read_all_directory_by_path(root_dir, scratch_alloc)
-	if rd_err != nil || len(entries) == 0 {
-		return false
-	}
 
 	ign_set, ign_ok := workspace.glob_set_init(ignores, scratch_alloc)
 	defer if ign_ok {
 		workspace.glob_set_destroy(&ign_set)
 	}
 
+	nested_mimir_cache := make(map[string]bool, 16, scratch_alloc)
+	added := false
+
+	for &pkg in pkgs {
+		if !pkg.is_root && _is_dir_in_nested_mimir_subproject(root_dir, pkg.rel_dir, &nested_mimir_cache, scratch) {
+			continue
+		}
+		if _collect_dir_config_files(
+			out_arena,
+			scratch,
+			root_dir,
+			pkg.dir,
+			pkg.rel_dir,
+			&ign_set if ign_ok else nil,
+			respect_gitignore,
+			seen_abs,
+			rels,
+			srcs,
+		) {
+			added = true
+		}
+	}
+
+	return added
+}
+
+@(private = "file")
+_push_gitignore_file :: proc(
+	m: ^workspace.Gitignore_Matcher,
+	dir_abs: string,
+	base_rel: string,
+	scratch: ^arena.Arena,
+) -> bool {
+	scratch_alloc := arena.allocator(scratch)
+	gi_path, gi_err := arena.alloc_concat(scratch, dir_abs, "/.gitignore")
+	if gi_err != nil {
+		return false
+	}
+	gi_bytes, rerr := source.read_file_bounded(gi_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, scratch_alloc)
+	if rerr != .None || len(gi_bytes) == 0 {
+		return false
+	}
+	return workspace.gitignore_push_level(m, base_rel, string(gi_bytes))
+}
+
+@(private = "file")
+_collect_dir_config_files :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	root_dir: string,
+	pkg_dir: string,
+	pkg_rel_dir: string,
+	ign_set: ^workspace.Glob_Set,
+	respect_gitignore: bool,
+	seen_abs: ^map[string]struct{},
+	rels: ^[dynamic]string,
+	srcs: ^[dynamic]File_Module_Info,
+) -> bool {
+	scratch_alloc := arena.allocator(scratch)
+	entries, rd_err := os.read_all_directory_by_path(pkg_dir, scratch_alloc)
+	if rd_err != nil || len(entries) == 0 {
+		return false
+	}
+
 	gi: workspace.Gitignore_Matcher
 	has_gi := false
 	if respect_gitignore {
-		if gi_path, gi_err := arena.alloc_concat(scratch, root_dir, "/.gitignore"); gi_err == nil {
-			if gi_bytes, rerr := source.read_file_bounded(gi_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, scratch_alloc); rerr == .None && len(gi_bytes) > 0 {
-				if m, mok := workspace.gitignore_matcher_init(scratch_alloc); mok {
-					if workspace.gitignore_push_level(&m, "", string(gi_bytes)) {
-						gi = m
-						has_gi = true
-					} else {
-						workspace.gitignore_matcher_destroy(&m)
+		if m, mok := workspace.gitignore_matcher_init(scratch_alloc); mok {
+			any_pushed := _push_gitignore_file(&m, root_dir, "", scratch)
+			if len(pkg_rel_dir) > 0 {
+				for i := 0; i <= len(pkg_rel_dir); i += 1 {
+					if i < len(pkg_rel_dir) && pkg_rel_dir[i] != '/' {
+						continue
+					}
+					if i == 0 {
+						continue
+					}
+					prefix := pkg_rel_dir[:i]
+					sub_abs, serr := arena.alloc_concat(scratch, root_dir, "/", prefix)
+					if serr == nil {
+						if _push_gitignore_file(&m, sub_abs, prefix, scratch) {
+							any_pushed = true
+						}
 					}
 				}
+			}
+			if any_pushed {
+				gi = m
+				has_gi = true
+			} else {
+				workspace.gitignore_matcher_destroy(&m)
 			}
 		}
 	}
@@ -1194,23 +1308,31 @@ _collect_root_config_files :: proc(
 		if !_is_analyzable_source_kind(kind) {
 			continue
 		}
-		if ign_ok && workspace.glob_set_matches(&ign_set, name, false) {
+		rel_path := name
+		if len(pkg_rel_dir) > 0 {
+			rp, rperr := arena.alloc_concat(scratch, pkg_rel_dir, "/", name)
+			if rperr != nil {
+				continue
+			}
+			rel_path = rp
+		}
+		if ign_set != nil && workspace.glob_set_matches(ign_set, rel_path, false) {
 			continue
 		}
-		if has_gi && workspace.gitignore_is_ignored_direct(&gi, name, false) {
+		if has_gi && workspace.gitignore_is_ignored_direct(&gi, rel_path, false) {
 			continue
 		}
-		abs_p := resolver.join_path(scratch, root_dir, name)
+		abs_p := resolver.join_path(scratch, pkg_dir, name)
 		if abs_p in seen_abs^ {
 			continue
 		}
 		owned_abs, aerr := arena.alloc_string(out_arena, abs_p)
-		owned_rel, rerr := arena.alloc_string(out_arena, name)
+		owned_rel, rerr := arena.alloc_string(out_arena, rel_path)
 		if aerr != nil || rerr != nil {
 			continue
 		}
 		seen_abs^[owned_abs] = {}
-		if owned_rel_s, rserr := arena.alloc_string(scratch, name); rserr == nil {
+		if owned_rel_s, rserr := arena.alloc_string(scratch, rel_path); rserr == nil {
 			_, _ = append(rels, owned_rel_s)
 		}
 		_, _ = append(srcs, File_Module_Info{

@@ -1697,3 +1697,90 @@ test_v8_profile_excludes_harness_owned_native_builtins_but_keeps_user_builtins :
 	}
 	testing.expect_value(t, hsum.total_bytes, 49152.0)
 }
+
+@(test)
+test_polyglot_perf_workspace_include_prunes_unreadable_and_sets_pkg_cwd :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, terr := os.make_directory_temp("", "mimir-perf-polyglot-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Non-JS sibling directory `crates/` with a decoy bench file AND `chmod 000` so walking into it would fail.
+	crates_dir, _ := os.join_path({tmp_root, "crates"}, alloc)
+	defer delete(crates_dir, alloc)
+	testing.expect_value(t, os.make_directory(crates_dir), nil)
+
+	crates_bench, _ := os.join_path({crates_dir, "decoy.bench.ts"}, alloc)
+	defer delete(crates_bench, alloc)
+	testing.expect_value(t, os.write_entire_file(crates_bench, transmute([]u8)string("export function decoy() { return 1; }\n")), nil)
+
+	c_crates, _ := strings.clone_to_cstring(crates_dir, alloc)
+	defer delete(c_crates, alloc)
+	testing.expect_value(t, posix.chmod(c_crates, {}), posix.result.OK)
+	defer _ = posix.chmod(c_crates, {.IRUSR, .IWUSR, .IXUSR})
+
+	// JS frontend subtree under `apps/desktop/frontend/` with its own `package.json`.
+	fe_dir, _ := os.join_path({tmp_root, "apps", "desktop", "frontend"}, alloc)
+	defer delete(fe_dir, alloc)
+	fe_src, _ := os.join_path({fe_dir, "src"}, alloc)
+	defer delete(fe_src, alloc)
+	fe_nm, _ := os.join_path({fe_dir, "node_modules", "dep"}, alloc)
+	defer delete(fe_nm, alloc)
+	testing.expect_value(t, os.make_directory_all(fe_src), nil)
+	testing.expect_value(t, os.make_directory_all(fe_nm), nil)
+
+	pkg_json, _ := os.join_path({fe_dir, "package.json"}, alloc)
+	defer delete(pkg_json, alloc)
+	testing.expect_value(t, os.write_entire_file(pkg_json, transmute([]u8)string(`{"name":"desktop-fe","type":"module"}`)), nil)
+
+	// Decoy bench inside nested `node_modules/` MUST always be skipped even when matched by `apps/desktop/frontend/**`.
+	nm_bench, _ := os.join_path({fe_nm, "ignored.bench.ts"}, alloc)
+	defer delete(nm_bench, alloc)
+	testing.expect_value(t, os.write_entire_file(nm_bench, transmute([]u8)string("export function bad() { return 0; }\n")), nil)
+
+	// Real bench verifying that the spawned Node worker has `process.cwd() == apps/desktop/frontend`.
+	bench_path, _ := os.join_path({fe_src, "math.bench.ts"}, alloc)
+	defer delete(bench_path, alloc)
+	bench_src := `import { realpathSync } from "node:fs";
+import { basename, dirname } from "node:path";
+
+export function checkCwd(): number {
+	const cwd = realpathSync(process.cwd());
+	if (basename(cwd) !== "frontend" || basename(dirname(cwd)) !== "desktop") {
+		throw new Error("expected owning package cwd apps/desktop/frontend, got: " + cwd);
+	}
+	let s = 0;
+	for (let i = 0; i < 400; i++) s = (s + i) | 0;
+	return s;
+}
+`
+	testing.expect_value(t, os.write_entire_file(bench_path, transmute([]u8)bench_src), nil)
+
+	inc := [1]string{"apps/desktop/frontend/**"}
+	ign := [2]string{".git/**", "node_modules/**"}
+	rep := run_node_perf(
+		Node_Run_Options{
+			project_root      = tmp_root,
+			cache_dir         = ".mimir/cache",
+			workspace_include = inc[:],
+			workspace_ignore  = ign[:],
+			respect_gitignore = true,
+			warmup_ms         = 0,
+			iterations        = 5,
+			no_profile        = true,
+			no_leak           = true,
+		},
+		alloc,
+	)
+	defer node_run_report_destroy(&rep)
+	testing.expectf(t, rep.ok, "expected polyglot perf run ok, diags=%v", rep.diags)
+	testing.expect_value(t, len(rep.results), 1)
+	if len(rep.results) == 1 {
+		testing.expect(t, rep.results[0].ok)
+		testing.expect_value(t, rep.results[0].target, "apps/desktop/frontend/src/math.bench.ts#checkCwd")
+	}
+}

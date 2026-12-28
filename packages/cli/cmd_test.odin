@@ -190,6 +190,7 @@ _resolve_cli_coverage_provider :: proc(
 	project_root: string,
 	pref_cfg: config.Test_Coverage_Provider,
 	allocator: mem.Allocator,
+	boundary_root: string = "",
 ) -> (
 	provider: test_core.Coverage_Provider_Kind,
 	fell_back_from: test_core.Coverage_Provider_Kind,
@@ -198,12 +199,12 @@ _resolve_cli_coverage_provider :: proc(
 	case .Mimir_V8, .Auto:
 		return .Mimir_V8, .None
 	case .V8:
-		if !test_core.is_coverage_provider_installed(project_root, .Vitest_V8, allocator) {
+		if !test_core.is_coverage_provider_installed(project_root, .Vitest_V8, allocator, boundary_root) {
 			return .Mimir_V8, .Vitest_V8
 		}
 		return .Vitest_V8, .None
 	case .Istanbul:
-		if !test_core.is_coverage_provider_installed(project_root, .Vitest_Istanbul, allocator) {
+		if !test_core.is_coverage_provider_installed(project_root, .Vitest_Istanbul, allocator, boundary_root) {
 			return .Mimir_V8, .Vitest_Istanbul
 		}
 		return .Vitest_Istanbul, .None
@@ -522,8 +523,30 @@ _cmd_test_unit :: proc(
 		delete(cache_dir, allocator)
 	}
 
+	// Precedence rule (P2-2): if `cfg.project_root` itself has a root Vitest/Vite config,
+	// root `package.json` referencing `vitest`, or root `node_modules/.bin/vitest`, keep the
+	// existing single-root Vitest execution path 100% unchanged! Otherwise (polyglot root
+	// with no root Vitest), discover nested JS/TS package roots strictly within `cfg.project_root`.
+	polyglot_runs: [dynamic]_Polyglot_Pkg_Run
+	use_polyglot_vitest := false
+	defer {
+		for &pr in polyglot_runs {
+			delete(pr.targets)
+		}
+		delete(polyglot_runs)
+	}
+	if !is_non_vitest && runner_kind != .Custom && !test_core.dir_has_vitest_setup(cfg.project_root, allocator) {
+		polyglot_runs, use_polyglot_vitest = _discover_polyglot_vitest_runs(
+			&cfg,
+			target_rels[:],
+			&scope_arena,
+			allocator,
+		)
+	}
+
 	// Coverage setup (dual-path: Path A Vitest v8/istanbul vs Path B zero-dep mimir-v8).
 	cov_provider := test_core.Coverage_Provider_Kind.None
+	pref_cov_cfg := cli_cov_provider if has_cov_provider else cfg.test.coverage_provider
 	cov_sb: test_core.Run_Sandbox
 	has_cov_sb := false
 	defer if has_cov_sb {
@@ -536,10 +559,9 @@ _cmd_test_unit :: proc(
 	}
 
 	if flag_coverage {
-		pref_cfg := cli_cov_provider if has_cov_provider else cfg.test.coverage_provider
 		if runner_kind == .Node {
-			if pref_cfg == .V8 || pref_cfg == .Istanbul {
-				req_name := "v8" if pref_cfg == .V8 else "istanbul"
+			if pref_cov_cfg == .V8 || pref_cov_cfg == .Istanbul {
+				req_name := "v8" if pref_cov_cfg == .V8 else "istanbul"
 				_write_err_line(
 					io_ctx.stderr,
 					"warning: X9405: coverage provider '",
@@ -553,8 +575,11 @@ _cmd_test_unit :: proc(
 				io_ctx.stderr,
 				"warning: X9405: coverage is not supported with non-Vitest custom runners; continuing without coverage",
 			)
+		} else if use_polyglot_vitest {
+			// Polyglot multi-package Vitest resolves Path A vs Path B per package root (bounded to cfg.project_root).
+			cov_provider = .Mimir_V8
 		} else {
-			selected, fell_back_from := _resolve_cli_coverage_provider(cfg.project_root, pref_cfg, allocator)
+			selected, fell_back_from := _resolve_cli_coverage_provider(cfg.project_root, pref_cov_cfg, allocator)
 			if fell_back_from != .None {
 				_write_err_line(
 					io_ctx.stderr,
@@ -600,9 +625,47 @@ _cmd_test_unit :: proc(
 		)
 	}
 
-	// Vitest execution (default `.Auto`, `.Vitest`, or Vitest-based `.Custom`).
+	// Polyglot multi-package Vitest execution (no root Vitest; 1+ nested JS/TS package roots).
+	if use_polyglot_vitest {
+		return _run_polyglot_vitest_packages(
+			&cfg,
+			has_disk_cfg,
+			cache_dir,
+			runner_kind,
+			polyglot_runs[:],
+			filter_pattern,
+			eff_timeout_ms,
+			flag_bail,
+			has_scope,
+			&scope_summary,
+			flag_coverage && has_cov_sb && cov_provider != .None,
+			pref_cov_cfg,
+			cov_sb.run_dir if has_cov_sb else "",
+			json_mode,
+			io_ctx,
+			allocator,
+		)
+	}
+
+	// Classic single-root Vitest execution (default `.Auto`, `.Vitest`, or Vitest-based `.Custom`).
+	// Security guard (S1): when `cfg.project_root` is a polyglot root (no root `package.json` and
+	// no root Vitest setup), strictly confine upward runner discovery to `cfg.project_root` so an
+	// empty polyglot repo never escapes into an outer parent directory's `node_modules/.bin/vitest`
+	// or `package.json`. Subdirectory `mimir init` inside a hoisted monorepo has its own
+	// `package.json` and keeps classic upward hoisted lookup intact.
+	classic_boundary := ""
+	if !test_core.dir_has_vitest_setup(cfg.project_root, allocator) {
+		root_pkg_json, jerr := os.join_path({cfg.project_root, "package.json"}, allocator)
+		if jerr == .None {
+			if !os.is_file(root_pkg_json) {
+				classic_boundary = cfg.project_root
+			}
+			delete(root_pkg_json, allocator)
+		}
+	}
 	run_opts := test_core.Run_Options{
 		project_root       = cfg.project_root,
+		boundary_root      = classic_boundary,
 		cache_dir          = cache_dir,
 		runner_kind        = runner_kind,
 		runner_cmd         = cfg.test.runner_cmd,
@@ -827,11 +890,12 @@ _resolve_test_changed_scope :: proc(
 			seen_candidates[owned_imp] = {}
 		}
 	} else {
-		// Without mimir.toml, check whether any non-test source file changed; if so, escalate cleanly
-		// because reverse dependents cannot be computed without a workspace map.
+		// Without mimir.toml, check whether any non-test JS/TS/web source file changed; if so,
+		// escalate cleanly because reverse dependents cannot be computed without a workspace map.
+		// Non-JS manifests/sources (e.g. Cargo.toml, build.gradle) do not escalate JS tests.
 		non_test_changed := false
 		for r in out_changed_rels^ {
-			if !workspace.glob_set_matches(&test_glob_set, r, false) {
+			if !workspace.glob_set_matches(&test_glob_set, r, false) && _is_js_ts_web_path(r) {
 				non_test_changed = true
 				break
 			}
@@ -963,6 +1027,1000 @@ _emit_informative_coverage :: proc(
 }
 
 // =============================================================================
+// Polyglot Multi-Package Vitest Discovery, Execution & Aggregation
+// =============================================================================
+
+@(private = "file")
+_Polyglot_Pkg_Run :: struct {
+	pkg_root: string,          // Canonical package root (owned by scope_arena)
+	targets:  [dynamic]string, // Package-relative targets (each string owned by scope_arena)
+	run_all:  bool,
+}
+
+@(private = "file")
+_Path_A_Cov_Run :: struct {
+	dir:      string,
+	provider: test_core.Coverage_Provider_Kind,
+}
+
+@(private = "file", require_results)
+_test_status_rank :: proc "contextless" (s: test_core.Test_Status) -> int {
+	switch s {
+	case .No_Tests:
+		return 0
+	case .Pass:
+		return 1
+	case .Fail:
+		return 2
+	case .Runner_Error:
+		return 3
+	case .Timeout:
+		return 4
+	}
+	return 0
+}
+
+@(private = "file", require_results)
+_effective_test_patterns :: proc(cfg: ^config.Config) -> []string {
+	patterns := cfg.test.test_patterns
+	if !cfg.has_test && cfg.has_map && len(cfg.map_cfg.test_patterns) > 0 {
+		patterns = cfg.map_cfg.test_patterns
+	}
+	return patterns
+}
+
+@(private = "file", require_results)
+_canonical_dir_str :: proc(dir: string, alloc: mem.Allocator) -> string {
+	if real, err := os.get_absolute_path(dir, alloc); err == nil && len(real) > 0 {
+		return real
+	}
+	if clean, cerr := os.clean_path(dir, alloc); cerr == nil && len(clean) > 0 {
+		return clean
+	}
+	cloned, _ := strings.clone(dir, alloc)
+	return cloned
+}
+
+@(private = "file", require_results)
+_dir_has_package_json :: proc(dir: string, alloc: mem.Allocator) -> bool {
+	if len(dir) == 0 {
+		return false
+	}
+	pkg_path, jerr := os.join_path({dir, "package.json"}, alloc)
+	if jerr != .None {
+		return false
+	}
+	defer delete(pkg_path, alloc)
+	return os.is_file(pkg_path)
+}
+
+@(private = "file", rodata)
+_NODE_RUNNABLE_TEST_EXTS := [?]string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"}
+
+@(private = "file", require_results)
+_is_node_runnable_test_ext :: proc(rel_path: string) -> bool {
+	for ext in _NODE_RUNNABLE_TEST_EXTS {
+		if strings.has_suffix(rel_path, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_path_has_node_modules :: proc(p: string) -> bool {
+	return strings.has_prefix(p, "node_modules/") ||
+		strings.has_prefix(p, "node_modules\\") ||
+		strings.contains(p, "/node_modules/") ||
+		strings.contains(p, "\\node_modules\\") ||
+		strings.has_suffix(p, "/node_modules") ||
+		strings.has_suffix(p, "\\node_modules")
+}
+
+@(private = "file", require_results)
+_collect_pkgs_with_matching_tests :: proc(
+	cfg: ^config.Config,
+	scope_arena: ^arena.Arena,
+	out_pkgs: ^map[string]struct{},
+	allocator: mem.Allocator,
+) -> bool {
+	test_glob_set, tg_ok := workspace.glob_set_init(_effective_test_patterns(cfg), allocator)
+	if !tg_ok {
+		return false
+	}
+	defer workspace.glob_set_destroy(&test_glob_set)
+
+	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
+		root_dir          = cfg.project_root,
+		include           = cfg.workspace.include,
+		ignore            = cfg.workspace.ignore,
+		respect_gitignore = cfg.workspace.respect_gitignore,
+		follow_symlinks   = false,
+	}, allocator)
+	if walk_err != .None {
+		return false
+	}
+	defer workspace.walk_result_destroy(&walk_res)
+
+	for ent in walk_res.entries {
+		if !workspace.glob_set_matches(&test_glob_set, ent.rel_path, false) {
+			continue
+		}
+		if pkg_root, found := workspace.discover_owning_package_root(ent.abs_path, cfg.project_root, allocator); found {
+			defer delete(pkg_root, allocator)
+			if pkg_root not_in out_pkgs^ {
+				if owned, aerr := arena.alloc_string(scope_arena, pkg_root); aerr == nil {
+					out_pkgs^[owned] = {}
+				}
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_get_or_create_pkg_bucket :: proc(
+	pkg_root_raw: string,
+	buckets: ^[dynamic]_Polyglot_Pkg_Run,
+	pkg_to_idx: ^map[string]int,
+	scope_arena: ^arena.Arena,
+	allocator: mem.Allocator,
+) -> (
+	idx: int,
+	ok: bool,
+) {
+	if existing, found := pkg_to_idx^[pkg_root_raw]; found {
+		return existing, true
+	}
+	owned_pkg, aerr := arena.alloc_string(scope_arena, pkg_root_raw)
+	if aerr != nil {
+		return -1, false
+	}
+	tgts, terr := make([dynamic]string, 0, 4, allocator)
+	if terr != .None {
+		return -1, false
+	}
+	new_idx := len(buckets^)
+	if _, app_err := append(buckets, _Polyglot_Pkg_Run{pkg_root = owned_pkg, targets = tgts}); app_err != .None {
+		delete(tgts)
+		return -1, false
+	}
+	pkg_to_idx^[owned_pkg] = new_idx
+	return new_idx, true
+}
+
+@(private = "file", require_results)
+_discover_polyglot_vitest_runs :: proc(
+	cfg: ^config.Config,
+	target_rels: []string,
+	scope_arena: ^arena.Arena,
+	allocator: mem.Allocator,
+) -> (
+	runs: [dynamic]_Polyglot_Pkg_Run,
+	use_polyglot: bool,
+) {
+	canon_root := _canonical_dir_str(cfg.project_root, allocator)
+	defer delete(canon_root, allocator)
+
+	buckets, b_err := make([dynamic]_Polyglot_Pkg_Run, 0, 4, allocator)
+	if b_err != .None {
+		return nil, false
+	}
+	cleanup_buckets := true
+	defer if cleanup_buckets {
+		for &b in buckets {
+			delete(b.targets)
+		}
+		delete(buckets)
+	}
+
+	pkg_to_idx, pm_err := make(map[string]int, 8, allocator)
+	if pm_err != .None {
+		return nil, false
+	}
+	defer delete(pkg_to_idx)
+
+	if len(target_rels) > 0 {
+		// Lazy cache of workspace package roots if a target is a parent directory above a nested package.
+		cached_ws_pkgs: []string
+		has_cached_ws_pkgs := false
+		defer if has_cached_ws_pkgs {
+			for p in cached_ws_pkgs {
+				delete(p, allocator)
+			}
+			delete(cached_ws_pkgs, allocator)
+		}
+
+		pkgs_with_tests, pwt_err := make(map[string]struct{}, 8, allocator)
+		if pwt_err != .None {
+			return nil, false
+		}
+		defer delete(pkgs_with_tests)
+		checked_pwt := false
+
+		for rel in target_rels {
+			target_abs, jerr := os.join_path({cfg.project_root, rel}, allocator)
+			if jerr != .None {
+				return nil, false
+			}
+			defer delete(target_abs, allocator)
+
+			if pkg_root, found := workspace.discover_owning_package_root(target_abs, cfg.project_root, allocator); found {
+				defer delete(pkg_root, allocator)
+				idx, ok := _get_or_create_pkg_bucket(pkg_root, &buckets, &pkg_to_idx, scope_arena, allocator)
+				if !ok {
+					return nil, false
+				}
+				if rebased, rok := workspace.rebase_rel_path_to_pkg(cfg.project_root, pkg_root, rel, allocator); rok {
+					defer delete(rebased, allocator)
+					if rebased == "." {
+						buckets[idx].run_all = true
+						clear(&buckets[idx].targets)
+					} else if !buckets[idx].run_all {
+						dup := false
+						for existing in buckets[idx].targets {
+							if existing == rebased {
+								dup = true
+								break
+							}
+						}
+						if !dup {
+							if owned_rel, oerr := arena.alloc_string(scope_arena, rebased); oerr == nil {
+								_, _ = append(&buckets[idx].targets, owned_rel)
+							}
+						}
+					}
+				}
+			} else if os.is_directory(target_abs) {
+				// Target directory lies above one or more nested JS/TS package roots (e.g. `apps/desktop`).
+				if !has_cached_ws_pkgs {
+					if ws_pkgs, ws_ok := workspace.discover_workspace_package_roots(
+						cfg.project_root,
+						cfg.workspace.include,
+						cfg.workspace.ignore,
+						cfg.workspace.respect_gitignore,
+						allocator,
+					); ws_ok {
+						cached_ws_pkgs = ws_pkgs
+						has_cached_ws_pkgs = true
+					}
+				}
+				canon_target := _canonical_dir_str(target_abs, allocator)
+				defer delete(canon_target, allocator)
+
+				for pkg in cached_ws_pkgs {
+					if _path_has_node_modules(pkg) {
+						continue
+					}
+					if !workspace.is_within_or_eq_canonical(pkg, canon_target) {
+						continue
+					}
+					has_vitest := test_core.pkg_has_vitest_within_boundary(pkg, cfg.project_root, allocator)
+					if !has_vitest {
+						if !checked_pwt {
+							_ = _collect_pkgs_with_matching_tests(cfg, scope_arena, &pkgs_with_tests, allocator)
+							checked_pwt = true
+						}
+						if pkg not_in pkgs_with_tests {
+							continue
+						}
+					}
+					if idx, ok := _get_or_create_pkg_bucket(pkg, &buckets, &pkg_to_idx, scope_arena, allocator); ok {
+						buckets[idx].run_all = true
+						clear(&buckets[idx].targets)
+					}
+				}
+			}
+		}
+	} else {
+		discovered, disc_ok := workspace.discover_workspace_package_roots(
+			cfg.project_root,
+			cfg.workspace.include,
+			cfg.workspace.ignore,
+			cfg.workspace.respect_gitignore,
+			allocator,
+		)
+		if !disc_ok || len(discovered) == 0 {
+			return nil, false
+		}
+		defer {
+			for p in discovered {
+				delete(p, allocator)
+			}
+			delete(discovered, allocator)
+		}
+
+		pkgs_with_tests, pwt_err := make(map[string]struct{}, 8, allocator)
+		if pwt_err != .None {
+			return nil, false
+		}
+		defer delete(pkgs_with_tests)
+		checked_pwt := false
+
+		for pkg in discovered {
+			if _path_has_node_modules(pkg) {
+				continue
+			}
+			has_vitest := test_core.pkg_has_vitest_within_boundary(pkg, cfg.project_root, allocator)
+			if !has_vitest {
+				if !checked_pwt {
+					_ = _collect_pkgs_with_matching_tests(cfg, scope_arena, &pkgs_with_tests, allocator)
+					checked_pwt = true
+				}
+				if pkg not_in pkgs_with_tests {
+					continue
+				}
+			}
+			if idx, ok := _get_or_create_pkg_bucket(pkg, &buckets, &pkg_to_idx, scope_arena, allocator); ok {
+				buckets[idx].run_all = true
+			}
+		}
+	}
+
+	// Only activate polyglot multi-package dispatch when at least one nested package root
+	// strictly inside `cfg.project_root` was selected; classic root or empty falls back cleanly.
+	if len(buckets) == 0 || (len(buckets) == 1 && buckets[0].pkg_root == canon_root) {
+		return nil, false
+	}
+
+	if len(buckets) > 1 {
+		slice.sort_by(buckets[:], proc(a, b: _Polyglot_Pkg_Run) -> bool {
+			return a.pkg_root < b.pkg_root
+		})
+	}
+	for &b in buckets {
+		if b.run_all {
+			clear(&b.targets)
+		} else if len(b.targets) > 1 {
+			slice.sort(b.targets[:])
+		}
+	}
+
+	cleanup_buckets = false
+	return buckets, true
+}
+
+@(private = "file", require_results)
+_clone_failure_into_arena :: proc(
+	a: ^arena.Arena,
+	src: test_core.Test_Failure,
+) -> (
+	dst: test_core.Test_Failure,
+	ok: bool,
+) {
+	dst = src
+	e1, e2, e3, e4, e5, e6: mem.Allocator_Error
+	dst.file, e1 = arena.alloc_string(a, src.file)
+	dst.suite, e2 = arena.alloc_string(a, src.suite)
+	dst.name, e3 = arena.alloc_string(a, src.name)
+	dst.message, e4 = arena.alloc_string(a, src.message)
+	dst.expected, e5 = arena.alloc_string(a, src.expected)
+	dst.got, e6 = arena.alloc_string(a, src.got)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil {
+		return {}, false
+	}
+	if len(src.frames) > 0 {
+		frames, ferr := arena.alloc_slice(a, test_core.Stack_Frame, len(src.frames))
+		if ferr != nil {
+			return {}, false
+		}
+		for fr, i in src.frames {
+			ff, ef1 := arena.alloc_string(a, fr.file)
+			fn, ef2 := arena.alloc_string(a, fr.func)
+			if ef1 != nil || ef2 != nil {
+				return {}, false
+			}
+			frames[i] = test_core.Stack_Frame{
+				file = ff,
+				line = fr.line,
+				col  = fr.col,
+				func = fn,
+			}
+		}
+		dst.frames = frames
+	} else {
+		dst.frames = nil
+	}
+	return dst, true
+}
+
+@(private = "file", require_results)
+_clone_diag_into_arena :: proc(
+	a: ^arena.Arena,
+	src: test_core.Test_Diagnostic,
+) -> (
+	dst: test_core.Test_Diagnostic,
+	ok: bool,
+) {
+	m, e1 := arena.alloc_string(a, src.message)
+	h, e2 := arena.alloc_string(a, src.hint)
+	f, e3 := arena.alloc_string(a, src.file)
+	if e1 != nil || e2 != nil || e3 != nil {
+		return {}, false
+	}
+	return test_core.Test_Diagnostic{
+		code    = src.code,
+		message = m,
+		hint    = h,
+		file    = f,
+	}, true
+}
+
+@(private = "file", require_results)
+_run_polyglot_vitest_packages :: proc(
+	cfg: ^config.Config,
+	has_disk_cfg: bool,
+	cache_dir: string,
+	runner_kind: test_core.Runner_Kind,
+	pkg_runs: []_Polyglot_Pkg_Run,
+	filter_pattern: string,
+	timeout_ms: i64,
+	flag_bail: bool,
+	has_scope: bool,
+	scope_summary: ^test_core.Scope_Summary,
+	enable_coverage: bool,
+	pref_cov_cfg: config.Test_Coverage_Provider,
+	cov_run_dir: string,
+	json_mode: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	agg_arena: arena.Arena
+	if aerr := arena.init(&agg_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 1 * mem.Megabyte,
+		commit_size  = 64 * mem.Kilobyte,
+	}); aerr != nil {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer arena.destroy(&agg_arena)
+
+	agg_failures, af_err := make([dynamic]test_core.Test_Failure, 0, 16, allocator)
+	if af_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(agg_failures)
+
+	agg_diags, ad_err := make([dynamic]test_core.Test_Diagnostic, 0, 8, allocator)
+	if ad_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(agg_diags)
+
+	path_a_runs, pa_err := make([dynamic]_Path_A_Cov_Run, 0, len(pkg_runs), allocator)
+	if pa_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer {
+		for r in path_a_runs {
+			delete(r.dir, allocator)
+		}
+		delete(path_a_runs)
+	}
+
+	v8_out_dir := ""
+	if enable_coverage && len(cov_run_dir) > 0 {
+		if joined, jerr := os.join_path({cov_run_dir, "v8-out"}, allocator); jerr == .None {
+			v8_out_dir = joined
+		}
+	}
+	defer if len(v8_out_dir) > 0 {
+		delete(v8_out_dir, allocator)
+	}
+
+	agg_res := test_core.Test_Run_Result{
+		status       = .No_Tests,
+		runner       = .Vitest if runner_kind == .Auto else runner_kind,
+		report_valid = true,
+	}
+	has_status := false
+	used_mimir_v8 := false
+	warned_fallback_v8 := false
+	warned_fallback_istanbul := false
+
+	for &pkg_run, pkg_idx in pkg_runs {
+		run_opts := test_core.Run_Options{
+			project_root       = cfg.project_root,
+			working_dir        = pkg_run.pkg_root,
+			boundary_root      = cfg.project_root,
+			cache_dir          = cache_dir,
+			runner_kind        = runner_kind,
+			runner_cmd         = cfg.test.runner_cmd,
+			targets            = pkg_run.targets[:],
+			filter             = filter_pattern,
+			timeout_ms         = timeout_ms,
+			bail               = flag_bail,
+			pass_with_no_tests = false,
+		}
+
+		wf: test_coverage.Wrapper_Files
+		has_wf := false
+		pkg_dir_owned := ""
+
+		if enable_coverage && len(cov_run_dir) > 0 {
+			pkg_cov_prov, fell_back_from := _resolve_cli_coverage_provider(
+				pkg_run.pkg_root,
+				pref_cov_cfg,
+				allocator,
+				cfg.project_root,
+			)
+			if fell_back_from == .Vitest_V8 && !warned_fallback_v8 {
+				_write_err_line(
+					io_ctx.stderr,
+					"warning: X9405: requested coverage provider 'vitest-v8' is not installed in node_modules; falling back to mimir-v8",
+				)
+				warned_fallback_v8 = true
+			} else if fell_back_from == .Vitest_Istanbul && !warned_fallback_istanbul {
+				_write_err_line(
+					io_ctx.stderr,
+					"warning: X9405: requested coverage provider 'vitest-istanbul' is not installed in node_modules; falling back to mimir-v8",
+				)
+				warned_fallback_istanbul = true
+			}
+
+			pkg_sub := fmt.aprintf("pkg-%d", pkg_idx, allocator = allocator)
+			pkg_cov_dir, jerr := os.join_path({cov_run_dir, pkg_sub}, allocator)
+			delete(pkg_sub, allocator)
+
+			if jerr == .None {
+				if pkg_cov_prov == .Mimir_V8 {
+					gen_wf, wf_ok := test_coverage.generate_mimir_v8_wrapper(
+						test_coverage.Wrapper_Config{
+							project_root   = pkg_run.pkg_root,
+							workspace_root = cfg.project_root,
+							run_dir        = pkg_cov_dir,
+							v8_out_dir     = v8_out_dir,
+						},
+						allocator,
+					)
+					delete(pkg_cov_dir, allocator)
+					if wf_ok {
+						wf = gen_wf
+						has_wf = true
+						run_opts.config_path = wf.config_path
+						run_opts.coverage_enabled = false
+						used_mimir_v8 = true
+					} else {
+						_write_err_line(io_ctx.stderr, "warning: X9405: failed to generate mimir-v8 coverage wrapper")
+					}
+				} else {
+					_ = os.make_directory_all(pkg_cov_dir)
+					run_opts.coverage_enabled = true
+					run_opts.coverage_provider = pkg_cov_prov
+					run_opts.coverage_dir = pkg_cov_dir
+					pkg_dir_owned = pkg_cov_dir
+				}
+			}
+		}
+
+		pkg_res := test_core.run_vitest(run_opts, allocator)
+		pkg_status := pkg_res.status
+
+		if len(pkg_dir_owned) > 0 {
+			if pkg_status != .Runner_Error {
+				if _, aerr := append(&path_a_runs, _Path_A_Cov_Run{
+					dir      = pkg_dir_owned,
+					provider = run_opts.coverage_provider,
+				}); aerr != .None {
+					delete(pkg_dir_owned, allocator)
+				}
+			} else {
+				delete(pkg_dir_owned, allocator)
+			}
+		}
+
+		if pkg_res.runner != .Auto {
+			agg_res.runner = pkg_res.runner
+		}
+
+		if !has_status || _test_status_rank(pkg_status) > _test_status_rank(agg_res.status) {
+			agg_res.status = pkg_status
+			agg_res.exit_code = pkg_res.exit_code
+			agg_res.signal = pkg_res.signal
+			has_status = true
+		} else if agg_res.exit_code == 0 && pkg_res.exit_code != 0 {
+			agg_res.exit_code = pkg_res.exit_code
+			agg_res.signal = pkg_res.signal
+		}
+
+		agg_res.timed_out = agg_res.timed_out || pkg_res.timed_out
+		agg_res.report_valid = agg_res.report_valid && pkg_res.report_valid
+		agg_res.duration_ms += pkg_res.duration_ms
+		agg_res.passed += pkg_res.passed
+		agg_res.failed += pkg_res.failed
+		agg_res.skipped += pkg_res.skipped
+		agg_res.todo += pkg_res.todo
+		agg_res.total += pkg_res.total
+		agg_res.suites_passed += pkg_res.suites_passed
+		agg_res.suites_failed += pkg_res.suites_failed
+		agg_res.suites_total += pkg_res.suites_total
+
+		for f in pkg_res.failures {
+			if cloned, ok := _clone_failure_into_arena(&agg_arena, f); ok {
+				_, _ = append(&agg_failures, cloned)
+			}
+		}
+		for d in pkg_res.diagnostics {
+			if cloned, ok := _clone_diag_into_arena(&agg_arena, d); ok {
+				_, _ = append(&agg_diags, cloned)
+			}
+		}
+		if len(agg_res.stderr_tail) == 0 && len(pkg_res.stderr_tail) > 0 {
+			if s, err := arena.alloc_string(&agg_arena, pkg_res.stderr_tail); err == nil {
+				agg_res.stderr_tail = s
+			}
+		}
+		if len(agg_res.stdout_tail) == 0 && len(pkg_res.stdout_tail) > 0 {
+			if s, err := arena.alloc_string(&agg_arena, pkg_res.stdout_tail); err == nil {
+				agg_res.stdout_tail = s
+			}
+		}
+
+		test_core.test_run_result_destroy(&pkg_res)
+		if has_wf {
+			test_coverage.wrapper_files_destroy(&wf)
+		}
+
+		if flag_bail && (pkg_status == .Fail || pkg_status == .Timeout || pkg_status == .Runner_Error) {
+			break
+		}
+	}
+
+	agg_res.failures = agg_failures[:]
+	agg_res.diagnostics = agg_diags[:]
+	if has_scope && scope_summary != nil {
+		agg_res.scope = scope_summary^
+		agg_res.has_scope = true
+	}
+
+	out_fmt := test_core.Output_Format.Jsonl if json_mode else test_core.Output_Format.Compact
+	test_core.format_run_result(io_ctx.stdout, &agg_res, out_fmt)
+
+	// Informative-only merged coverage across packages (NEVER alters exit code!).
+	if enable_coverage && len(cov_run_dir) > 0 && agg_res.status != .Runner_Error {
+		if used_mimir_v8 && len(path_a_runs) == 0 {
+			_emit_informative_coverage(
+				cfg,
+				has_disk_cfg,
+				.Mimir_V8,
+				v8_out_dir,
+				cfg.project_root,
+				cache_dir,
+				json_mode,
+				io_ctx,
+				allocator,
+			)
+		} else if len(path_a_runs) > 0 {
+			_emit_merged_polyglot_coverage(
+				cfg,
+				has_disk_cfg,
+				path_a_runs[:],
+				used_mimir_v8,
+				v8_out_dir,
+				cache_dir,
+				json_mode,
+				io_ctx,
+				allocator,
+			)
+		}
+	}
+
+	return _exit_code_for_test_result(&agg_res)
+}
+
+@(private = "file")
+_emit_merged_polyglot_coverage :: proc(
+	cfg: ^config.Config,
+	has_disk_cfg: bool,
+	path_a_runs: []_Path_A_Cov_Run,
+	include_mimir_v8: bool,
+	v8_out_dir: string,
+	cache_dir: string,
+	json_mode: bool,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) {
+	parsed, perr := make([dynamic]test_coverage.Coverage_Report, 0, len(path_a_runs) + 1, allocator)
+	if perr != .None {
+		return
+	}
+	defer {
+		for &r in parsed {
+			test_coverage.coverage_report_destroy(&r)
+		}
+		delete(parsed)
+	}
+
+	primary_prov := test_coverage.Provider_Kind.Unknown
+	for run in path_a_runs {
+		cov_json_path, jerr := os.join_path({run.dir, "coverage-final.json"}, allocator)
+		if jerr != .None {
+			continue
+		}
+		prov := test_coverage.Provider_Kind.Vitest_V8 if run.provider == .Vitest_V8 else test_coverage.Provider_Kind.Vitest_Istanbul
+		if primary_prov == .Unknown {
+			primary_prov = prov
+		}
+		rep, cerr := test_coverage.parse_istanbul_coverage_file(cov_json_path, cfg.project_root, prov, allocator)
+		delete(cov_json_path, allocator)
+		if cerr == .None {
+			if _, aerr := append(&parsed, rep); aerr != .None {
+				test_coverage.coverage_report_destroy(&rep)
+			}
+		}
+	}
+
+	if include_mimir_v8 && len(v8_out_dir) > 0 && os.is_directory(v8_out_dir) {
+		if rep, cerr := test_coverage.parse_v8_coverage_dir(v8_out_dir, cfg.project_root, allocator); cerr == .None {
+			if primary_prov == .Unknown {
+				primary_prov = .Mimir_V8
+			}
+			if _, aerr := append(&parsed, rep); aerr != .None {
+				test_coverage.coverage_report_destroy(&rep)
+			}
+		}
+	}
+
+	if len(parsed) == 0 {
+		_write_err_line(io_ctx.stderr, "warning: X9405: informative coverage report unavailable (provider=vitest-v8)")
+		return
+	}
+
+	cov_fmt := test_coverage.Output_Format.Jsonl if json_mode else test_coverage.Output_Format.Compact
+	if len(parsed) == 1 {
+		_join_coverage_map_exports(&parsed[0], cfg, has_disk_cfg, cache_dir, allocator)
+		test_coverage.format_coverage(io_ctx.stdout, &parsed[0], cov_fmt)
+		return
+	}
+
+	merged, merr := test_coverage.merge_coverage_reports(parsed[:], cfg.project_root, primary_prov, allocator)
+	if merr != .None {
+		_write_err_line(io_ctx.stderr, "warning: X9405: failed to merge multi-package coverage reports")
+		return
+	}
+	defer test_coverage.coverage_report_destroy(&merged)
+
+	_join_coverage_map_exports(&merged, cfg, has_disk_cfg, cache_dir, allocator)
+	test_coverage.format_coverage(io_ctx.stdout, &merged, cov_fmt)
+}
+
+@(private = "file", require_results)
+_resolve_polyglot_node_scope :: proc(
+	cfg: ^config.Config,
+	targets: []string,
+	node_arena: ^arena.Arena,
+	allocator: mem.Allocator,
+) -> (
+	working_dir: string,
+	eff_targets: []string,
+	eff_setup_files: []string,
+	empty_no_tests: bool,
+) {
+	working_dir = cfg.project_root
+	eff_targets = targets
+	eff_setup_files = cfg.test.setup_files
+
+	// Classic root package.json -> preserve existing single-root `node --test` behavior unchanged.
+	if _dir_has_package_json(cfg.project_root, allocator) {
+		return working_dir, eff_targets, eff_setup_files, false
+	}
+
+	canon_root := _canonical_dir_str(cfg.project_root, allocator)
+	defer delete(canon_root, allocator)
+
+	rebase_setup_files_to_dir :: proc(
+		cfg: ^config.Config,
+		pkg_root: string,
+		node_arena: ^arena.Arena,
+		allocator: mem.Allocator,
+	) -> []string {
+		if len(cfg.test.setup_files) == 0 {
+			return nil
+		}
+		out, serr := arena.alloc_slice(node_arena, string, len(cfg.test.setup_files))
+		if serr != nil {
+			return cfg.test.setup_files
+		}
+		for sf, i in cfg.test.setup_files {
+			if rebased, rok := workspace.rebase_rel_path_to_pkg(cfg.project_root, pkg_root, sf, allocator); rok {
+				defer delete(rebased, allocator)
+				if owned, aerr := arena.alloc_string(node_arena, rebased); aerr == nil {
+					out[i] = owned
+					continue
+				}
+			}
+			if abs_sf, jerr := os.join_path({cfg.project_root, sf}, allocator); jerr == .None {
+				defer delete(abs_sf, allocator)
+				if owned, aerr := arena.alloc_string(node_arena, abs_sf); aerr == nil {
+					out[i] = owned
+					continue
+				}
+			}
+			out[i] = sf
+		}
+		return out
+	}
+
+	// Explicit targets: if all targets share a single nested package root, run from `sole_pkg_root` with rebased targets.
+	if len(targets) > 0 {
+		sole_pkg := ""
+		all_same := true
+		for rel in targets {
+			abs_t, jerr := os.join_path({cfg.project_root, rel}, allocator)
+			if jerr != .None {
+				all_same = false
+				break
+			}
+			pkg, found := workspace.discover_owning_package_root(abs_t, cfg.project_root, allocator)
+			delete(abs_t, allocator)
+			if !found || pkg == canon_root {
+				if found {
+					delete(pkg, allocator)
+				}
+				all_same = false
+				break
+			}
+			if len(sole_pkg) == 0 {
+				sole_pkg = pkg
+			} else if sole_pkg != pkg {
+				delete(pkg, allocator)
+				all_same = false
+				break
+			} else {
+				delete(pkg, allocator)
+			}
+		}
+		defer if len(sole_pkg) > 0 {
+			delete(sole_pkg, allocator)
+		}
+
+		if all_same && len(sole_pkg) > 0 {
+			rebased_list, rerr := arena.alloc_slice(node_arena, string, len(targets))
+			if rerr == nil {
+				all_rebased := true
+				for rel, i in targets {
+					if rb, rok := workspace.rebase_rel_path_to_pkg(cfg.project_root, sole_pkg, rel, allocator); rok {
+						defer delete(rb, allocator)
+						if owned, oerr := arena.alloc_string(node_arena, rb); oerr == nil {
+							rebased_list[i] = owned
+						} else {
+							all_rebased = false
+							break
+						}
+					} else {
+						all_rebased = false
+						break
+					}
+				}
+				if all_rebased {
+					if owned_wd, werr := arena.alloc_string(node_arena, sole_pkg); werr == nil {
+						return owned_wd, rebased_list, rebase_setup_files_to_dir(cfg, sole_pkg, node_arena, allocator), false
+					}
+				}
+			}
+		}
+		return working_dir, eff_targets, eff_setup_files, false
+	}
+
+	// No explicit targets in a polyglot root (no root `package.json`):
+	// Discover matching JS/TS test files respecting `[workspace].include`/`ignore` so `node --test`
+	// never scans Rust/Android directories.
+	test_glob_set, tg_ok := workspace.glob_set_init(_effective_test_patterns(cfg), allocator)
+	if !tg_ok {
+		return working_dir, eff_targets, eff_setup_files, false
+	}
+	defer workspace.glob_set_destroy(&test_glob_set)
+
+	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
+		root_dir          = cfg.project_root,
+		include           = cfg.workspace.include,
+		ignore            = cfg.workspace.ignore,
+		respect_gitignore = cfg.workspace.respect_gitignore,
+		follow_symlinks   = false,
+	}, allocator)
+	if walk_err != .None {
+		return working_dir, eff_targets, eff_setup_files, false
+	}
+	defer workspace.walk_result_destroy(&walk_res)
+
+	found_tests, ft_err := make([dynamic]string, 0, 16, allocator)
+	if ft_err != .None {
+		return working_dir, eff_targets, eff_setup_files, false
+	}
+	defer delete(found_tests)
+
+	for ent in walk_res.entries {
+		if _path_has_node_modules(ent.rel_path) {
+			continue
+		}
+		if !_is_node_runnable_test_ext(ent.rel_path) {
+			continue
+		}
+		if !workspace.glob_set_matches(&test_glob_set, ent.rel_path, false) {
+			continue
+		}
+		if owned, oerr := arena.alloc_string(node_arena, ent.rel_path); oerr == nil {
+			_, _ = append(&found_tests, owned)
+		}
+	}
+
+	// Check if there is a sole nested package root.
+	sole_pkg := ""
+	if pkgs, pok := workspace.discover_workspace_package_roots(
+		cfg.project_root,
+		cfg.workspace.include,
+		cfg.workspace.ignore,
+		cfg.workspace.respect_gitignore,
+		allocator,
+	); pok {
+		non_nm_count := 0
+		non_nm_sole := ""
+		for p in pkgs {
+			if !_path_has_node_modules(p) {
+				non_nm_count += 1
+				non_nm_sole = p
+			}
+		}
+		if non_nm_count == 1 && non_nm_sole != canon_root {
+			sole_pkg, _ = strings.clone(non_nm_sole, allocator)
+		}
+		for p in pkgs {
+			delete(p, allocator)
+		}
+		delete(pkgs, allocator)
+	}
+	defer if len(sole_pkg) > 0 {
+		delete(sole_pkg, allocator)
+	}
+
+	if len(found_tests) > 0 {
+		if len(sole_pkg) > 0 {
+			rebased_list, rerr := arena.alloc_slice(node_arena, string, len(found_tests))
+			if rerr == nil {
+				all_in_sole := true
+				for rel, i in found_tests {
+					if rb, rok := workspace.rebase_rel_path_to_pkg(cfg.project_root, sole_pkg, rel, allocator); rok {
+						defer delete(rb, allocator)
+						if owned, oerr := arena.alloc_string(node_arena, rb); oerr == nil {
+							rebased_list[i] = owned
+						} else {
+							all_in_sole = false
+							break
+						}
+					} else {
+						all_in_sole = false
+						break
+					}
+				}
+				if all_in_sole {
+					if owned_wd, werr := arena.alloc_string(node_arena, sole_pkg); werr == nil {
+						return owned_wd, rebased_list, rebase_setup_files_to_dir(cfg, sole_pkg, node_arena, allocator), false
+					}
+				}
+			}
+		}
+		if cloned, cerr := arena.alloc_slice_clone(node_arena, found_tests[:]); cerr == nil {
+			return cfg.project_root, cloned, cfg.test.setup_files, false
+		}
+	}
+
+	if len(sole_pkg) > 0 {
+		if owned_wd, werr := arena.alloc_string(node_arena, sole_pkg); werr == nil {
+			return owned_wd, nil, rebase_setup_files_to_dir(cfg, sole_pkg, node_arena, allocator), false
+		}
+	}
+
+	if len(cfg.workspace.include) > 0 {
+		return cfg.project_root, nil, cfg.test.setup_files, true
+	}
+	return working_dir, eff_targets, eff_setup_files, false
+}
+
+// =============================================================================
 // Native `node --test` and Custom Non-Vitest Runner Execution
 // =============================================================================
 
@@ -993,11 +2051,52 @@ _run_non_vitest_runner :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	node_scope_arena: arena.Arena
+	has_node_scope_arena := false
+	defer if has_node_scope_arena {
+		arena.destroy(&node_scope_arena)
+	}
+
+	eff_working_dir := cfg.project_root
+	eff_targets := targets
+	eff_setup_files := cfg.test.setup_files
+
+	if runner_kind == .Node {
+		if arena.init(&node_scope_arena, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 64 * mem.Kilobyte,
+			commit_size  = 16 * mem.Kilobyte,
+		}) == nil {
+			has_node_scope_arena = true
+			wd, tgts, sfs, empty_no_tests := _resolve_polyglot_node_scope(cfg, targets, &node_scope_arena, allocator)
+			if empty_no_tests {
+				res := test_core.Test_Run_Result{
+					status       = .No_Tests,
+					runner       = .Node,
+					exit_code    = 0,
+					report_valid = true,
+				}
+				if has_scope && scope_summary != nil {
+					res.scope = scope_summary^
+					res.has_scope = true
+				}
+				out_fmt := test_core.Output_Format.Jsonl if json_mode else test_core.Output_Format.Compact
+				test_core.format_run_result(io_ctx.stdout, &res, out_fmt)
+				return _exit_code_for_test_result(&res)
+			}
+			eff_working_dir = wd
+			eff_targets = tgts
+			eff_setup_files = sfs
+		}
+	}
+
 	spec, disc_err := test_core.discover_runner(
 		test_core.Run_Options{
-			project_root = cfg.project_root,
-			runner_kind  = runner_kind,
-			runner_cmd   = cfg.test.runner_cmd,
+			project_root  = cfg.project_root,
+			working_dir   = eff_working_dir if eff_working_dir != cfg.project_root else "",
+			boundary_root = cfg.project_root if eff_working_dir != cfg.project_root else "",
+			runner_kind   = runner_kind,
+			runner_cmd    = cfg.test.runner_cmd,
 		},
 		allocator,
 	)
@@ -1029,14 +2128,14 @@ _run_non_vitest_runner :: proc(
 	}
 	defer test_core.destroy_run_sandbox(&sb)
 
-	argv, a_err := make([dynamic]string, 0, len(spec.argv) + len(cfg.test.setup_files) * 2 + len(targets) + 8, allocator)
+	argv, a_err := make([dynamic]string, 0, len(spec.argv) + len(eff_setup_files) * 2 + len(eff_targets) + 8, allocator)
 	if a_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(argv)
 
-	owned_args, ot_err := make([dynamic]string, 0, len(targets) + len(cfg.test.setup_files) + 4, allocator)
+	owned_args, ot_err := make([dynamic]string, 0, len(eff_targets) + len(eff_setup_files) + 4, allocator)
 	if ot_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
@@ -1054,8 +2153,8 @@ _run_non_vitest_runner :: proc(
 			delete(node_opts_env, allocator)
 		}
 		want_transform := test_core.should_enable_node_transform_types(
-			targets,
-			cfg.test.setup_files,
+			eff_targets,
+			eff_setup_files,
 			node_opts_env if has_node_opts else "",
 		)
 		node_bin := spec.argv[0] if len(spec.argv) > 0 else "node"
@@ -1063,8 +2162,8 @@ _run_non_vitest_runner :: proc(
 		node_argv, nav_ok := test_core.build_node_test_args(
 			test_core.Node_Test_Arg_Options{
 				node_bin               = node_bin,
-				setup_files            = cfg.test.setup_files,
-				targets                = targets,
+				setup_files            = eff_setup_files,
+				targets                = eff_targets,
 				filter_pattern         = filter_pattern,
 				enable_transform_types = enable_transform,
 			},
@@ -1083,7 +2182,7 @@ _run_non_vitest_runner :: proc(
 		for a in spec.argv {
 			_, _ = append(&argv, a)
 		}
-		for t in targets {
+		for t in eff_targets {
 			if len(t) > 0 && t[0] == '-' {
 				prefixed, p_err := strings.concatenate({"./", t}, allocator)
 				if p_err != .None {
@@ -1116,7 +2215,7 @@ _run_non_vitest_runner :: proc(
 	proc_res := test_core.run_command_with_pgid_timeout(
 		test_core.Proc_Options{
 			argv          = argv[:],
-			working_dir   = cfg.project_root,
+			working_dir   = eff_working_dir,
 			env_overrides = extra_env[:],
 			stdout_path   = sb.stdout_log,
 			stderr_path   = sb.stderr_log,

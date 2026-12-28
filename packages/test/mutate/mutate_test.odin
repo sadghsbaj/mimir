@@ -3443,3 +3443,261 @@ test_mutate_fail_fast_on_node_runner :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(res.diagnostics[0].message, "'node'"), "message must name configured 'node' runner")
 	}
 }
+
+@(test)
+test_polyglot_root_mutate_discovery_type_filter_env_hash_and_rebase :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-mutate-polyglot-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	if tmp_err != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Polyglot root layout: NO root `src/`, NO root `package.json`, NO root `tsconfig.json`.
+	// Rust crate under `crates/`, JS/TS frontend under `apps/desktop/frontend/`.
+	crates_dir, _ := _join_path_alloc(tmp_dir, "crates/core/src", alloc)
+	defer delete(crates_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(crates_dir), nil)
+	rust_f, _ := _join_path_alloc(crates_dir, "lib.rs", alloc)
+	defer delete(rust_f, alloc)
+	testing.expect_value(t, os.write_entire_file(rust_f, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"), nil)
+
+	fe_dir, _ := _join_path_alloc(tmp_dir, "apps/desktop/frontend", alloc)
+	defer delete(fe_dir, alloc)
+	fe_src, _ := _join_path_alloc(fe_dir, "src", alloc)
+	defer delete(fe_src, alloc)
+	testing.expect_value(t, os.make_directory_all(fe_src), nil)
+
+	pkg_json_p, _ := _join_path_alloc(fe_dir, "package.json", alloc)
+	defer delete(pkg_json_p, alloc)
+	testing.expect_value(t, os.write_entire_file(pkg_json_p, `{"name":"desktop-frontend","type":"module"}` + "\n"), nil)
+
+	ts_root_p, _ := _join_path_alloc(fe_dir, "tsconfig.json", alloc)
+	defer delete(ts_root_p, alloc)
+	testing.expect_value(t, os.write_entire_file(ts_root_p, `{"files":[],"references":[{"path":"./tsconfig.app.json"}]}` + "\n"), nil)
+
+	ts_app_p, _ := _join_path_alloc(fe_dir, "tsconfig.app.json", alloc)
+	defer delete(ts_app_p, alloc)
+	testing.expect_value(t, os.write_entire_file(ts_app_p, `{
+	"compilerOptions": {
+		"strict": true,
+		"target": "ES2022",
+		"jsx": "preserve",
+		"paths": { "@/*": ["./src/*"] }
+	},
+	"include": ["src"]
+}` + "\n"), nil)
+
+	vitest_cfg_p, _ := _join_path_alloc(fe_dir, "vitest.config.ts", alloc)
+	defer delete(vitest_cfg_p, alloc)
+	testing.expect_value(t, os.write_entire_file(vitest_cfg_p, "export default { test: { environment: 'node' } };\n"), nil)
+
+	mimir_toml_p, _ := _join_path_alloc(tmp_dir, "mimir.toml", alloc)
+	defer delete(mimir_toml_p, alloc)
+	testing.expect_value(t, os.write_entire_file(mimir_toml_p, "[workspace]\ninclude = [\"apps/desktop/frontend/**\"]\nignore = [\"crates/**\"]\n"), nil)
+
+	types_p, _ := _join_path_alloc(fe_src, "types.ts", alloc)
+	defer delete(types_p, alloc)
+	testing.expect_value(t, os.write_entire_file(types_p, "export type Score = number;\n"), nil)
+
+	math_src :: "import type { Score } from \"@/types\";\n" +
+		"export function compute(a: Score, b: Score): number {\n" +
+		"  const m = new Map<string, number>();\n" +
+		"  m.set(\"sum\", a + b);\n" +
+		"  return m.get(\"sum\") ?? 0;\n" +
+		"}\n" +
+		"export function formatLabel(flag: boolean): string {\n" +
+		"  return flag ? \"ok\" : \"no\";\n" +
+		"}\n"
+	math_p, _ := _join_path_alloc(fe_src, "math.ts", alloc)
+	defer delete(math_p, alloc)
+	testing.expect_value(t, os.write_entire_file(math_p, math_src), nil)
+
+	tsx_src :: "export interface ButtonProps { count: number; disabled: boolean; }\n" +
+		"export function renderBadge(p: ButtonProps): number {\n" +
+		"  const next = p.count + 1;\n" +
+		"  return p.disabled ? 0 : next;\n" +
+		"}\n" +
+		"export function Button(p: ButtonProps) {\n" +
+		"  const active = !p.disabled;\n" +
+		"  return <button data-active={active}>{p.count + 1}</button>;\n" +
+		"}\n"
+	tsx_p, _ := _join_path_alloc(fe_src, "Button.tsx", alloc)
+	defer delete(tsx_p, alloc)
+	testing.expect_value(t, os.write_entire_file(tsx_p, tsx_src), nil)
+
+	test_p, _ := _join_path_alloc(fe_src, "math.test.ts", alloc)
+	defer delete(test_p, alloc)
+	testing.expect_value(t, os.write_entire_file(test_p, "export const t = 1;\n"), nil)
+
+	// 1. Default `[test.mutate].include` (`nil` or `["src/**"]`) auto-expands to `<pkg_rel>/src/**`
+	//    when `<root>/src` is absent, excludes tests & `crates/**`.
+	ws_inc := [1]string{"apps/desktop/frontend/**"}
+	ws_ign := [1]string{"crates/**"}
+	tgts, tok := discover_target_files(tmp_dir, nil, nil, nil, false, nil, alloc, "", ws_inc[:], ws_ign[:], true)
+	defer destroy_target_files(&tgts, alloc)
+	testing.expect(t, tok, "polyglot discover_target_files must succeed")
+	found_math := false
+	found_tsx := false
+	found_test := false
+	for tf in tgts {
+		if tf.rel_path == "apps/desktop/frontend/src/math.ts" {
+			found_math = true
+		}
+		if tf.rel_path == "apps/desktop/frontend/src/Button.tsx" {
+			found_tsx = true
+		}
+		if strings.contains(tf.rel_path, ".test.") {
+			found_test = true
+		}
+	}
+	testing.expect(t, found_math, "must discover apps/desktop/frontend/src/math.ts")
+	testing.expect(t, found_tsx, "must discover apps/desktop/frontend/src/Button.tsx")
+	testing.expect(t, !found_test, "must exclude test files")
+
+	// Default explicit `["src/**"]` intersected with narrower `[workspace].include` stays bounded!
+	def_inc := [1]string{"src/**"}
+	narrow_ws_inc := [1]string{"apps/desktop/frontend/src/math.ts"}
+	tgts_narrow, tok_n := discover_target_files(tmp_dir, nil, def_inc[:], nil, false, nil, alloc, "", narrow_ws_inc[:], ws_ign[:], true)
+	defer destroy_target_files(&tgts_narrow, alloc)
+	testing.expect(t, tok_n)
+	testing.expect_value(t, len(tgts_narrow), 1)
+	if len(tgts_narrow) == 1 {
+		testing.expect_value(t, tgts_narrow[0].rel_path, "apps/desktop/frontend/src/math.ts")
+	}
+
+	// Explicit non-default `[test.mutate].include` stays 100% literal!
+	explicit_inc := [1]string{"apps/desktop/frontend/src/Button.tsx"}
+	tgts_lit, tok_lit := discover_target_files(tmp_dir, nil, explicit_inc[:], nil, false, nil, alloc, "", ws_inc[:], ws_ign[:], true)
+	defer destroy_target_files(&tgts_lit, alloc)
+	testing.expect(t, tok_lit)
+	testing.expect_value(t, len(tgts_lit), 1)
+	if len(tgts_lit) == 1 {
+		testing.expect_value(t, tgts_lit[0].rel_path, "apps/desktop/frontend/src/Button.tsx")
+	}
+
+	// 2. Per-file owning `tsconfig.json` (solution-style -> `tsconfig.app.json`) + embedded libs
+	//    on BOTH TS (`@/*` alias + `Map`) and JSX/TSX (`Button.tsx`) without false `.Compile_Error`!
+	mut_arena: arena.Arena
+	testing.expect_value(t, arena.init(&mut_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}), nil)
+	defer arena.destroy(&mut_arena)
+
+	next_id: u32 = 1
+	math_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(math_muts)
+	testing.expect(t, collect_mutants_for_source(
+		&mut_arena,
+		"apps/desktop/frontend/src/math.ts",
+		math_p,
+		math_src,
+		.TS,
+		{.Arithmetic, .String},
+		&next_id,
+		&math_muts,
+		alloc,
+	))
+	testing.expect(t, len(math_muts) > 0, "expected mutants in math.ts")
+
+	tsx_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(tsx_muts)
+	testing.expect(t, collect_mutants_for_source(
+		&mut_arena,
+		"apps/desktop/frontend/src/Button.tsx",
+		tsx_p,
+		tsx_src,
+		.TSX,
+		{.Arithmetic, .Unary},
+		&next_id,
+		&tsx_muts,
+		alloc,
+	))
+	testing.expect(t, len(tsx_muts) > 0, "expected mutants in Button.tsx")
+
+	tf_ctx: Type_Filter_Context
+	testing.expect(t, type_filter_init(&tf_ctx, tmp_dir, alloc), "type_filter_init on polyglot root")
+	defer type_filter_destroy(&tf_ctx)
+
+	_ = type_filter_file_mutants(&tf_ctx, math_p, math_src, .TS, math_muts[:], alloc)
+	math_pending := 0
+	for m in math_muts {
+		if m.status == .Pending {
+			math_pending += 1
+		}
+	}
+	testing.expect(t, math_pending > 0, "valid math.ts mutants using Map + @/types must stay Pending (no false Compile_Error)")
+
+	_ = type_filter_file_mutants(&tf_ctx, tsx_p, tsx_src, .TSX, tsx_muts[:], alloc)
+	tsx_pending := 0
+	for m in tsx_muts {
+		if m.status == .Pending {
+			tsx_pending += 1
+		}
+	}
+	testing.expectf(t, tsx_pending == len(tsx_muts), "valid TSX mutants must not falsely become Compile_Error (pending=%d total=%d)", tsx_pending, len(tsx_muts))
+
+	// 3. Per-package `env_hash` hashes `apps/desktop/frontend/{package.json,vitest.config.ts,tsconfig*.json}` AND root `mimir.toml`!
+	h1 := compute_env_hash(tmp_dir, "vitest", alloc, pkg_root = fe_dir)
+	testing.expect_value(t, os.write_entire_file(vitest_cfg_p, "export default { test: { environment: 'happy-dom' } };\n"), nil)
+	h2 := compute_env_hash(tmp_dir, "vitest", alloc, pkg_root = fe_dir)
+	testing.expect(t, h2 != h1, "editing apps/desktop/frontend/vitest.config.ts must invalidate env_hash")
+
+	testing.expect_value(t, os.write_entire_file(pkg_json_p, `{"name":"desktop-frontend","version":"1.0.1","type":"module"}` + "\n"), nil)
+	h3 := compute_env_hash(tmp_dir, "vitest", alloc, pkg_root = fe_dir)
+	testing.expect(t, h3 != h2, "editing apps/desktop/frontend/package.json must invalidate env_hash")
+
+	testing.expect_value(t, os.write_entire_file(mimir_toml_p, "[workspace]\ninclude = [\"apps/desktop/frontend/**\"]\n# changed\n"), nil)
+	h4 := compute_env_hash(tmp_dir, "vitest", alloc, pkg_root = fe_dir)
+	testing.expect(t, h4 != h3, "editing root mimir.toml must invalidate env_hash")
+
+	// 4. Dry-run coverage normalization (pkg_root-relative & abs -> norm_root-relative) + rebasing back to pkg_root!
+	cov_p, _ := _join_path_alloc(tmp_dir, "polyglot-cov.ndjson", alloc)
+	defer delete(cov_p, alloc)
+	ndjson, nd_err := strings.concatenate({
+		`{"type":"test","file":"`, test_p, `","name":"abs","duration_ms":4,"ids":[1]}` + "\n",
+		`{"type":"test","file":"src/button.test.tsx","name":"rel","duration_ms":3,"ids":[2]}` + "\n",
+	}, alloc)
+	testing.expect_value(t, nd_err, mem.Allocator_Error.None)
+	defer delete(ndjson, alloc)
+	testing.expect_value(t, os.write_entire_file(cov_p, ndjson), nil)
+
+	cov, cok := parse_dry_run_coverage_dir(cov_p, tmp_dir, alloc, fe_dir)
+	defer dry_run_coverage_destroy(&cov)
+	testing.expect(t, cok)
+	testing.expect_value(t, len(cov.mutant_test_files[1]), 1)
+	if len(cov.mutant_test_files[1]) == 1 {
+		testing.expect_value(t, cov.mutant_test_files[1][0], "apps/desktop/frontend/src/math.test.ts")
+	}
+	testing.expect_value(t, len(cov.mutant_test_files[2]), 1)
+	if len(cov.mutant_test_files[2]) == 1 {
+		testing.expect_value(t, cov.mutant_test_files[2][0], "apps/desktop/frontend/src/button.test.tsx")
+	}
+
+	norm_cov_tests := [2]string{
+		"apps/desktop/frontend/src/math.test.ts",
+		"apps/desktop/frontend/src/button.test.tsx",
+	}
+	rebased := rebase_covering_tests_for_pkg(tmp_dir, fe_dir, norm_cov_tests[:], alloc)
+	defer {
+		for rt in rebased {
+			delete(rt, alloc)
+		}
+		delete(rebased, alloc)
+	}
+	testing.expect_value(t, len(rebased), 2)
+	if len(rebased) == 2 {
+		testing.expect_value(t, rebased[0], "src/math.test.ts")
+		testing.expect_value(t, rebased[1], "src/button.test.tsx")
+	}
+
+	// 5. `render_vitest_mutate_mjs` includes BOTH `pkg_root` (`projectRoot`) and `norm_root` (`workspaceRoot`) in `server.fs.allow`.
+	rendered_cfg, r_ok := render_vitest_mutate_mjs(fe_dir, "/sb/pkg-0/mutate-setup.mjs", "/sb/pkg-0/manifest.json", "", alloc, tmp_dir)
+	testing.expect(t, r_ok)
+	defer delete(rendered_cfg, alloc)
+	testing.expect(t, strings.contains(rendered_cfg, fe_dir), "vitest.mutate.mjs must embed pkg_root")
+	testing.expect(t, strings.contains(rendered_cfg, tmp_dir), "vitest.mutate.mjs must embed workspace_root")
+	testing.expect(t, strings.contains(rendered_cfg, "[projectRoot, workspaceRoot, path.dirname(setupFile), path.dirname(manifestPath)]"), "server.fs.allow must include both projectRoot and workspaceRoot")
+}

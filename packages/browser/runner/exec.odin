@@ -702,7 +702,10 @@ exec_expect_auto_retry :: proc(
 			}
 			last_detail = fmt.aprintf("negated assertion remained true for %q", target_desc, allocator = allocator)
 		}
-		if time.tick_now()._nsec >= deadline._nsec {
+		// Session console/network telemetry is append-only; non-negated Console_Clean/Network_Ok
+		// cannot transition back from dirty to clean, so fail fast instead of spinning until timeout.
+		fail_fast_monotonic := !st.negate && (st.expect_kind == .Console_Clean || st.expect_kind == .Network_Ok)
+		if fail_fast_monotonic || time.tick_now()._nsec >= deadline._nsec {
 			code := DIAG_X_EXPECT_FAILED
 			if st.expect_kind == .Console_Clean {
 				code = DIAG_X_CONSOLE_ERROR

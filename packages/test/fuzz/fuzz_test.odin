@@ -3082,3 +3082,97 @@ test_e2e_ts_strip_mode_exact_stack_line_and_enum_fallback :: proc(t: ^testing.T)
 		testing.expectf(t, strings.contains(f.stack, "enum-target.ts:8:"), "expected mapped TS line :8: in enum stack, got: %s", f.stack)
 	}
 }
+
+@(test)
+test_polyglot_root_fuzz_discovery_solution_tsconfig_and_worker_cwd :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("polyglot_fuzz", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	// 1. Ignored Rust tree `crates/` with a `.prop.ts` decoy AND an unreadable subdirectory to
+	//    prove `discover_fuzz_files` prunes `crates/` without ever walking inside it!
+	crate_prop := _write_file_in_dir(dir, "crates/core/should_not_run.prop.ts", "export function propBad() { throw new Error('must not be discovered'); }\n", alloc)
+	defer delete(crate_prop, alloc)
+
+	locked_dir, _ := os.join_path({dir, "crates", "locked"}, alloc)
+	defer delete(locked_dir, alloc)
+	_ = os.make_directory_all(locked_dir)
+	_ = os.chmod(locked_dir, os.perm(0o000))
+	defer _ = os.chmod(locked_dir, os.perm(0o700))
+
+	// 2. Polyglot frontend package with solution-style `tsconfig.json` -> `tsconfig.app.json`
+	//    defining `@/*` path alias + package-local marker file read via relative `process.cwd()`.
+	pkg_p := _write_file_in_dir(dir, "apps/desktop/frontend/package.json", `{"name":"frontend","type":"module"}` + "\n", alloc)
+	defer delete(pkg_p, alloc)
+	ts_root := _write_file_in_dir(dir, "apps/desktop/frontend/tsconfig.json", `{"files":[],"references":[{"path":"./tsconfig.app.json"}]}` + "\n", alloc)
+	defer delete(ts_root, alloc)
+	ts_app := _write_file_in_dir(dir, "apps/desktop/frontend/tsconfig.app.json", `{
+	"compilerOptions": {
+		"strict": true,
+		"paths": { "@/*": ["./src/*"] }
+	},
+	"include": ["src"]
+}` + "\n", alloc)
+	defer delete(ts_app, alloc)
+	marker_p := _write_file_in_dir(dir, "apps/desktop/frontend/cwd-marker.txt", "frontend-pkg-root", alloc)
+	defer delete(marker_p, alloc)
+	math_p := _write_file_in_dir(dir, "apps/desktop/frontend/src/math.ts", "export function addOne(n: number): number { return n + 1; }\n", alloc)
+	defer delete(math_p, alloc)
+	prop_p := _write_file_in_dir(dir, "apps/desktop/frontend/src/calc.prop.ts",
+		"import fs from \"node:fs\";\n" +
+		"import { addOne } from \"@/math\";\n" +
+		"const marker = fs.readFileSync(\"cwd-marker.txt\", \"utf8\").trim();\n" +
+		"export function propAddOne(n: number): void {\n" +
+		"  if (marker !== \"frontend-pkg-root\") throw new Error(\"wrong worker cwd: \" + process.cwd());\n" +
+		"  if (Number.isFinite(n) && addOne(n) !== n + 1) throw new Error(\"bad math\");\n" +
+		"}\n",
+		alloc,
+	)
+	defer delete(prop_p, alloc)
+
+	ws_inc := [1]string{"apps/desktop/frontend/**"}
+	ws_ign := [1]string{"crates/**"}
+	pats := [2]string{"**/*.fuzz.*", "**/*.prop.*"}
+
+	// Discovery honors workspace include/ignore and discovers ONLY frontend `calc.prop.ts`.
+	discovered, dok := discover_fuzz_files(dir, pats[:], alloc, "", ws_inc[:], ws_ign[:], true)
+	defer {
+		for f in discovered {
+			delete(f, alloc)
+		}
+		delete(discovered)
+	}
+	testing.expect(t, dok, "discover_fuzz_files must succeed with ignored unreadable crates/ dir")
+	testing.expect_value(t, len(discovered), 1)
+	if len(discovered) == 1 {
+		testing.expect(t, strings.has_suffix(discovered[0], "apps/desktop/frontend/src/calc.prop.ts"), "must discover frontend calc.prop.ts only")
+	}
+
+	// End-to-end `run_fuzz` with auto-discovery: resolves `@/math` via solution-style
+	// `tsconfig.json` -> `tsconfig.app.json` AND runs worker with `working_dir = apps/desktop/frontend/`.
+	rep, ok := run_fuzz(Fuzz_Options{
+		project_root                = dir,
+		workspace_include           = ws_inc[:],
+		workspace_ignore            = ws_ign[:],
+		workspace_respect_gitignore = true,
+		has_workspace_gitignore     = true,
+		runs                        = 25,
+		has_runs                    = true,
+		time_ms                     = 3000,
+		seed                        = 11,
+		has_seed                    = true,
+		allow_throws                = "none",
+		has_allow_throws            = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+	testing.expectf(t, ok && rep.passed, "polyglot fuzz run must pass (diags=%d findings=%d)", len(rep.diags.items), len(rep.findings))
+	testing.expect_value(t, len(rep.targets), 1)
+	if len(rep.targets) == 1 {
+		testing.expect_value(t, rep.targets[0].export_name, "propAddOne")
+		testing.expect(t, rep.targets[0].passed, "propAddOne must pass")
+		testing.expect(t, rep.targets[0].runs > 0, "propAddOne must execute runs")
+	}
+}

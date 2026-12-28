@@ -13,31 +13,35 @@ import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 import config "../../config"
+import workspace "../../workspace"
 
 DEFAULT_FUZZ_BATCH_SIZE :: 32
 
 @(private = "file")
 _Effective_Fuzz_Opts :: struct {
-	project_root:     string,
-	cache_dir:        string,
-	tsconfig_path:    string,
-	lib_dir:          string,
-	node_binary:      string,
-	patterns:         []string,
-	allow_throws:     string,
-	has_allow_throws: bool,
-	time_ms:          int,
-	has_time_ms:      bool,
-	runs:             int,
-	has_runs:         bool,
-	timeout_ms:       int,
-	seed:             u64,
-	has_seed:         bool,
-	stub_assets:      bool,
-	no_shrink:        bool,
-	regression:       bool,
-	repro_path:       string,
-	loader:           config.Test_Fuzz_Loader,
+	project_root:      string,
+	cache_dir:         string,
+	tsconfig_path:     string,
+	lib_dir:           string,
+	node_binary:       string,
+	patterns:          []string,
+	workspace_include: []string,
+	workspace_ignore:  []string,
+	respect_gitignore: bool,
+	allow_throws:      string,
+	has_allow_throws:  bool,
+	time_ms:           int,
+	has_time_ms:       bool,
+	runs:              int,
+	has_runs:          bool,
+	timeout_ms:        int,
+	seed:              u64,
+	has_seed:          bool,
+	stub_assets:       bool,
+	no_shrink:         bool,
+	regression:        bool,
+	repro_path:        string,
+	loader:            config.Test_Fuzz_Loader,
 }
 
 @(private = "file", require_results)
@@ -59,11 +63,14 @@ _resolve_effective_opts :: proc(opts: Fuzz_Options, allocator: mem.Allocator) ->
 	}
 
 	eff := _Effective_Fuzz_Opts{
-		tsconfig_path    = opts.tsconfig_path,
-		lib_dir          = opts.lib_dir,
-		node_binary      = opts.node_binary if len(opts.node_binary) > 0 else "node",
-		patterns         = base_cfg.patterns,
-		allow_throws     = opts.allow_throws if (opts.has_allow_throws || len(opts.allow_throws) > 0) else base_cfg.allow_throws,
+		tsconfig_path     = opts.tsconfig_path,
+		lib_dir           = opts.lib_dir,
+		node_binary       = opts.node_binary if len(opts.node_binary) > 0 else "node",
+		patterns          = base_cfg.patterns,
+		workspace_include = opts.workspace_include,
+		workspace_ignore  = opts.workspace_ignore,
+		respect_gitignore = opts.workspace_respect_gitignore if opts.has_workspace_gitignore else true,
+		allow_throws      = opts.allow_throws if (opts.has_allow_throws || len(opts.allow_throws) > 0) else base_cfg.allow_throws,
 		has_allow_throws = opts.has_allow_throws,
 		time_ms          = opts.time_ms if (opts.has_time_ms || opts.time_ms > 0) else base_cfg.default_time_ms,
 		has_time_ms      = opts.has_time_ms,
@@ -255,6 +262,17 @@ run_fuzz :: proc(
 		delete(raw_targets)
 	}
 
+	rel_cache_dir := ""
+	if len(eff.cache_dir) > 0 && len(eff.project_root) > 0 {
+		pr := eff.project_root
+		for len(pr) > 1 && pr[len(pr) - 1] == '/' {
+			pr = pr[:len(pr) - 1]
+		}
+		if len(eff.cache_dir) > len(pr) + 1 && strings.has_prefix(eff.cache_dir, pr) && eff.cache_dir[len(pr)] == '/' {
+			rel_cache_dir = eff.cache_dir[len(pr) + 1:]
+		}
+	}
+
 	if len(opts.targets) > 0 {
 		for raw_arg in opts.targets {
 			rt, rtok := parse_target_arg(raw_arg, eff.project_root, allocator)
@@ -267,7 +285,16 @@ run_fuzz :: proc(
 				return report, false
 			}
 			if rt.mode == .Property_File && os.is_directory(rt.file_path) {
-				discovered, _ := discover_fuzz_files(rt.file_path, eff.patterns, allocator)
+				discovered, _ := discover_fuzz_files(
+					rt.file_path,
+					eff.patterns,
+					allocator,
+					rel_cache_dir,
+					nil,
+					eff.workspace_ignore,
+					eff.respect_gitignore,
+					eff.project_root,
+				)
 				delete(rt.file_path, allocator)
 				delete(rt.export_name, allocator)
 				for df in discovered {
@@ -279,7 +306,15 @@ run_fuzz :: proc(
 			}
 		}
 	} else {
-		discovered, _ := discover_fuzz_files(eff.project_root, eff.patterns, allocator)
+		discovered, _ := discover_fuzz_files(
+			eff.project_root,
+			eff.patterns,
+			allocator,
+			rel_cache_dir,
+			eff.workspace_include,
+			eff.workspace_ignore,
+			eff.respect_gitignore,
+		)
 		for df in discovered {
 			_, _ = append(&raw_targets, Raw_Target{file_path = df, mode = .Property_File})
 		}
@@ -392,7 +427,20 @@ _spawn_and_init_worker :: proc(
 	diags: ^diag.Diag_Bag,
 	allocator: mem.Allocator,
 ) -> bool {
-	if !worker_spawn(w, eff.node_binary, worker_script_path, allocator) {
+	// Spawn the Node worker in the target's owning JS package root (fallback `project_root`).
+	worker_cwd := eff.project_root
+	owns_worker_cwd := false
+	if len(spec.file_path) > 0 && len(eff.project_root) > 0 {
+		if pkg_root, found := workspace.discover_owning_package_root(spec.file_path, eff.project_root, allocator); found {
+			worker_cwd = pkg_root
+			owns_worker_cwd = true
+		}
+	}
+	defer if owns_worker_cwd {
+		delete(worker_cwd, allocator)
+	}
+
+	if !worker_spawn(w, eff.node_binary, worker_script_path, allocator, worker_cwd) {
 		push_fuzz_diag(diags, DIAG_X_FUZZ_NODE_UNSUPPORTED, .Error, "failed to spawn Node.js fuzz worker process")
 		return false
 	}

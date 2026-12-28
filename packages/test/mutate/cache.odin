@@ -320,9 +320,10 @@ is_cacheable_status :: proc "contextless" (status: Mutant_Status) -> bool {
 }
 
 // Computes a deterministic `env_hash` covering mutation schema version, runner identity,
-// Node executable fingerprint, installed Vitest package version, all 12 Vite/Vitest config
-// variants + explicit config_path, `mimir.toml` (and explicit mimir_config_path),
-// `tsconfig.json`, `package.json`, and timeout parameters.
+// Node executable fingerprint, installed Vitest package version (resolved from `pkg_root`),
+// all 12 Vite/Vitest config variants + explicit config_path, `<project_root>/mimir.toml`
+// (and explicit mimir_config_path), `<pkg_root>/tsconfig*.json`, `<pkg_root>/package.json`,
+// and timeout parameters.
 @(require_results)
 compute_env_hash :: proc(
 	project_root: string,
@@ -332,6 +333,7 @@ compute_env_hash :: proc(
 	timeout_ms: int = 0,
 	timeout_factor: int = 0,
 	mimir_config_path: string = "",
+	pkg_root: string = "",
 ) -> u64 {
 	b: strings.Builder
 	strings.builder_init_len_cap(&b, 0, 1024, alloc)
@@ -339,8 +341,11 @@ compute_env_hash :: proc(
 
 	fmt.sbprintf(&b, "mimir-mutate-v1\x00%s\x00t=%d\x00f=%d\n", runner_identity, timeout_ms, timeout_factor)
 
+	eff_proj := _strip_trailing_slashes(project_root)
+	eff_pkg := _strip_trailing_slashes(pkg_root) if len(pkg_root) > 0 else eff_proj
+
 	// P1-3: Fingerprint active Node binary (path + size + mtime_ns) without spawning a subprocess.
-	if node_bin, has_node := _resolve_node_executable(project_root, alloc); has_node {
+	if node_bin, has_node := _resolve_node_executable(eff_pkg, alloc); has_node {
 		_ = strings.write_string(&b, "node=")
 		_ = strings.write_string(&b, node_bin)
 		if fi, st_err := os.stat(node_bin, alloc); st_err == nil {
@@ -369,12 +374,32 @@ compute_env_hash :: proc(
 		hash_file_into(&b, "mimir_cfg", mimir_config_path, alloc)
 	}
 
-	if len(project_root) > 0 {
-		// All 12 Vite/Vitest config variants + mimir.toml + package.json + tsconfig.json.
-		config_files := [15]string{
-			"mimir.toml",
+	// Always hash workspace root `mimir.toml` (and root `package.json`/`tsconfig.json` when `pkg_root != project_root`).
+	if len(eff_proj) > 0 {
+		if full, ok := _join_path_alloc(eff_proj, "mimir.toml", alloc); ok {
+			hash_file_into(&b, "mimir.toml", full, alloc)
+			delete(full, alloc)
+		}
+		if len(eff_pkg) > 0 && eff_pkg != eff_proj {
+			root_files := [2]string{"package.json", "tsconfig.json"}
+			for rf in root_files {
+				if full, ok := _join_path_alloc(eff_proj, rf, alloc); ok {
+					lbl := fmt.aprintf("root:%s", rf, allocator = alloc)
+					hash_file_into(&b, lbl, full, alloc)
+					delete(lbl, alloc)
+					delete(full, alloc)
+				}
+			}
+		}
+	}
+
+	if len(eff_pkg) > 0 {
+		// All 12 Vite/Vitest config variants + package.json + tsconfig*.json from `pkg_root`.
+		config_files := [16]string{
 			"package.json",
 			"tsconfig.json",
+			"tsconfig.app.json",
+			"tsconfig.node.json",
 			"vitest.config.ts",
 			"vitest.config.mts",
 			"vitest.config.cts",
@@ -389,14 +414,15 @@ compute_env_hash :: proc(
 			"vite.config.cjs",
 		}
 		for cf in config_files {
-			if full, ok := _join_path_alloc(project_root, cf, alloc); ok {
+			if full, ok := _join_path_alloc(eff_pkg, cf, alloc); ok {
 				hash_file_into(&b, cf, full, alloc)
 				delete(full, alloc)
 			}
 		}
 
-		// Walk up for installed `node_modules/vitest/package.json`.
-		if cur, cerr := strings.clone(_strip_trailing_slashes(project_root), alloc); cerr == .None {
+		// Walk up from `pkg_root` (bounded by `project_root` when distinct) for `node_modules/vitest/package.json`.
+		bound_root := eff_proj if (len(eff_proj) > 0 && eff_pkg != eff_proj && _cache_is_within_or_eq(eff_pkg, eff_proj)) else ""
+		if cur, cerr := strings.clone(eff_pkg, alloc); cerr == .None {
 			defer delete(cur, alloc)
 			for _ in 0 ..< 16 {
 				if vpkg, vok := _join_path_alloc(cur, "node_modules/vitest/package.json", alloc); vok {
@@ -406,6 +432,9 @@ compute_env_hash :: proc(
 						break
 					}
 					delete(vpkg, alloc)
+				}
+				if len(bound_root) > 0 && cur == bound_root {
+					break
 				}
 				// Step to parent directory.
 				slash := strings.last_index_byte(cur, '/')

@@ -942,3 +942,182 @@ exit 1
 	testing.expect(t, strings.contains(compact_out, "stderr: boom on stderr\n"), "compact output must contain clean stderr line")
 	testing.expect(t, strings.contains(compact_out, "stdout: info on stdout\n"), "compact output must contain clean stdout line")
 }
+
+@(test)
+test_polyglot_working_dir_and_boundary_root_confinement :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+
+	outer, ok := _make_temp_test_dir("mimir-tcore-polyglot", alloc)
+	testing.expect(t, ok, "create outer dir")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(outer)
+		delete(outer, alloc)
+	}
+
+	// Plant an ancestor package.json + vitest bin + @vitest/coverage-v8 ABOVE the Mimir workspace root.
+	outer_pkg, _ := _join_path_alloc(outer, "package.json", alloc)
+	defer delete(outer_pkg, alloc)
+	_ = os.write_entire_file(outer_pkg, `{"devDependencies":{"vitest":"^3.0.0"}}`)
+
+	outer_bin_dir, _ := _join_path_alloc(outer, "node_modules/.bin", alloc)
+	defer delete(outer_bin_dir, alloc)
+	_ = os.make_directory_all(outer_bin_dir)
+	outer_vitest, _ := _join_path_alloc(outer_bin_dir, "vitest", alloc)
+	defer delete(outer_vitest, alloc)
+	_ = os.write_entire_file(outer_vitest, "#!/bin/sh\nexit 0\n")
+	_ = os.chmod(outer_vitest, os.perm(0o755))
+
+	outer_cov_dir, _ := _join_path_alloc(outer, "node_modules/@vitest/coverage-v8", alloc)
+	defer delete(outer_cov_dir, alloc)
+	_ = os.make_directory_all(outer_cov_dir)
+	outer_cov_pkg, _ := _join_path_alloc(outer_cov_dir, "package.json", alloc)
+	defer delete(outer_cov_pkg, alloc)
+	_ = os.write_entire_file(outer_cov_pkg, `{"name":"@vitest/coverage-v8"}`)
+
+	// Polyglot workspace root `outer/repo` with nested frontend `apps/desktop/frontend` (NO vitest yet).
+	repo_root, _ := _join_path_alloc(outer, "repo", alloc)
+	defer delete(repo_root, alloc)
+	fe_root, _ := _join_path_alloc(repo_root, "apps/desktop/frontend", alloc)
+	defer delete(fe_root, alloc)
+	_ = os.make_directory_all(fe_root)
+	fe_pkg, _ := _join_path_alloc(fe_root, "package.json", alloc)
+	defer delete(fe_pkg, alloc)
+	_ = os.write_entire_file(fe_pkg, `{"name":"desktop-fe"}`)
+
+	// Sibling prefix collision dir `outer/repo-evil` must NOT satisfy boundary containment for `outer/repo`.
+	evil_root, _ := _join_path_alloc(outer, "repo-evil", alloc)
+	defer delete(evil_root, alloc)
+	_ = os.make_directory_all(evil_root)
+
+	// 1. S1 Security Fix: In polyglot mode (`working_dir != ""`), upward walk MUST stop strictly at `repo_root`!
+	_, miss_err := discover_runner(Run_Options{
+		project_root = repo_root,
+		working_dir  = fe_root,
+	}, alloc)
+	testing.expect_value(t, miss_err, Discovery_Error.Runner_Not_Found)
+
+	testing.expect_value(t, detect_installed_coverage_provider(fe_root, alloc, repo_root), Coverage_Provider_Kind.None)
+	testing.expect(t, !is_coverage_provider_installed(fe_root, .Vitest_V8, alloc, repo_root), "coverage provider lookup must not escape boundary_root")
+	testing.expect(t, !pkg_has_vitest_within_boundary(fe_root, repo_root, alloc), "pkg_has_vitest_within_boundary must not escape boundary_root")
+
+	// Sibling prefix collision rejected as escaping boundary_root.
+	_, esc_err := discover_runner(Run_Options{
+		project_root = repo_root,
+		working_dir  = evil_root,
+	}, alloc)
+	testing.expect_value(t, esc_err, Discovery_Error.Invalid_Root)
+
+	// Classic mode (`working_dir == ""` and `boundary_root == ""`) still walks upward cleanly (core_test.odin:235 compat).
+	classic_spec, classic_err := discover_runner(Run_Options{project_root = fe_root}, alloc)
+	defer runner_spec_destroy(&classic_spec)
+	testing.expect_value(t, classic_err, Discovery_Error.None)
+	testing.expect(t, strings.contains(classic_spec.vitest_bin_path, outer), "classic unbounded walk finds hoisted outer vitest")
+
+	// 2. Install Vitest shim inside `apps/desktop/frontend/node_modules/.bin/vitest`.
+	fe_bin_dir, _ := _join_path_alloc(fe_root, "node_modules/.bin", alloc)
+	defer delete(fe_bin_dir, alloc)
+	_ = os.make_directory_all(fe_bin_dir)
+	fe_vitest, _ := _join_path_alloc(fe_bin_dir, "vitest", alloc)
+	defer delete(fe_vitest, alloc)
+
+	shim := `#!/bin/sh
+OUT=""
+TGT=""
+for arg in "$@"; do
+  case "$arg" in
+    --outputFile=*) OUT="${arg#--outputFile=}" ;;
+    -*) ;;
+    run) ;;
+    *) TGT="$arg" ;;
+  esac
+done
+CWD="$(pwd)"
+printf '%s|%s\n' "$CWD" "$TGT" > "$CWD/shim-invoked.txt"
+cat > "$OUT" <<EOF
+{
+  "numTotalTestSuites": 1,
+  "numPassedTestSuites": 0,
+  "numFailedTestSuites": 1,
+  "numTotalTests": 1,
+  "numPassedTests": 0,
+  "numFailedTests": 1,
+  "numPendingTests": 0,
+  "numTodoTests": 0,
+  "success": false,
+  "testResults": [{
+    "name": "$CWD/src/a.test.ts",
+    "status": "failed",
+    "assertionResults": [{
+      "ancestorTitles": ["calc"],
+      "title": "adds",
+      "status": "failed",
+      "location": {"line": 9, "column": 3},
+      "failureMessages": ["AssertionError: expected 4 to equal 5\n    at $CWD/src/a.test.ts:9:3"]
+    }]
+  }]
+}
+EOF
+exit 1
+`
+	_ = os.write_entire_file(fe_vitest, shim)
+	_ = os.chmod(fe_vitest, os.perm(0o755))
+
+	// 3. `discover_runner` resolves `working_dir = fe_root` while keeping `project_root = repo_root`.
+	poly_spec, poly_err := discover_runner(Run_Options{
+		project_root  = repo_root,
+		working_dir   = fe_root,
+		boundary_root = repo_root,
+	}, alloc)
+	defer runner_spec_destroy(&poly_spec)
+	testing.expect_value(t, poly_err, Discovery_Error.None)
+	testing.expect(t, strings.has_suffix(poly_spec.working_dir, "apps/desktop/frontend"), "spec.working_dir is frontend")
+	testing.expect(t, strings.has_suffix(poly_spec.project_root, "/repo"), "spec.project_root stays workspace root")
+	testing.expect(t, strings.contains(poly_spec.vitest_bin_path, "apps/desktop/frontend/node_modules/.bin/vitest"), "discovered local frontend vitest")
+
+	// 4. `create_run_sandbox` with `cache_dir = repo_root/.mimir/cache` & `project_root = repo_root` succeeds!
+	cache_dir, _ := _join_path_alloc(repo_root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	sb, sb_ok := create_run_sandbox(cache_dir, repo_root, alloc)
+	testing.expect(t, sb_ok, "create_run_sandbox succeeds with repo_root and repo_root/.mimir/cache")
+	destroy_run_sandbox(&sb)
+
+	// 5. `run_vitest` spawns inside `fe_root` with rebased target `src/a.test.ts` AND relativizes
+	//    failure file + stack frames against `repo_root` (`apps/desktop/frontend/src/a.test.ts`)!
+	targets := [1]string{"src/a.test.ts"}
+	res := run_vitest(Run_Options{
+		project_root  = repo_root,
+		working_dir   = fe_root,
+		boundary_root = repo_root,
+		cache_dir     = cache_dir,
+		targets       = targets[:],
+		timeout_ms    = 5000,
+	}, alloc)
+	defer test_run_result_destroy(&res)
+
+	testing.expect_value(t, res.status, Test_Status.Fail)
+	testing.expect_value(t, res.failed, 1)
+	testing.expect_value(t, len(res.failures), 1)
+	if len(res.failures) == 1 {
+		testing.expect_value(t, res.failures[0].file, "apps/desktop/frontend/src/a.test.ts")
+		testing.expect_value(t, len(res.failures[0].frames), 1)
+		if len(res.failures[0].frames) == 1 {
+			testing.expect_value(t, res.failures[0].frames[0].file, "apps/desktop/frontend/src/a.test.ts")
+		}
+	}
+
+	inv_path, _ := _join_path_alloc(fe_root, "shim-invoked.txt", alloc)
+	defer delete(inv_path, alloc)
+	inv_bytes, rerr := os.read_entire_file(inv_path, alloc)
+	testing.expect(t, rerr == nil, "shim ran in fe_root")
+	if rerr == nil {
+		defer delete(inv_bytes, alloc)
+		inv_str := strings.trim_space(string(inv_bytes))
+		testing.expect(t, strings.contains(inv_str, "apps/desktop/frontend|src/a.test.ts"), "shim cwd=fe_root and target=src/a.test.ts")
+	}
+}

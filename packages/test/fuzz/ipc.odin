@@ -284,12 +284,14 @@ remove_temp_worker_file :: proc(path: string) {
 }
 
 // Spawn `node --disable-warning=ExperimentalWarning <worker_script_path>` with dedicated FD 3/4 IPC.
+// When `working_dir` is non-empty, changes the child process working directory before execvp.
 @(require_results)
 worker_spawn :: proc(
 	w: ^Worker_Process,
 	node_binary: string,
 	worker_script_path: string,
 	allocator: mem.Allocator,
+	working_dir: string = "",
 ) -> bool {
 	if w == nil || len(worker_script_path) == 0 {
 		return false
@@ -373,6 +375,26 @@ worker_spawn :: proc(
 	}
 	defer delete(c_script, allocator)
 
+	c_cwd: cstring = nil
+	if len(working_dir) > 0 {
+		cwd_s, cwd_err := strings.clone_to_cstring(working_dir, allocator)
+		if cwd_err != .None {
+			_close_fd(&cmd_pipe[0]); _close_fd(&cmd_pipe[1])
+			_close_fd(&rep_pipe[0]); _close_fd(&rep_pipe[1])
+			_close_fd(&out_pipe[0]); _close_fd(&out_pipe[1])
+			_close_fd(&err_pipe[0]); _close_fd(&err_pipe[1])
+			delete(w.stdout_tail)
+			delete(w.stderr_tail)
+			w.stdout_tail = nil
+			w.stderr_tail = nil
+			return false
+		}
+		c_cwd = cwd_s
+	}
+	defer if c_cwd != nil {
+		delete(c_cwd, allocator)
+	}
+
 	c_flag: cstring = "--disable-warning=ExperimentalWarning"
 	c_sm_flag: cstring = "--enable-source-maps"
 	argv := [5]cstring{c_bin, c_flag, c_sm_flag, c_script, nil}
@@ -399,6 +421,12 @@ worker_spawn :: proc(
 			posix._exit(127)
 		}
 		_reset_sigpipe_default_child()
+
+		if c_cwd != nil {
+			if posix.chdir(c_cwd) != .OK {
+				posix._exit(126)
+			}
+		}
 
 		// Close parent pipe ends.
 		_ = posix.close(cmd_pipe[1])

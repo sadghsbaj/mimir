@@ -322,6 +322,367 @@ compute_coverage_totals :: proc "contextless" (files: []File_Coverage) -> Covera
 	return t
 }
 
+// Merges multiple arena-owned `Coverage_Report`s (e.g. from multi-package polyglot runs)
+// into a single `Coverage_Report` rooted at `project_root`, combining duplicate `rel_path`
+// entries, sorting lowest `line_pct` first, and recomputing totals.
+@(require_results)
+merge_coverage_reports :: proc(
+	reports: []Coverage_Report,
+	project_root: string,
+	provider: Provider_Kind,
+	alloc: mem.Allocator,
+) -> (
+	merged: Coverage_Report,
+	err: Coverage_Error,
+) {
+	if !_coverage_report_init_arena(&merged, alloc) {
+		return {}, .OOM
+	}
+	merged.provider = provider
+	if merged.provider == .Unknown {
+		for r in reports {
+			if r.provider != .Unknown {
+				merged.provider = r.provider
+				break
+			}
+		}
+	}
+
+	canon_root, cr_ok := _canonicalize_path_alloc(project_root, alloc)
+	defer if cr_ok && len(canon_root) > 0 {
+		delete(canon_root, alloc)
+	}
+	if len(project_root) > 0 {
+		pr, perr := arena.alloc_string(merged._arena, canon_root if (cr_ok && len(canon_root) > 0) else project_root)
+		if perr != nil {
+			coverage_report_destroy(&merged)
+			return {}, .OOM
+		}
+		merged.project_root = pr
+	}
+
+	total_in := 0
+	for r in reports {
+		total_in += len(r.files)
+	}
+	if total_in == 0 {
+		return merged, .None
+	}
+
+	// Group input files by `rel_path` while preserving deterministic insertion order.
+	path_to_idx, pm_err := make(map[string]int, max(16, total_in), alloc)
+	if pm_err != .None {
+		coverage_report_destroy(&merged)
+		return {}, .OOM
+	}
+	defer delete(path_to_idx)
+
+	groups, g_err := make([dynamic][dynamic]File_Coverage, 0, total_in, alloc)
+	if g_err != .None {
+		coverage_report_destroy(&merged)
+		return {}, .OOM
+	}
+	defer {
+		for g in groups {
+			delete(g)
+		}
+		delete(groups)
+	}
+
+	for r in reports {
+		for fc in r.files {
+			if idx, exists := path_to_idx[fc.rel_path]; exists {
+				if _, aerr := append(&groups[idx], fc); aerr != .None {
+					coverage_report_destroy(&merged)
+					return {}, .OOM
+				}
+			} else {
+				new_grp, ng_err := make([dynamic]File_Coverage, 0, 2, alloc)
+				if ng_err != .None {
+					coverage_report_destroy(&merged)
+					return {}, .OOM
+				}
+				if _, aerr := append(&new_grp, fc); aerr != .None {
+					delete(new_grp)
+					coverage_report_destroy(&merged)
+					return {}, .OOM
+				}
+				idx_new := len(groups)
+				if _, aerr := append(&groups, new_grp); aerr != .None {
+					delete(new_grp)
+					coverage_report_destroy(&merged)
+					return {}, .OOM
+				}
+				path_to_idx[fc.rel_path] = idx_new
+			}
+		}
+	}
+
+	out_files, of_err := arena.alloc_slice(merged._arena, File_Coverage, len(groups))
+	if of_err != nil {
+		coverage_report_destroy(&merged)
+		return {}, .OOM
+	}
+
+	for g, gi in groups {
+		fc, ok := _merge_file_coverage_group(merged._arena, g[:], alloc)
+		if !ok {
+			coverage_report_destroy(&merged)
+			return {}, .OOM
+		}
+		out_files[gi] = fc
+	}
+
+	sort_coverage_files(out_files)
+	merged.files = out_files
+	merged.totals = compute_coverage_totals(merged.files)
+	return merged, .None
+}
+
+@(private = "file", require_results)
+_clone_file_coverage_arena :: proc(a: ^arena.Arena, src: File_Coverage) -> (dst: File_Coverage, ok: bool) {
+	dst = src
+	rp, e1 := arena.alloc_string(a, src.rel_path)
+	if e1 != nil {
+		return {}, false
+	}
+	dst.rel_path = rp
+
+	if len(src.covered_lines) > 0 {
+		cl, e2 := arena.alloc_slice_clone(a, src.covered_lines)
+		if e2 != nil {
+			return {}, false
+		}
+		dst.covered_lines = cl
+	} else {
+		dst.covered_lines = nil
+	}
+
+	if len(src.uncovered_lines) > 0 {
+		ul, e3 := arena.alloc_slice_clone(a, src.uncovered_lines)
+		if e3 != nil {
+			return {}, false
+		}
+		dst.uncovered_lines = ul
+	} else {
+		dst.uncovered_lines = nil
+	}
+
+	if len(src.uncovered_funcs) > 0 {
+		uf, e4 := arena.alloc_slice(a, Uncovered_Function, len(src.uncovered_funcs))
+		if e4 != nil {
+			return {}, false
+		}
+		for fn, i in src.uncovered_funcs {
+			nm, en := arena.alloc_string(a, fn.name)
+			if en != nil {
+				return {}, false
+			}
+			uf[i] = Uncovered_Function{name = nm, line = fn.line, end_line = fn.end_line}
+		}
+		dst.uncovered_funcs = uf
+	} else {
+		dst.uncovered_funcs = nil
+	}
+
+	if len(src.uncovered_exports) > 0 {
+		ue, e5 := arena.alloc_slice(a, Uncovered_Export, len(src.uncovered_exports))
+		if e5 != nil {
+			return {}, false
+		}
+		for ex, i in src.uncovered_exports {
+			qn, eq := arena.alloc_string(a, ex.qualname)
+			kd, ek := arena.alloc_string(a, ex.kind)
+			if eq != nil || ek != nil {
+				return {}, false
+			}
+			ue[i] = Uncovered_Export{qualname = qn, kind = kd, start_line = ex.start_line, end_line = ex.end_line}
+		}
+		dst.uncovered_exports = ue
+	} else {
+		dst.uncovered_exports = nil
+	}
+
+	return dst, true
+}
+
+@(private = "file", require_results)
+_merge_file_coverage_group :: proc(
+	a: ^arena.Arena,
+	group: []File_Coverage,
+	alloc: mem.Allocator,
+) -> (
+	out: File_Coverage,
+	ok: bool,
+) {
+	if len(group) == 0 {
+		return {}, false
+	}
+	if len(group) == 1 {
+		return _clone_file_coverage_arena(a, group[0])
+	}
+
+	rp, e1 := arena.alloc_string(a, group[0].rel_path)
+	if e1 != nil {
+		return {}, false
+	}
+	out.rel_path = rp
+
+	cov_set, ce := make(map[u32]struct{}, 64, alloc)
+	if ce != .None {
+		return {}, false
+	}
+	defer delete(cov_set)
+
+	uncov_set, ue := make(map[u32]struct{}, 64, alloc)
+	if ue != .None {
+		return {}, false
+	}
+	defer delete(uncov_set)
+
+	has_line_ranges := false
+	max_lines_total: u32 = 0
+	max_lines_hit: u32 = 0
+	max_stmts_total: u32 = 0
+	max_stmts_hit: u32 = 0
+	max_branches_total: u32 = 0
+	max_branches_hit: u32 = 0
+	max_funcs_total: u32 = 0
+	max_funcs_hit: u32 = 0
+
+	for fc in group {
+		if len(fc.covered_lines) > 0 || len(fc.uncovered_lines) > 0 {
+			has_line_ranges = true
+		}
+		for r in fc.covered_lines {
+			for ln := r.start; ln <= r.end; ln += 1 {
+				cov_set[ln] = {}
+			}
+		}
+		for r in fc.uncovered_lines {
+			for ln := r.start; ln <= r.end; ln += 1 {
+				uncov_set[ln] = {}
+			}
+		}
+		if fc.lines_total > max_lines_total {
+			max_lines_total = fc.lines_total
+		}
+		if fc.lines_hit > max_lines_hit {
+			max_lines_hit = fc.lines_hit
+		}
+		if fc.stmts_total > max_stmts_total {
+			max_stmts_total = fc.stmts_total
+		}
+		if fc.stmts_hit > max_stmts_hit {
+			max_stmts_hit = fc.stmts_hit
+		}
+		if fc.branches_total > max_branches_total {
+			max_branches_total = fc.branches_total
+		}
+		if fc.branches_hit > max_branches_hit {
+			max_branches_hit = fc.branches_hit
+		}
+		if fc.funcs_total > max_funcs_total {
+			max_funcs_total = fc.funcs_total
+		}
+		if fc.funcs_hit > max_funcs_hit {
+			max_funcs_hit = fc.funcs_hit
+		}
+	}
+
+	if has_line_ranges {
+		cov_list, cle := make([dynamic]u32, 0, len(cov_set), alloc)
+		if cle != .None {
+			return {}, false
+		}
+		defer delete(cov_list)
+		for ln in cov_set {
+			_, _ = append(&cov_list, ln)
+		}
+
+		uncov_list, ule := make([dynamic]u32, 0, len(uncov_set), alloc)
+		if ule != .None {
+			return {}, false
+		}
+		defer delete(uncov_list)
+		for ln in uncov_set {
+			if ln not_in cov_set {
+				_, _ = append(&uncov_list, ln)
+			}
+		}
+
+		out.covered_lines = coalesce_line_ranges(cov_list[:], a)
+		out.uncovered_lines = coalesce_line_ranges(uncov_list[:], a)
+		out.lines_hit = u32(len(cov_list))
+		out.lines_total = u32(len(cov_list) + len(uncov_list))
+	} else {
+		out.lines_total = max_lines_total
+		out.lines_hit = min(max_lines_hit, max_lines_total)
+	}
+
+	// Keep an uncovered function only if it remained uncovered in EVERY report entry for this file.
+	if len(group[0].uncovered_funcs) > 0 {
+		kept_fns, kfe := make([dynamic]Uncovered_Function, 0, len(group[0].uncovered_funcs), alloc)
+		if kfe != .None {
+			return {}, false
+		}
+		defer delete(kept_fns)
+
+		for cand in group[0].uncovered_funcs {
+			in_all := true
+			for other in group[1:] {
+				found := false
+				for ofn in other.uncovered_funcs {
+					if ofn.line == cand.line && ofn.name == cand.name {
+						found = true
+						break
+					}
+				}
+				if !found {
+					in_all = false
+					break
+				}
+			}
+			if in_all {
+				nm, en := arena.alloc_string(a, cand.name)
+				if en != nil {
+					return {}, false
+				}
+				_, _ = append(&kept_fns, Uncovered_Function{
+					name     = nm,
+					line     = cand.line,
+					end_line = cand.end_line,
+				})
+			}
+		}
+		if len(kept_fns) > 0 {
+			cloned_fns, cfe := arena.alloc_slice_clone(a, kept_fns[:])
+			if cfe != nil {
+				return {}, false
+			}
+			out.uncovered_funcs = cloned_fns
+		}
+	}
+
+	out.stmts_total = max_stmts_total
+	out.stmts_hit = min(max_stmts_hit, max_stmts_total)
+	out.branches_total = max_branches_total
+	out.branches_hit = min(max_branches_hit, max_branches_total)
+	out.funcs_total = max_funcs_total
+	if max_funcs_total >= u32(len(out.uncovered_funcs)) {
+		out.funcs_hit = max(max_funcs_hit, max_funcs_total - u32(len(out.uncovered_funcs)))
+		out.funcs_hit = min(out.funcs_hit, max_funcs_total)
+	} else {
+		out.funcs_hit = min(max_funcs_hit, max_funcs_total)
+	}
+
+	out.stmt_pct = compute_pct(out.stmts_hit, out.stmts_total)
+	out.line_pct = compute_pct(out.lines_hit, out.lines_total)
+	out.branch_pct = compute_pct(out.branches_hit, out.branches_total)
+	out.func_pct = compute_pct(out.funcs_hit, out.funcs_total)
+	return out, true
+}
+
 // Canonicalizes `path` via kernel/POSIX realpath (`os.get_absolute_path`), falling back
 // cleanly to `os.clean_path` when `path` does not exist on disk.
 @(private = "package", require_results)

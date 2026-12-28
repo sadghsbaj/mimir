@@ -10,7 +10,9 @@ import test_core "mimir_test:core"
 // Inputs for generating the ephemeral Path B (`mimir-v8`) Vitest config & setup wrapper.
 Wrapper_Config :: struct {
 	project_root:     string,
-	run_dir:          string,
+	workspace_root:   string, // Optional workspace root for `server.fs.allow` (defaults to `project_root` when empty)
+	run_dir:          string, // Directory where `vitest.cov.mjs` & `setup-cov.mjs` are written
+	v8_out_dir:       string, // Optional output directory for `v8-*.json` & `sourcemaps-*.ndjson` (defaults to `run_dir` when empty)
 	user_config_path: string, // Optional explicit vitest/vite config path (empty = probe vitest.config.* then vite.config.*)
 }
 
@@ -67,6 +69,12 @@ generate_mimir_v8_wrapper :: proc(
 			return {}, false
 		}
 	}
+	out_dir := cfg.v8_out_dir if len(cfg.v8_out_dir) > 0 else cfg.run_dir
+	if !os.is_directory(out_dir) {
+		if mk_err := os.make_directory_all(out_dir); mk_err != nil && !os.is_directory(out_dir) {
+			return {}, false
+		}
+	}
 
 	setup_path, s_ok := _join_path_alloc(cfg.run_dir, "setup-cov.mjs", alloc)
 	if !s_ok {
@@ -77,14 +85,14 @@ generate_mimir_v8_wrapper :: proc(
 		delete(setup_path, alloc)
 		return {}, false
 	}
-	sourcemaps_path, m_ok := _join_path_alloc(cfg.run_dir, "sourcemaps.ndjson", alloc)
+	sourcemaps_path, m_ok := _join_path_alloc(out_dir, "sourcemaps.ndjson", alloc)
 	if !m_ok {
 		delete(setup_path, alloc)
 		delete(config_path, alloc)
 		return {}, false
 	}
 
-	setup_src, ss_ok := render_setup_cov_mjs(cfg.run_dir, alloc)
+	setup_src, ss_ok := render_setup_cov_mjs(out_dir, alloc)
 	if !ss_ok {
 		delete(setup_path, alloc)
 		delete(config_path, alloc)
@@ -172,8 +180,14 @@ render_vitest_cov_mjs :: proc(
 	_, _ = io.write_string(w, "import path from 'node:path';\n")
 	_, _ = io.write_string(w, "import { pathToFileURL } from 'node:url';\n\n")
 
+	eff_ws_root := cfg.workspace_root if len(cfg.workspace_root) > 0 else cfg.project_root
+
 	_, _ = io.write_string(w, "const projectRoot = ")
 	_ = test_core.write_json_string(w, cfg.project_root)
+	_, _ = io.write_string(w, ";\n")
+
+	_, _ = io.write_string(w, "const workspaceRoot = ")
+	_ = test_core.write_json_string(w, eff_ws_root)
 	_, _ = io.write_string(w, ";\n")
 
 	_, _ = io.write_string(w, "const setupFile = ")
@@ -667,9 +681,24 @@ const baseConfig = loaded && loaded.config && typeof loaded.config === 'object'
 	? { ...loaded.config }
 	: {};
 
+function patchServerConfig(serverCfg) {
+	const next = serverCfg && typeof serverCfg === 'object' ? { ...serverCfg } : {};
+	const fsCfg = next.fs && typeof next.fs === 'object' ? { ...next.fs } : {};
+	const allow = Array.isArray(fsCfg.allow) ? [...fsCfg.allow] : [];
+	for (const dir of [projectRoot, workspaceRoot, path.dirname(setupFile)]) {
+		if (dir && !allow.includes(dir)) {
+			allow.push(dir);
+		}
+	}
+	fsCfg.allow = allow;
+	next.fs = fsCfg;
+	return next;
+}
+
 export default {
 	...baseConfig,
 	root: baseConfig.root ?? projectRoot,
+	server: patchServerConfig(baseConfig.server),
 	test: patchTestConfig(baseConfig.test),
 };
 `

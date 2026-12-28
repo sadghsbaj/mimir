@@ -13,6 +13,7 @@ import "core:strings"
 import "core:sys/posix"
 import "mimir:arena"
 import json "../../json"
+import workspace "../../workspace"
 
 @(private = "file")
 _MAX_ANCESTOR_WALK :: 64
@@ -35,9 +36,14 @@ Run_Sandbox :: struct {
 // Zero-shell deterministic runner discovery:
 // 1. Explicit `opts.runner_cmd`
 // 2. `.Node` -> `node --test`
-// 3. Walk upward from `project_root` for `node_modules/.bin/vitest`
+// 3. Walk upward from effective `working_dir` (default `project_root`) for `node_modules/.bin/vitest`
 // 4. Fallback `pnpm exec vitest` / `npm exec -- vitest` / `bunx vitest` if `package.json` references `vitest`
 // 5. Else `.Runner_Not_Found` with actionable static hint (zero heap ownership on error).
+//
+// Upward walk confinement (S1):
+// - When `opts.boundary_root` is non-empty OR `opts.working_dir` is non-empty (polyglot mode),
+//   upward walks stop strictly at canonical `boundary_root` (defaulting to canonical `project_root`).
+// - When both are empty (classic / subdirectory `mimir init`), existing unbounded upward walk is preserved.
 @(require_results)
 discover_runner :: proc(opts: Run_Options, alloc: mem.Allocator) -> (spec: Runner_Spec, err: Discovery_Error) {
 	if len(opts.project_root) == 0 || !os.is_directory(opts.project_root) {
@@ -46,21 +52,63 @@ discover_runner :: proc(opts: Run_Options, alloc: mem.Allocator) -> (spec: Runne
 		}, .Invalid_Root
 	}
 
-	clean_root, clean_ok := _canonicalize_path_alloc(opts.project_root, alloc)
+	clean_root, clean_ok := _rd_canonical_walk_path(opts.project_root, alloc)
 	if !clean_ok {
 		return Runner_Spec{hint = "out of memory normalizing project_root"}, .OOM
 	}
 	defer delete(clean_root, alloc)
 
+	clean_cwd := clean_root
+	owns_cwd := false
+	if len(opts.working_dir) > 0 {
+		if !os.is_directory(opts.working_dir) {
+			return Runner_Spec{
+				hint = "working_dir does not exist or is not a directory",
+			}, .Invalid_Root
+		}
+		cw, cw_ok := _rd_canonical_walk_path(opts.working_dir, alloc)
+		if !cw_ok {
+			return Runner_Spec{hint = "out of memory normalizing working_dir"}, .OOM
+		}
+		clean_cwd = cw
+		owns_cwd = true
+	}
+	defer if owns_cwd {
+		delete(clean_cwd, alloc)
+	}
+
+	clean_boundary := ""
+	owns_boundary := false
+	if len(opts.boundary_root) > 0 {
+		cb, cb_ok := _rd_canonical_walk_path(opts.boundary_root, alloc)
+		if !cb_ok {
+			return Runner_Spec{hint = "out of memory normalizing boundary_root"}, .OOM
+		}
+		clean_boundary = cb
+		owns_boundary = true
+	} else if len(opts.working_dir) > 0 {
+		clean_boundary = clean_root
+	}
+	defer if owns_boundary {
+		delete(clean_boundary, alloc)
+	}
+
+	if len(clean_boundary) > 0 && !workspace.is_within_or_eq_canonical(clean_cwd, clean_boundary) {
+		return Runner_Spec{
+			hint = "working_dir escapes boundary_root",
+		}, .Invalid_Root
+	}
+
 	// 1. Explicit runner command override (P1-5: Custom with empty runner_cmd must NOT fall back to Vitest).
 	if len(opts.runner_cmd) > 0 {
 		kind := opts.runner_kind if opts.runner_kind != .Auto else .Custom
-		cov := detect_installed_coverage_provider(clean_root, alloc)
+		cov := detect_installed_coverage_provider(clean_cwd, alloc, clean_boundary)
 		return _build_runner_spec(
 			kind,
 			opts.runner_cmd,
 			opts.runner_cmd[0],
 			clean_root,
+			clean_cwd,
 			"",
 			cov,
 			alloc,
@@ -69,37 +117,37 @@ discover_runner :: proc(opts: Run_Options, alloc: mem.Allocator) -> (spec: Runne
 	if opts.runner_kind == .Custom {
 		return Runner_Spec{
 			kind = .Custom,
-			hint = "runner_kind is Custom but runner_cmd is empty; pass --runner-cmd",
+			hint = "runner_kind is Custom but runner_cmd is empty; set [test].runner_cmd in mimir.toml",
 		}, .Runner_Not_Found
 	}
 
 	// 2. Native `node --test` mode.
 	if opts.runner_kind == .Node {
-		node_bin, node_ok := _resolve_executable_path("node", clean_root, alloc)
+		node_bin, node_ok := _resolve_executable_path("node", clean_cwd, alloc)
 		if !node_ok {
 			return Runner_Spec{
 				kind = .Node,
-				hint = "node executable not found on PATH; install Node.js or pass --runner-cmd",
+				hint = "node executable not found on PATH; install Node.js or set [test].runner_cmd in mimir.toml",
 			}, .Runner_Not_Found
 		}
 		defer delete(node_bin, alloc)
 		argv := [2]string{node_bin, "--test"}
-		return _build_runner_spec(.Node, argv[:], "node --test", clean_root, "", .Mimir_V8, alloc)
+		return _build_runner_spec(.Node, argv[:], "node --test", clean_root, clean_cwd, "", .Mimir_V8, alloc)
 	}
 
 	// 3. Walk upward for local `node_modules/.bin/vitest` (zero shell, zero package-manager overhead).
-	cov_provider := detect_installed_coverage_provider(clean_root, alloc)
-	if vitest_bin, found := _walk_up_for_vitest_bin(clean_root, alloc); found {
+	cov_provider := detect_installed_coverage_provider(clean_cwd, alloc, clean_boundary)
+	if vitest_bin, found := _walk_up_for_vitest_bin(clean_cwd, alloc, clean_boundary); found {
 		defer delete(vitest_bin, alloc)
 		argv := [1]string{vitest_bin}
-		return _build_runner_spec(.Vitest, argv[:], "vitest", clean_root, vitest_bin, cov_provider, alloc)
+		return _build_runner_spec(.Vitest, argv[:], "vitest", clean_root, clean_cwd, vitest_bin, cov_provider, alloc)
 	}
 
 	// 4. If `package.json` references `vitest`, fall back to `pnpm exec` / `npm exec` / `bunx`.
-	if _package_json_references_vitest(clean_root, alloc) {
-		if pm_argv, pm_name, pm_ok := _resolve_pkg_manager_vitest(clean_root, alloc); pm_ok {
+	if _package_json_references_vitest(clean_cwd, alloc, clean_boundary) {
+		if pm_argv, pm_name, pm_ok := _resolve_pkg_manager_vitest(clean_cwd, alloc, clean_boundary); pm_ok {
 			defer _free_string_slice(pm_argv, alloc)
-			return _build_runner_spec(.Vitest, pm_argv, pm_name, clean_root, "", cov_provider, alloc)
+			return _build_runner_spec(.Vitest, pm_argv, pm_name, clean_root, clean_cwd, "", cov_provider, alloc)
 		}
 		return Runner_Spec{
 			kind = .Vitest,
@@ -109,27 +157,95 @@ discover_runner :: proc(opts: Run_Options, alloc: mem.Allocator) -> (spec: Runne
 
 	return Runner_Spec{
 		kind = opts.runner_kind,
-		hint = "vitest not found; install vitest (e.g. pnpm add -D vitest) or pass --runner-cmd",
+		hint = "vitest not found; install vitest (e.g. pnpm add -D vitest) or set [test].runner_cmd in mimir.toml",
 	}, .Runner_Not_Found
 }
 
+// Returns true iff `dir` directly contains a Vitest/Vite config file, executable
+// `node_modules/.bin/vitest`, or a `package.json` referencing `vitest` (zero upward walk).
+@(require_results)
+dir_has_vitest_setup :: proc(dir: string, alloc: mem.Allocator) -> bool {
+	if len(dir) == 0 || !os.is_directory(dir) {
+		return false
+	}
+	if _dir_has_vitest_config_file(dir, alloc) {
+		return true
+	}
+	if bin_path, jok := _join_path_alloc(dir, "node_modules/.bin/vitest", alloc); jok {
+		is_exec := _is_executable_file(bin_path, alloc)
+		delete(bin_path, alloc)
+		if is_exec {
+			return true
+		}
+	}
+	if pkg_path, pok := _join_path_alloc(dir, "package.json", alloc); pok {
+		has_ref := os.is_file(pkg_path) && _check_package_json_file_for_vitest(pkg_path, alloc)
+		delete(pkg_path, alloc)
+		if has_ref {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns true iff `pkg_dir` has a direct Vitest/Vite config OR a Vitest binary/reference
+// reachable by walking upward from `pkg_dir` strictly within `boundary_root`.
+@(require_results)
+pkg_has_vitest_within_boundary :: proc(
+	pkg_dir: string,
+	boundary_root: string,
+	alloc: mem.Allocator,
+) -> bool {
+	if len(pkg_dir) == 0 || !os.is_directory(pkg_dir) {
+		return false
+	}
+	if _dir_has_vitest_config_file(pkg_dir, alloc) {
+		return true
+	}
+	if bin, found := _walk_up_for_vitest_bin(pkg_dir, alloc, boundary_root); found {
+		delete(bin, alloc)
+		return true
+	}
+	return _package_json_references_vitest(pkg_dir, alloc, boundary_root)
+}
+
 // Walks upward from `project_root` looking for installed `@vitest/coverage-v8` or
-// `@vitest/coverage-istanbul` packages. Returns `.None` if neither is installed.
+// `@vitest/coverage-istanbul` packages. When `boundary_root` is non-empty, stops strictly
+// at canonical `boundary_root` inclusive. Returns `.None` if neither is installed.
 @(require_results)
 detect_installed_coverage_provider :: proc(
 	project_root: string,
 	alloc: mem.Allocator,
+	boundary_root: string = "",
 ) -> Coverage_Provider_Kind {
 	if len(project_root) == 0 {
 		return .None
 	}
-	cur, cerr := os.clean_path(project_root, alloc)
-	if cerr != nil {
+	cur, cur_ok := _rd_canonical_walk_path(project_root, alloc)
+	if !cur_ok {
 		return .None
 	}
 	defer delete(cur, alloc)
 
+	canon_boundary := ""
+	owns_boundary := false
+	if len(boundary_root) > 0 {
+		cb, cb_ok := _rd_canonical_walk_path(boundary_root, alloc)
+		if !cb_ok {
+			return .None
+		}
+		canon_boundary = cb
+		owns_boundary = true
+	}
+	defer if owns_boundary {
+		delete(canon_boundary, alloc)
+	}
+
 	for _ in 0 ..< _MAX_ANCESTOR_WALK {
+		if len(canon_boundary) > 0 && !workspace.is_within_or_eq_canonical(cur, canon_boundary) {
+			break
+		}
+
 		v8_pkg, v8_ok := _join_path_alloc(cur, "node_modules/@vitest/coverage-v8/package.json", alloc)
 		if v8_ok {
 			exists := os.is_file(v8_pkg)
@@ -148,6 +264,10 @@ detect_installed_coverage_provider :: proc(
 			}
 		}
 
+		if len(canon_boundary) > 0 && cur == canon_boundary {
+			break
+		}
+
 		parent := _parent_dir(cur)
 		if len(parent) == 0 || parent == cur {
 			break
@@ -164,12 +284,14 @@ detect_installed_coverage_provider :: proc(
 
 // Checks whether a specific Vitest coverage provider package (`@vitest/coverage-v8` or
 // `@vitest/coverage-istanbul`) is installed in `node_modules` walking upward from `project_root`.
+// When `boundary_root` is non-empty, stops strictly at canonical `boundary_root` inclusive.
 // Returns true for `.Mimir_V8` (zero external dependencies) and false for `.None`.
 @(require_results)
 is_coverage_provider_installed :: proc(
 	project_root: string,
 	provider: Coverage_Provider_Kind,
 	alloc: mem.Allocator,
+	boundary_root: string = "",
 ) -> bool {
 	if provider == .Mimir_V8 {
 		return true
@@ -186,13 +308,31 @@ is_coverage_provider_installed :: proc(
 	if len(project_root) == 0 {
 		return false
 	}
-	cur, cerr := os.clean_path(project_root, alloc)
-	if cerr != nil {
+	cur, cur_ok := _rd_canonical_walk_path(project_root, alloc)
+	if !cur_ok {
 		return false
 	}
 	defer delete(cur, alloc)
 
+	canon_boundary := ""
+	owns_boundary := false
+	if len(boundary_root) > 0 {
+		cb, cb_ok := _rd_canonical_walk_path(boundary_root, alloc)
+		if !cb_ok {
+			return false
+		}
+		canon_boundary = cb
+		owns_boundary = true
+	}
+	defer if owns_boundary {
+		delete(canon_boundary, alloc)
+	}
+
 	for _ in 0 ..< _MAX_ANCESTOR_WALK {
+		if len(canon_boundary) > 0 && !workspace.is_within_or_eq_canonical(cur, canon_boundary) {
+			break
+		}
+
 		cand, jok := _join_path_alloc(cur, pkg_rel, alloc)
 		if jok {
 			exists := os.is_file(cand)
@@ -201,6 +341,11 @@ is_coverage_provider_installed :: proc(
 				return true
 			}
 		}
+
+		if len(canon_boundary) > 0 && cur == canon_boundary {
+			break
+		}
+
 		parent := _parent_dir(cur)
 		if len(parent) == 0 || parent == cur {
 			break
@@ -222,11 +367,12 @@ select_coverage_provider :: proc(
 	project_root: string,
 	preferred: Coverage_Provider_Kind,
 	alloc: mem.Allocator,
+	boundary_root: string = "",
 ) -> Coverage_Provider_Kind {
 	if preferred != .None {
 		return preferred
 	}
-	installed := detect_installed_coverage_provider(project_root, alloc)
+	installed := detect_installed_coverage_provider(project_root, alloc, boundary_root)
 	if installed != .None {
 		return installed
 	}
@@ -812,20 +958,96 @@ _parent_dir :: proc "contextless" (path: string) -> string {
 }
 
 @(private = "file", require_results)
-_walk_up_for_vitest_bin :: proc(root: string, alloc: mem.Allocator) -> (string, bool) {
-	cur, cerr := strings.clone(root, alloc)
-	if cerr != .None {
+_rd_canonical_walk_path :: proc(p: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(p) == 0 {
+		return "", false
+	}
+	if rp, ok := _rd_resolve_realpath(p, alloc); ok {
+		return rp, true
+	}
+	return _canonicalize_path_alloc(p, alloc)
+}
+
+@(private = "file", rodata)
+_VITEST_CONFIG_FILENAMES := [18]string{
+	"vitest.config.ts",
+	"vitest.config.mts",
+	"vitest.config.cts",
+	"vitest.config.js",
+	"vitest.config.mjs",
+	"vitest.config.cjs",
+	"vite.config.ts",
+	"vite.config.mts",
+	"vite.config.cts",
+	"vite.config.js",
+	"vite.config.mjs",
+	"vite.config.cjs",
+	"vitest.workspace.ts",
+	"vitest.workspace.mts",
+	"vitest.workspace.cts",
+	"vitest.workspace.js",
+	"vitest.workspace.mjs",
+	"vitest.workspace.cjs",
+}
+
+@(private = "file", require_results)
+_dir_has_vitest_config_file :: proc(dir: string, alloc: mem.Allocator) -> bool {
+	for name in _VITEST_CONFIG_FILENAMES {
+		full, jok := _join_path_alloc(dir, name, alloc)
+		if !jok {
+			continue
+		}
+		exists := os.is_file(full)
+		delete(full, alloc)
+		if exists {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_walk_up_for_vitest_bin :: proc(
+	root: string,
+	alloc: mem.Allocator,
+	boundary_root: string = "",
+) -> (
+	string,
+	bool,
+) {
+	cur, cur_ok := _rd_canonical_walk_path(root, alloc)
+	if !cur_ok {
 		return "", false
 	}
 	defer delete(cur, alloc)
 
+	canon_boundary := ""
+	owns_boundary := false
+	if len(boundary_root) > 0 {
+		cb, cb_ok := _rd_canonical_walk_path(boundary_root, alloc)
+		if !cb_ok {
+			return "", false
+		}
+		canon_boundary = cb
+		owns_boundary = true
+	}
+	defer if owns_boundary {
+		delete(canon_boundary, alloc)
+	}
+
 	for _ in 0 ..< _MAX_ANCESTOR_WALK {
+		if len(canon_boundary) > 0 && !workspace.is_within_or_eq_canonical(cur, canon_boundary) {
+			break
+		}
 		cand, jok := _join_path_alloc(cur, "node_modules/.bin/vitest", alloc)
 		if jok {
 			if _is_executable_file(cand, alloc) {
 				return cand, true
 			}
 			delete(cand, alloc)
+		}
+		if len(canon_boundary) > 0 && cur == canon_boundary {
+			break
 		}
 		parent := _parent_dir(cur)
 		if len(parent) == 0 || parent == cur {
@@ -842,14 +1064,35 @@ _walk_up_for_vitest_bin :: proc(root: string, alloc: mem.Allocator) -> (string, 
 }
 
 @(private = "file", require_results)
-_package_json_references_vitest :: proc(root: string, alloc: mem.Allocator) -> bool {
-	cur, cerr := strings.clone(root, alloc)
-	if cerr != .None {
+_package_json_references_vitest :: proc(
+	root: string,
+	alloc: mem.Allocator,
+	boundary_root: string = "",
+) -> bool {
+	cur, cur_ok := _rd_canonical_walk_path(root, alloc)
+	if !cur_ok {
 		return false
 	}
 	defer delete(cur, alloc)
 
+	canon_boundary := ""
+	owns_boundary := false
+	if len(boundary_root) > 0 {
+		cb, cb_ok := _rd_canonical_walk_path(boundary_root, alloc)
+		if !cb_ok {
+			return false
+		}
+		canon_boundary = cb
+		owns_boundary = true
+	}
+	defer if owns_boundary {
+		delete(canon_boundary, alloc)
+	}
+
 	for _ in 0 ..< _MAX_ANCESTOR_WALK {
+		if len(canon_boundary) > 0 && !workspace.is_within_or_eq_canonical(cur, canon_boundary) {
+			break
+		}
 		pkg_path, jok := _join_path_alloc(cur, "package.json", alloc)
 		if jok {
 			if os.is_file(pkg_path) {
@@ -861,6 +1104,9 @@ _package_json_references_vitest :: proc(root: string, alloc: mem.Allocator) -> b
 			} else {
 				delete(pkg_path, alloc)
 			}
+		}
+		if len(canon_boundary) > 0 && cur == canon_boundary {
+			break
 		}
 		parent := _parent_dir(cur)
 		if len(parent) == 0 || parent == cur {
@@ -928,14 +1174,36 @@ _check_package_json_file_for_vitest :: proc(pkg_path: string, alloc: mem.Allocat
 }
 
 @(private = "file", require_results)
-_has_ancestor_file :: proc(root: string, filename: string, alloc: mem.Allocator) -> bool {
-	cur, cerr := strings.clone(root, alloc)
-	if cerr != .None {
+_has_ancestor_file :: proc(
+	root: string,
+	filename: string,
+	alloc: mem.Allocator,
+	boundary_root: string = "",
+) -> bool {
+	cur, cur_ok := _rd_canonical_walk_path(root, alloc)
+	if !cur_ok {
 		return false
 	}
 	defer delete(cur, alloc)
 
+	canon_boundary := ""
+	owns_boundary := false
+	if len(boundary_root) > 0 {
+		cb, cb_ok := _rd_canonical_walk_path(boundary_root, alloc)
+		if !cb_ok {
+			return false
+		}
+		canon_boundary = cb
+		owns_boundary = true
+	}
+	defer if owns_boundary {
+		delete(canon_boundary, alloc)
+	}
+
 	for _ in 0 ..< _MAX_ANCESTOR_WALK {
+		if len(canon_boundary) > 0 && !workspace.is_within_or_eq_canonical(cur, canon_boundary) {
+			break
+		}
 		cand, jok := _join_path_alloc(cur, filename, alloc)
 		if jok {
 			exists := os.is_file(cand)
@@ -943,6 +1211,9 @@ _has_ancestor_file :: proc(root: string, filename: string, alloc: mem.Allocator)
 			if exists {
 				return true
 			}
+		}
+		if len(canon_boundary) > 0 && cur == canon_boundary {
+			break
 		}
 		parent := _parent_dir(cur)
 		if len(parent) == 0 || parent == cur {
@@ -982,6 +1253,7 @@ _make_owned_argv :: proc(parts: []string, alloc: mem.Allocator) -> ([]string, bo
 _resolve_pkg_manager_vitest :: proc(
 	root: string,
 	alloc: mem.Allocator,
+	boundary_root: string = "",
 ) -> (
 	argv: []string,
 	display: string,
@@ -1032,22 +1304,22 @@ _resolve_pkg_manager_vitest :: proc(
 	}
 
 	// Lockfile hint first.
-	if _has_ancestor_file(root, "pnpm-lock.yaml", alloc) {
+	if _has_ancestor_file(root, "pnpm-lock.yaml", alloc, boundary_root) {
 		if a, d, ok_p := try_pnpm(root, alloc); ok_p {
 			return a, d, true
 		}
 	}
-	if _has_ancestor_file(root, "yarn.lock", alloc) {
+	if _has_ancestor_file(root, "yarn.lock", alloc, boundary_root) {
 		if a, d, ok_y := try_yarn(root, alloc); ok_y {
 			return a, d, true
 		}
 	}
-	if _has_ancestor_file(root, "bun.lock", alloc) || _has_ancestor_file(root, "bun.lockb", alloc) {
+	if _has_ancestor_file(root, "bun.lock", alloc, boundary_root) || _has_ancestor_file(root, "bun.lockb", alloc, boundary_root) {
 		if a, d, ok_b := try_bunx(root, alloc); ok_b {
 			return a, d, true
 		}
 	}
-	if _has_ancestor_file(root, "package-lock.json", alloc) {
+	if _has_ancestor_file(root, "package-lock.json", alloc, boundary_root) {
 		if a, d, ok_n := try_npm(root, alloc); ok_n {
 			return a, d, true
 		}
@@ -1075,6 +1347,7 @@ _build_runner_spec :: proc(
 	argv: []string,
 	display_name: string,
 	project_root: string,
+	working_dir: string,
 	vitest_bin_path: string,
 	cov_provider: Coverage_Provider_Kind,
 	alloc: mem.Allocator,
@@ -1111,10 +1384,12 @@ _build_runner_spec :: proc(
 		args_slice[i] = s
 	}
 
+	eff_cwd := working_dir if len(working_dir) > 0 else project_root
 	disp, e1 := arena.alloc_string(a, display_name)
 	root_s, e2 := arena.alloc_string(a, project_root)
-	vbin_s, e3 := arena.alloc_string(a, vitest_bin_path)
-	if e1 != nil || e2 != nil || e3 != nil {
+	cwd_s, e3 := arena.alloc_string(a, eff_cwd)
+	vbin_s, e4 := arena.alloc_string(a, vitest_bin_path)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
 		arena.destroy(a)
 		free(a, alloc)
 		return {}, .OOM
@@ -1125,6 +1400,7 @@ _build_runner_spec :: proc(
 		argv              = args_slice,
 		display_name      = disp,
 		project_root      = root_s,
+		working_dir       = cwd_s,
 		vitest_bin_path   = vbin_s,
 		coverage_provider = cov_provider,
 		_arena            = a,

@@ -127,6 +127,7 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `pattern` | `glob[]` | `["**/*.e2e.toml"]` | E2E spec file globs (disk scenarios are `.e2e.toml`-only; inline JSON remains supported via `--steps`). |
 | `url` | `string` | `"http://127.0.0.1:5173"` | Base `http://`/`https://` URL, `"auto"` (stdout/stderr URL auto-detection), or template with `{port}` (e.g. `"http://127.0.0.1:{port}"`). |
 | `start_command` | `string[]` | `[]` | Argv command array to spawn the app server (non-empty elements; `{port}` tokens reserve a free loopback port and set `MIMIR_E2E_PORT`). |
+| `cwd` | `string` | `""` | Optional project-relative working directory for `start_command` (and fallback base for default `dir = "tests/e2e"`). Must resolve to an existing directory inside `project_root` (no `..` or escaping symlinks -> `X9114`). |
 | `ready_path` | `string` | `"/"` | Server readiness check path (must start with `/`). |
 | `ready_contains` | `string` | `""` | Optional substring required in HTTP response body of `ready_path` (guards `reuse_existing_server` against foreign apps on the same port). |
 | `ready_url_pattern` | `string` | `""` | Optional regex (validated via `mimir:regex`) to extract a dynamic loopback base URL from dev-server stdout/stderr (capture group 1 or full match). |
@@ -287,6 +288,27 @@ files = ["**/*.md"]
 line_width = 80
 ```
 
+### Polyglot Repo Root (Rust/Go/Android + JS/TS Frontend)
+Scope `[workspace].include` to the JS/TS subtree so Mimir never walks non-JS directories, auto-discovers per-package `tsconfig.json`/`package.json` roots, and optionally confines `[test.e2e].start_command` via `cwd` (initializing directly inside the frontend subdir via `cd apps/desktop/frontend && mimir init` remains equally supported):
+```toml
+[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 0
+
+[check]
+tsconfig = "" # auto-discovers apps/desktop/frontend/tsconfig.json
+svelte = true
+astro = false
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+
+[test.e2e]
+cwd = "apps/desktop/frontend" # optional; confines start_command & default tests/e2e fallback
+```
+
 ### Workspace-Walk Mode (`tsconfig = ""`)
 ```toml
 [workspace]
@@ -357,7 +379,7 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `test`, `boundaries`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
-| `X9114` | `config.invalid_path` | Invalid project-relative path in `[workspace].cache_dir`, `[lint].plugins` (must end in `.odin`), `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].browser` (NUL), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
+| `X9114` | `config.invalid_path` | Invalid project-relative path in `[workspace].cache_dir`, `[lint].plugins` (must end in `.odin`), `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].cwd`, `[test.e2e].browser` (NUL), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
 | `X9201` | `fmt.css_order_outdated` | Non-fatal `stderr` notice emitted by `mimir fmt` and `mimir validate` when configured `css_order` omits standard CSS properties (run `mimir fmt order diff` or `mimir fmt order sync`). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

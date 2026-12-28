@@ -55,8 +55,26 @@ file_kind_is_ts_checkable :: proc "contextless" (kind: workspace.File_Kind) -> b
 	return false
 }
 
+// Returns true iff `globs` is empty or matches the canonical default `[test.mutate].include` (`["src/**"]`).
+@(private = "file", require_results)
+_is_default_mutate_include :: proc "contextless" (globs: []string) -> bool {
+	if len(globs) == 0 {
+		return true
+	}
+	if len(globs) != len(cfg.DEFAULT_TEST_MUTATE_INCLUDE) {
+		return false
+	}
+	for g, i in globs {
+		if g != cfg.DEFAULT_TEST_MUTATE_INCLUDE[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // Discovers all mutable source files in `project_root` honoring `target_files`,
-// `changed_only` + `changed_files`, `include`, `exclude`, `cache_dir`, and `.gitignore`.
+// `changed_only` + `changed_files`, `include`, `exclude`, `workspace_include`,
+// `workspace_ignore`, `cache_dir`, and `.gitignore`.
 // Returned slices and strings are allocated on `alloc`; free via `destroy_target_files`.
 @(require_results)
 discover_target_files :: proc(
@@ -68,6 +86,9 @@ discover_target_files :: proc(
 	changed_files: []string,
 	alloc: mem.Allocator,
 	cache_dir: string = "",
+	workspace_include: []string = nil,
+	workspace_ignore: []string = nil,
+	respect_gitignore: bool = true,
 ) -> (
 	targets: [dynamic]Target_File,
 	ok: bool,
@@ -85,7 +106,22 @@ discover_target_files :: proc(
 	norm_root := _strip_trailing_slashes(abs_root)
 	raw_root := _strip_trailing_slashes(project_root)
 
-	eff_exclude := exclude_globs if len(exclude_globs) > 0 else cfg.DEFAULT_TEST_MUTATE_EXCLUDE[:]
+	base_exclude := exclude_globs if len(exclude_globs) > 0 else cfg.DEFAULT_TEST_MUTATE_EXCLUDE[:]
+	merged_exclude, me_err := make([dynamic]string, 0, len(base_exclude) + len(workspace_ignore), alloc)
+	if me_err != .None {
+		return targets, false
+	}
+	defer delete(merged_exclude)
+	for ex in base_exclude {
+		_, _ = append(&merged_exclude, ex)
+	}
+	for wi in workspace_ignore {
+		if len(wi) > 0 {
+			_, _ = append(&merged_exclude, wi)
+		}
+	}
+	eff_exclude := merged_exclude[:]
+
 	excl_set, excl_ok := workspace.glob_set_init(eff_exclude, alloc)
 	if !excl_ok {
 		return targets, false
@@ -198,7 +234,7 @@ discover_target_files :: proc(
 					project_root      = norm_root,
 					ignore            = eff_exclude,
 					skip_rel_dirs     = skip_dirs,
-					respect_gitignore = true,
+					respect_gitignore = respect_gitignore,
 				}, alloc)
 				if werr == .None {
 					for entry in wres.entries {
@@ -242,13 +278,124 @@ discover_target_files :: proc(
 		}
 	} else {
 		eff_include := include_globs if len(include_globs) > 0 else cfg.DEFAULT_TEST_MUTATE_INCLUDE[:]
+
+		// Polyglot root expansion: when `[test.mutate].include` uses the default `["src/**"]`
+		// (or was omitted) AND `<project_root>/src` does not exist AND JS package root(s) are
+		// discovered via `workspace.discover_workspace_package_roots`, expand per-package
+		// `<pkg_rel>/src/**` (intersected with `[workspace].include` if non-empty), or fall back
+		// to `[workspace].include` for packages without a `src/` directory.
+		expanded_includes, ei_err := make([dynamic]string, 0, 4, alloc)
+		if ei_err != .None {
+			destroy_target_files(&targets, alloc)
+			return targets, false
+		}
+		defer {
+			for s in expanded_includes {
+				delete(s, alloc)
+			}
+			delete(expanded_includes)
+		}
+
+		ws_inc_set: workspace.Glob_Set
+		has_ws_inc_filter := false
+		defer if has_ws_inc_filter {
+			workspace.glob_set_destroy(&ws_inc_set)
+		}
+
+		if _is_default_mutate_include(include_globs) {
+			root_src, rs_ok := _join_path_alloc(norm_root, "src", alloc)
+			has_root_src := false
+			if rs_ok {
+				has_root_src = os.is_directory(root_src)
+				delete(root_src, alloc)
+			}
+			if !has_root_src {
+				pkg_roots, pkg_ok := workspace.discover_workspace_package_roots(
+					norm_root,
+					workspace_include,
+					workspace_ignore,
+					respect_gitignore,
+					alloc,
+				)
+				if pkg_ok {
+					defer {
+						for pr in pkg_roots {
+							delete(pr, alloc)
+						}
+						delete(pkg_roots, alloc)
+					}
+					if len(pkg_roots) > 0 {
+						canon_root, cr_ok := workspace.confine_subdir_in_root(norm_root, ".", alloc)
+						if !cr_ok {
+							if cl, cerr := strings.clone(norm_root, alloc); cerr == .None {
+								canon_root = cl
+								cr_ok = true
+							}
+						}
+						defer if cr_ok {
+							delete(canon_root, alloc)
+						}
+
+						added_root_ws_inc := false
+						for pr in pkg_roots {
+							pkg_rel := ""
+							if cr_ok && pr != canon_root && workspace.is_within_or_eq_canonical(pr, canon_root) {
+								pkg_rel = pr[1:] if canon_root == "/" else pr[len(canon_root) + 1:]
+							}
+							pkg_src, ps_ok := _join_path_alloc(pr, "src", alloc)
+							has_pkg_src := false
+							if ps_ok {
+								has_pkg_src = os.is_directory(pkg_src)
+								delete(pkg_src, alloc)
+							}
+							if has_pkg_src {
+								pat: string
+								perr: mem.Allocator_Error
+								if len(pkg_rel) > 0 {
+									pat, perr = strings.concatenate({pkg_rel, "/src/**"}, alloc)
+								} else {
+									pat, perr = strings.clone("src/**", alloc)
+								}
+								if perr == .None {
+									_, _ = append(&expanded_includes, pat)
+								}
+							} else if len(workspace_include) > 0 {
+								if len(pkg_rel) > 0 {
+									if pat, perr := strings.concatenate({pkg_rel, "/**"}, alloc); perr == .None {
+										_, _ = append(&expanded_includes, pat)
+									}
+								} else if !added_root_ws_inc {
+									added_root_ws_inc = true
+									for wi in workspace_include {
+										if pat, perr := strings.clone(wi, alloc); perr == .None {
+											_, _ = append(&expanded_includes, pat)
+										}
+									}
+								}
+							}
+						}
+
+						if len(expanded_includes) > 0 {
+							eff_include = expanded_includes[:]
+							if len(workspace_include) > 0 {
+								if gs, gs_ok := workspace.glob_set_init(workspace_include, alloc); gs_ok {
+									ws_inc_set = gs
+									has_ws_inc_filter = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
 		wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 			root_dir          = norm_root,
 			project_root      = norm_root,
 			include           = eff_include,
 			ignore            = eff_exclude,
 			skip_rel_dirs     = skip_dirs,
-			respect_gitignore = true,
+			respect_gitignore = respect_gitignore,
 		}, alloc)
 		if werr != .None {
 			destroy_target_files(&targets, alloc)
@@ -257,6 +404,9 @@ discover_target_files :: proc(
 		defer workspace.walk_result_destroy(&wres)
 
 		for entry in wres.entries {
+			if has_ws_inc_filter && !workspace.glob_set_matches(&ws_inc_set, entry.rel_path, false) {
+				continue
+			}
 			push_candidate(
 				&targets,
 				&seen,

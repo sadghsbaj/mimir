@@ -242,13 +242,15 @@ run_vitest :: proc(opts: Run_Options, alloc: mem.Allocator) -> Test_Run_Result {
 	spec, disc_err := discover_runner(opts, alloc)
 	if disc_err != .None {
 		res.status = .Runner_Error
+		res.exit_code = 2
 		res.runner = opts.runner_kind
+		diag_file := opts.working_dir if len(opts.working_dir) > 0 else opts.project_root
 		_append_diag(
 			&res,
 			DIAG_X_TEST_RUNNER_NOT_FOUND,
 			"test runner not found",
 			spec.hint,
-			opts.project_root,
+			diag_file,
 		)
 		return res
 	}
@@ -299,10 +301,11 @@ run_vitest :: proc(opts: Run_Options, alloc: mem.Allocator) -> Test_Run_Result {
 	}
 	defer delete(env_vars, alloc)
 
+	spawn_cwd := spec.working_dir if len(spec.working_dir) > 0 else spec.project_root
 	timeout_ms := opts.timeout_ms if opts.timeout_ms > 0 else DEFAULT_TEST_TIMEOUT_MS
 	proc_res := run_command_with_pgid_timeout(Proc_Options{
 		argv          = argv,
-		working_dir   = spec.project_root,
+		working_dir   = spawn_cwd,
 		env_overrides = env_vars,
 		stdout_path   = sb.stdout_log,
 		stderr_path   = sb.stderr_log,

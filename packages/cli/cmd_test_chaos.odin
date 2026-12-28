@@ -468,6 +468,16 @@ _cmd_test_chaos :: proc(
 	e2e_cfg := cfg.test.e2e
 	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 
+	e2e_cwd, owns_e2e_cwd, cwd_err, cwd_ok := _resolve_e2e_dev_server_cwd(&cfg, allocator)
+	if !cwd_ok {
+		_emit_chaos_cli_error(io_ctx, json_mode, "X9114", cwd_err, allocator)
+		delete(cwd_err, allocator)
+		return .Usage_Or_Config
+	}
+	defer if owns_e2e_cwd {
+		delete(e2e_cwd, allocator)
+	}
+
 	// Fail-fast validation for `--replay` before launching dev server or Chrome!
 	resolved_repro_path := ""
 	if has_replay {
@@ -553,7 +563,7 @@ _cmd_test_chaos :: proc(
 				ready_contains     = e2e_cfg.ready_contains,
 				ready_url_pattern  = e2e_cfg.ready_url_pattern,
 				start_command      = e2e_cfg.start_command,
-				cwd                = cfg.project_root,
+				cwd                = e2e_cwd,
 				startup_timeout_ms = e2e_cfg.ready_timeout_ms,
 				reuse_existing     = e2e_cfg.reuse_existing_server,
 			},

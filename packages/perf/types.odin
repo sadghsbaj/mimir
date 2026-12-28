@@ -215,9 +215,12 @@ Leak_Result :: struct {
 // =============================================================================
 
 Node_Run_Options :: struct {
-	project_root:   string,
-	cache_dir:      string,
-	node_binary:    string,
+	project_root:      string,
+	cache_dir:         string,
+	workspace_include: []string,
+	workspace_ignore:  []string,
+	respect_gitignore: bool,
+	node_binary:       string,
 	targets:        []string,
 	filter:         string,
 	args_json:      string,

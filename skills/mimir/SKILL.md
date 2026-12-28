@@ -77,6 +77,7 @@ mimir schema                  # Inspect exact allowed sections and required keys
 # Edit mimir.toml to match project dialects (tsconfig, svelte, astro, jsx, overrides)
 mimir validate                # Verify strict schema compliance (exit 0)
 ```
+- **Polyglot repo root:** Scope `[workspace].include` to the JS/TS subdir (e.g. `apps/desktop/frontend/**`), set `[check].tsconfig = ""`, and optionally set `[test.e2e].cwd` — or run `mimir init` directly inside the frontend subdir (see [config.md](./references/config.md)).
 
 ### Discovering Exact Schema Before Editing `mimir.toml`
 ```bash

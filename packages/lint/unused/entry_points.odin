@@ -327,7 +327,11 @@ _is_test_entry :: proc "contextless" (pkg_rel: string) -> bool {
 		workspace.glob_match("**/*.fuzz.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
 		workspace.glob_match("*.fuzz.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
 		workspace.glob_match("**/*.prop.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
-		workspace.glob_match("*.prop.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel)
+		workspace.glob_match("*.prop.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("**/*.bench.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("*.bench.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("**/*.perf.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("*.perf.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel)
 }
 
 @(private = "file", require_results)

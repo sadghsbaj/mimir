@@ -15,6 +15,7 @@ import "mimir:source"
 import daemon "mimir_browser:daemon"
 import bproc "mimir_browser:proc"
 import runner "mimir_browser:runner"
+import config "../config"
 import json "../json"
 
 @(private = "file")
@@ -2384,5 +2385,191 @@ passthrough = true
 		testing.expectf(t, !ok, "expected failure for bad scroll %v, got %q", bad, built)
 		delete(built, alloc)
 		delete(emsg, alloc)
+	}
+}
+
+@(test)
+test_cli_e2e_and_chaos_polyglot_cwd_and_default_dir_fallback :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-e2e-polyglot-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	outside_dir, oerr := os.make_directory_temp("", "mimir-cli-e2e-outside-*", alloc)
+	testing.expect_value(t, oerr, nil)
+	defer {
+		_ = os.remove_all(outside_dir)
+		delete(outside_dir, alloc)
+	}
+
+	fe_dir, _ := os.join_path({tmp_dir, "apps", "desktop", "frontend"}, alloc)
+	defer delete(fe_dir, alloc)
+	fe_e2e_dir, _ := os.join_path({fe_dir, "tests", "e2e"}, alloc)
+	defer delete(fe_e2e_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(fe_e2e_dir), nil)
+
+	fe_pkg, _ := os.join_path({fe_dir, "package.json"}, alloc)
+	defer delete(fe_pkg, alloc)
+	testing.expect_value(t, os.write_entire_file(fe_pkg, transmute([]u8)string(`{"name":"fe","type":"module"}`)), nil)
+
+	marker_path, _ := os.join_path({fe_dir, "frontend.marker"}, alloc)
+	defer delete(marker_path, alloc)
+	testing.expect_value(t, os.write_entire_file(marker_path, transmute([]u8)string("ok\n")), nil)
+
+	regular_file, _ := os.join_path({tmp_dir, "not-a-dir.txt"}, alloc)
+	defer delete(regular_file, alloc)
+	testing.expect_value(t, os.write_entire_file(regular_file, transmute([]u8)string("hi\n")), nil)
+
+	escape_link, _ := os.join_path({tmp_dir, "escape-link"}, alloc)
+	defer delete(escape_link, alloc)
+	c_out, _ := strings.clone_to_cstring(outside_dir, alloc)
+	defer delete(c_out, alloc)
+	c_lnk, _ := strings.clone_to_cstring(escape_link, alloc)
+	defer delete(c_lnk, alloc)
+	testing.expect_value(t, posix.symlink(c_out, c_lnk), posix.result.OK)
+
+	// 1. Unit checks on `_resolve_e2e_dev_server_cwd` and `_resolve_e2e_scenario_dir`.
+	inc_fe := [1]string{"apps/desktop/frontend/**"}
+	{
+		cfg := config.Config{
+			project_root = tmp_dir,
+			workspace    = config.Workspace_Config{include = inc_fe[:]},
+			test         = config.default_test_config(),
+		}
+
+		// Empty `cwd` preserves `project_root` verbatim.
+		cwd0, own0, err0, ok0 := _resolve_e2e_dev_server_cwd(&cfg, alloc)
+		testing.expect(t, ok0)
+		testing.expect(t, !own0)
+		testing.expect_value(t, cwd0, tmp_dir)
+		delete(err0, alloc)
+
+		// Default `dir = "tests/e2e"` with empty `cwd` and no root `package.json`:
+		// single discovered JS package root -> falls back to `apps/desktop/frontend/tests/e2e`.
+		dir0, down0, dok0 := _resolve_e2e_scenario_dir(&cfg, cwd0, alloc)
+		testing.expect(t, dok0)
+		testing.expect(t, strings.has_suffix(dir0, "/apps/desktop/frontend/tests/e2e"))
+		if down0 { delete(dir0, alloc) }
+
+		// Valid `[test.e2e].cwd = "apps/desktop/frontend"` resolves canonically and drives default `dir` fallback.
+		cfg.test.e2e.cwd = "apps/desktop/frontend"
+		cwd1, own1, err1, ok1 := _resolve_e2e_dev_server_cwd(&cfg, alloc)
+		testing.expect(t, ok1)
+		testing.expect(t, own1)
+		testing.expect(t, strings.has_suffix(cwd1, "/apps/desktop/frontend"))
+		delete(err1, alloc)
+		defer if own1 { delete(cwd1, alloc) }
+
+		dir1, down1, dok1 := _resolve_e2e_scenario_dir(&cfg, cwd1, alloc)
+		testing.expect(t, dok1)
+		testing.expect(t, strings.has_suffix(dir1, "/apps/desktop/frontend/tests/e2e"))
+		if down1 { delete(dir1, alloc) }
+
+		// Explicit non-default `dir` stays 100% literal (never falls back to frontend).
+		cfg.test.e2e.dir = "custom/e2e"
+		dir2, down2, dok2 := _resolve_e2e_scenario_dir(&cfg, cwd1, alloc)
+		testing.expect(t, dok2)
+		testing.expect(t, strings.has_suffix(dir2, "/custom/e2e"))
+		testing.expect(t, !strings.contains(dir2, "apps/desktop/frontend"))
+		if down2 { delete(dir2, alloc) }
+		cfg.test.e2e.dir = config.DEFAULT_TEST_E2E_DIR
+
+		// Escaping symlink, missing subdir, and regular file are all rejected fail-closed.
+		for bad_cwd in ([3]string{"escape-link", "apps/missing", "not-a-dir.txt"}) {
+			cfg.test.e2e.cwd = bad_cwd
+			bc, bown, berr, bok := _resolve_e2e_dev_server_cwd(&cfg, alloc)
+			testing.expectf(t, !bok, "expected rejection for bad [test.e2e].cwd=%q, got %q", bad_cwd, bc)
+			testing.expect(t, strings.contains(berr, "X9114"))
+			if bown { delete(bc, alloc) }
+			delete(berr, alloc)
+		}
+	}
+
+	// 2. CLI fail-closed exit 2 (`Usage_Or_Config`) on escaping symlink `cwd` for BOTH `test e2e` and `test chaos`.
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	esc_toml := `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = []
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+cwd = "escape-link"
+url = "http://127.0.0.1:5173"
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)esc_toml), nil)
+
+	{
+		c := _hb_run_capture({"test", "e2e", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stdout, `"code":"X9114"`))
+	}
+	{
+		c := _hb_run_capture({"test", "chaos", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stdout, `"code":"X9114"`))
+	}
+
+	// 3. Full live `mimir test e2e` + `mimir test chaos` with `[test.e2e].cwd = "apps/desktop/frontend"`:
+	//    spawns `start_command` in `apps/desktop/frontend` AND auto-discovers `apps/desktop/frontend/tests/e2e/smoke.e2e.toml`!
+	disc, derr := bproc.discover_browser(bproc.Discover_Options{}, alloc)
+	bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	sc_path, _ := os.join_path({fe_e2e_dir, "smoke.e2e.toml"}, alloc)
+	defer delete(sc_path, alloc)
+	smoke_toml := `name = "polyglot-cwd-smoke"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "text_contains"
+selector = "h1"
+text = "Polyglot CWD OK: frontend"
+`
+	testing.expect_value(t, os.write_entire_file(sc_path, transmute([]u8)smoke_toml), nil)
+
+	live_toml := `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = []
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+cwd = "apps/desktop/frontend"
+url = "http://127.0.0.1:{port}"
+start_command = ["node", "-e", "const fs=require('node:fs'),http=require('node:http'),path=require('node:path'); if(!fs.existsSync('frontend.marker')) process.exit(42); const s=http.createServer((_,r)=>{r.writeHead(200,{'content-type':'text/html'});r.end('<!doctype html><html><body><h1>Polyglot CWD OK: '+path.basename(process.cwd())+'</h1></body></html>');}); s.listen(Number(process.env.MIMIR_E2E_PORT),'127.0.0.1');"]
+ready_timeout_ms = 8000
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)live_toml), nil)
+
+	// 3a. `mimir test e2e` with NO positional paths auto-discovers `apps/desktop/frontend/tests/e2e/smoke.e2e.toml`
+	//     and launches `start_command` inside `apps/desktop/frontend`.
+	{
+		c := _hb_run_capture({"test", "e2e", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected Ok for polyglot e2e, got %v (stdout=%q stderr=%q)", c.code, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"polyglot-cwd-smoke"`))
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 3b. `mimir test chaos` launches `start_command` inside `apps/desktop/frontend`.
+	{
+		c := _hb_run_capture({"test", "chaos", "--steps", "1", "--time", "5s", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected Ok for polyglot chaos, got %v (stdout=%q stderr=%q)", c.code, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
 	}
 }

@@ -9303,3 +9303,490 @@ test_w3_node_tap_empty_match_and_bail_warning :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(c.stderr, "--bail"), "expected --bail warning on stderr, got: %q", c.stderr)
 	testing.expectf(t, strings.contains(c.stdout, `"passed":0`) && strings.contains(c.stdout, `"total":0`), "empty-match file must not count as passed test, got:\n%s", c.stdout)
 }
+
+@(test)
+test_cli_polyglot_single_frontend_vitest_node_coverage_and_changed :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-polyglot-single-*", alloc)
+	testing.expect_value(t, terr, nil)
+	if terr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Polyglot root: NO root `package.json`, NO root `vitest.config.*`.
+	_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+
+	// Rust & Android sibling trees (must NEVER be scanned by `--runner node` or escalate JS `--changed`!).
+	_write_file(t, tmp_dir, {"crates", "core", "Cargo.toml"}, "[package]\nname = \"core\"\nversion = \"0.1.0\"\n", alloc)
+	_write_file(t, tmp_dir, {"crates", "core", "src", "lib.rs"}, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "android", "build.gradle"}, "plugins { id 'com.android.application' }\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "android", "broken.test.mjs"}, "throw new Error('ANDROID_DIR_MUST_NOT_BE_SCANNED');\n", alloc)
+
+	// Single frontend package under `apps/desktop/frontend/`.
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "package.json"}, `{"name":"desktop-fe","type":"module"}`, alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "calc.ts"}, `export function add(a: number, b: number) {
+  return a + b;
+}
+
+export function unusedExport(a: number) {
+  return a * 2;
+}
+`, alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "calc.test.ts"}, `import { add } from './calc.ts';
+export const ok = add(1, 2);
+`, alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "nodecalc.mjs"}, `export function mul(a, b) {
+  return a * b;
+}
+export function deadNodeFn(a) {
+  return a - 1;
+}
+`, alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "nodecalc.test.mjs"}, `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mul } from './nodecalc.mjs';
+test('multiplies inside frontend cwd', () => {
+  assert.ok(process.cwd().endsWith('apps/desktop/frontend'));
+  assert.equal(mul(3, 4), 12);
+});
+`, alloc)
+
+	// Zero-dep Vitest shim in `apps/desktop/frontend/node_modules/.bin/vitest`.
+	vitest_shim := `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const args = process.argv.slice(2);
+const cwd = process.cwd();
+fs.writeFileSync(path.join(cwd, 'last-invocation.json'), JSON.stringify({ cwd, args }));
+
+let outFile = '';
+let cfgFile = '';
+let filterPat = '';
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a.startsWith('--outputFile=')) outFile = a.slice('--outputFile='.length);
+  else if (a === '--config' && i + 1 < args.length) cfgFile = args[++i];
+  else if (a === '-t' && i + 1 < args.length) filterPat = args[++i];
+}
+
+const calcFile = path.join(cwd, 'src', 'calc.ts');
+const calcText = fs.readFileSync(calcFile, 'utf8');
+const unusedIdx = calcText.indexOf('export function unusedExport');
+
+if (cfgFile && cfgFile.endsWith('vitest.cov.mjs')) {
+  // Parse v8_out_dir from generated sibling setup-cov.mjs (proves wrapper directs v8 snapshots to shared v8-out!).
+  const setupSrc = fs.readFileSync(path.join(path.dirname(cfgFile), 'setup-cov.mjs'), 'utf8');
+  const m = setupSrc.match(/const runDir = ("[^"]+");/);
+  const v8Dir = m ? JSON.parse(m[1]) : path.dirname(cfgFile);
+  fs.mkdirSync(v8Dir, { recursive: true });
+  const snap = {
+    result: [{
+      scriptId: '1',
+      url: pathToFileURL(calcFile).href,
+      functions: [
+        { functionName: '', ranges: [{ startOffset: 0, endOffset: calcText.length, count: 1 }], isBlockCoverage: true },
+        { functionName: 'add', ranges: [{ startOffset: 0, endOffset: unusedIdx, count: 1 }], isBlockCoverage: true },
+        { functionName: 'unusedExport', ranges: [{ startOffset: unusedIdx, endOffset: calcText.length, count: 0 }], isBlockCoverage: true },
+      ],
+    }],
+  };
+  fs.writeFileSync(path.join(v8Dir, 'v8-polyglot-1.json'), JSON.stringify(snap));
+}
+
+const shouldFail = filterPat === 'FORCE_FAIL';
+const testFile = path.join(cwd, 'src', 'calc.test.ts');
+const report = {
+  numTotalTestSuites: 1,
+  numPassedTestSuites: shouldFail ? 0 : 1,
+  numFailedTestSuites: shouldFail ? 1 : 0,
+  numTotalTests: 1,
+  numPassedTests: shouldFail ? 0 : 1,
+  numFailedTests: shouldFail ? 1 : 0,
+  numPendingTests: 0,
+  numTodoTests: 0,
+  startTime: Date.now(),
+  success: !shouldFail,
+  testResults: [{
+    name: testFile,
+    status: shouldFail ? 'failed' : 'passed',
+    startTime: Date.now(),
+    endTime: Date.now() + 1,
+    assertionResults: [{
+      ancestorTitles: ['calc'],
+      title: 'adds',
+      status: shouldFail ? 'failed' : 'passed',
+      location: { line: 2, column: 1 },
+      failureMessages: shouldFail ? ['AssertionError: expected 3 to equal 4\n    at ' + testFile + ':2:1'] : [],
+    }],
+  }],
+};
+if (outFile) {
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  fs.writeFileSync(outFile, JSON.stringify(report));
+}
+process.exit(shouldFail ? 1 : 0);
+`
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "node_modules", ".bin", "vitest"}, vitest_shim, alloc)
+	fe_vbin, jerr := os.join_path({tmp_dir, "apps", "desktop", "frontend", "node_modules", ".bin", "vitest"}, alloc)
+	testing.expect_value(t, jerr, mem.Allocator_Error.None)
+	defer delete(fe_vbin, alloc)
+	testing.expect_value(t, os.chmod(fe_vbin, os.perm(0o755)), nil)
+
+	inv_path, ierr := os.join_path({tmp_dir, "apps", "desktop", "frontend", "last-invocation.json"}, alloc)
+	testing.expect_value(t, ierr, mem.Allocator_Error.None)
+	defer delete(inv_path, alloc)
+
+	// 1. Full `mimir test --coverage --json` from polyglot root:
+	//    - Runs Vitest inside `apps/desktop/frontend`
+	//    - Emits `mimir-v8` coverage with `project_root`-relative path AND `map_join` `uncovered_exports`!
+	{
+		c := _run_capture({"test", "--coverage", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "polyglot test --coverage failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":1`), "expected passed=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"type":"coverage_summary"`), "expected coverage_summary, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"provider":"mimir-v8"`), "expected mimir-v8 provider, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"file":"apps/desktop/frontend/src/calc.ts"`), "expected workspace-relative coverage path, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"qualname":"unusedExport"`), "expected map_join uncovered_exports for unusedExport, got: %s", c.stdout)
+
+		raw_inv, rerr := os.read_entire_file(inv_path, alloc)
+		testing.expect_value(t, rerr, nil)
+		defer delete(raw_inv, alloc)
+		testing.expectf(t, strings.contains(string(raw_inv), "apps/desktop/frontend"), "vitest cwd must be apps/desktop/frontend, got: %s", string(raw_inv))
+	}
+
+	// 2. Failure path & stack frame relativization + explicit positional target rebasing!
+	{
+		c := _run_capture({"test", "--filter", "FORCE_FAIL", "--json", "apps/desktop/frontend/src/calc.test.ts"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expectf(t, strings.contains(c.stdout, `"file":"apps/desktop/frontend/src/calc.test.ts"`), "failure path must be project_root-relative, got: %s", c.stdout)
+
+		raw_inv, rerr := os.read_entire_file(inv_path, alloc)
+		testing.expect_value(t, rerr, nil)
+		defer delete(raw_inv, alloc)
+		testing.expectf(t, strings.contains(string(raw_inv), `"src/calc.test.ts"`), "target must be rebased to pkg_root, got: %s", string(raw_inv))
+		testing.expectf(t, !strings.contains(string(raw_inv), `"apps/desktop/frontend/src/calc.test.ts"`), "unrebased target must not be passed to vitest, got: %s", string(raw_inv))
+	}
+
+	// 3. Native `mimir test --runner node --coverage --json` with NO explicit targets:
+	//    Must run ONLY `apps/desktop/frontend/src/nodecalc.test.mjs` inside `apps/desktop/frontend`,
+	//    NEVER touching `apps/android/broken.test.mjs`!
+	{
+		c := _run_capture({"test", "--runner", "node", "--coverage", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "polyglot node --coverage failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":2`), "expected passed=2 (calc.test.ts + nodecalc.test.mjs), got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"file":"apps/desktop/frontend/src/nodecalc.mjs"`), "expected project_root-relative node coverage path, got: %s", c.stdout)
+	}
+
+	// 4. P1-4 (`--changed` in polyglot git repo):
+	//    Editing `crates/core/Cargo.toml` and `apps/android/build.gradle` MUST NOT escalate JS tests!
+	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "user.name", "Mimir Test"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "config", "commit.gpgsign", "false"}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "add", "."}, alloc)
+	_run_git_cmd(t, tmp_dir, {"git", "commit", "-q", "-m", "init"}, alloc)
+
+	_write_file(t, tmp_dir, {"crates", "core", "Cargo.toml"}, "[package]\nname = \"core\"\nversion = \"0.2.0\"\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "android", "build.gradle"}, "plugins { id 'com.android.application' }\n// updated\n", alloc)
+	{
+		c := _run_capture({"test", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "non-JS manifest edits must not fail: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"escalated":false`), "Cargo.toml / build.gradle must NOT escalate JS tests, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"impacted_tests":[]`), "expected 0 impacted JS tests, got: %s", c.stdout)
+	}
+
+	// Deleting a Rust source file outside `[workspace].include` also MUST NOT escalate JS tests!
+	rust_lib, rj_err := os.join_path({tmp_dir, "crates", "core", "src", "lib.rs"}, alloc)
+	testing.expect_value(t, rj_err, mem.Allocator_Error.None)
+	defer delete(rust_lib, alloc)
+	_ = os.remove(rust_lib)
+	{
+		c := _run_capture({"test", "--changed", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "non-JS file deletion must not escalate: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"escalated":false`), "deleted crates/core/src/lib.rs must NOT escalate JS tests, got: %s", c.stdout)
+	}
+}
+
+@(test)
+test_cli_polyglot_two_frontends_aggregation_bail_and_status_precedence :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-polyglot-two-*", alloc)
+	testing.expect_value(t, terr, nil)
+	if terr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Polyglot root with TWO frontends + a pure-types subpackage (NO vitest, NO tests — must be skipped!).
+	_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["apps/**", "packages/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+
+	_write_file(t, tmp_dir, {"packages", "types", "package.json"}, `{"name":"shared-types"}`, alloc)
+	_write_file(t, tmp_dir, {"packages", "types", "src", "index.ts"}, "export type ID = string;\n", alloc)
+
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "package.json"}, `{"name":"desktop-fe","type":"module"}`, alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "a.ts"}, "export function a() { return 1; }\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "a.test.ts"}, "export const t = 1;\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "node_modules", "@vitest", "coverage-v8", "package.json"}, `{"name":"@vitest/coverage-v8"}`, alloc)
+
+	_write_file(t, tmp_dir, {"apps", "web", "package.json"}, `{"name":"web-fe","type":"module"}`, alloc)
+	_write_file(t, tmp_dir, {"apps", "web", "src", "b.ts"}, "export function b() { return 2; }\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "web", "src", "b.test.ts"}, "export const t = 2;\n", alloc)
+	_write_file(t, tmp_dir, {"apps", "web", "node_modules", "@vitest", "coverage-v8", "package.json"}, `{"name":"@vitest/coverage-v8"}`, alloc)
+
+	// Configurable shim controlled by `-t` filter flag:
+	//   - default / PASS_BOTH: desktop=2 pass, web=3 pass
+	//   - WEB_NO_TESTS:        desktop=2 pass, web=0 tests (No_Tests)
+	//   - DESKTOP_FAIL:        desktop=1 fail, web=3 pass
+	make_shim :: proc(pkg_id: string, src_rel: string, test_rel: string, pass_cnt: int, alloc: mem.Allocator) -> string {
+		hdr := fmt.aprintf(
+			"#!/usr/bin/env node\nconst pkgId = %q;\nconst srcRel = %q;\nconst testRel = %q;\nconst passCount = %d;\n",
+			pkg_id, src_rel, test_rel, pass_cnt,
+			allocator = alloc,
+		)
+		defer delete(hdr, alloc)
+		body :: `import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const args = process.argv.slice(2);
+const cwd = process.cwd();
+fs.writeFileSync(path.join(cwd, 'ran.marker'), JSON.stringify(args));
+
+let outFile = '';
+let cfgFile = '';
+let covDir = '';
+let covEnabled = false;
+let filterPat = '';
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a.startsWith('--outputFile=')) outFile = a.slice('--outputFile='.length);
+  else if (a === '--config' && i + 1 < args.length) cfgFile = args[++i];
+  else if (a === '--coverage.enabled=true') covEnabled = true;
+  else if (a.startsWith('--coverage.reportsDirectory=')) covDir = a.slice('--coverage.reportsDirectory='.length);
+  else if (a === '-t' && i + 1 < args.length) filterPat = args[++i];
+}
+
+const srcFile = path.join(cwd, srcRel);
+const testFile = path.join(cwd, testRel);
+const srcText = fs.readFileSync(srcFile, 'utf8');
+
+if (covEnabled && covDir) {
+  fs.mkdirSync(covDir, { recursive: true });
+  const istanbul = {
+    [srcFile]: {
+      path: srcFile,
+      statementMap: { '0': { start: { line: 1, column: 0 }, end: { line: 1, column: 20 } } },
+      fnMap: { '0': { name: pkgId, decl: { start: { line: 1, column: 0 }, end: { line: 1, column: 10 } }, loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 20 } }, line: 1 } },
+      branchMap: {},
+      s: { '0': 1 },
+      f: { '0': 1 },
+      b: {},
+    },
+  };
+  fs.writeFileSync(path.join(covDir, 'coverage-final.json'), JSON.stringify(istanbul));
+} else if (cfgFile && cfgFile.endsWith('vitest.cov.mjs')) {
+  const setupSrc = fs.readFileSync(path.join(path.dirname(cfgFile), 'setup-cov.mjs'), 'utf8');
+  const m = setupSrc.match(/const runDir = ("[^"]+");/);
+  const v8Dir = m ? JSON.parse(m[1]) : path.dirname(cfgFile);
+  fs.mkdirSync(v8Dir, { recursive: true });
+  const snap = {
+    result: [{
+      scriptId: pkgId,
+      url: pathToFileURL(srcFile).href,
+      functions: [{ functionName: pkgId, ranges: [{ startOffset: 0, endOffset: srcText.length, count: 1 }], isBlockCoverage: true }],
+    }],
+  };
+  fs.writeFileSync(path.join(v8Dir, 'v8-' + pkgId + '.json'), JSON.stringify(snap));
+}
+
+if (pkgId === 'web' && filterPat === 'WEB_NO_TESTS') {
+  const report = {
+    numTotalTestSuites: 0, numPassedTestSuites: 0, numFailedTestSuites: 0,
+    numTotalTests: 0, numPassedTests: 0, numFailedTests: 0,
+    numPendingTests: 0, numTodoTests: 0, startTime: Date.now(), success: true, testResults: [],
+  };
+  if (outFile) { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, JSON.stringify(report)); }
+  process.exit(0);
+}
+
+const shouldFail = (pkgId === 'desktop' && filterPat === 'DESKTOP_FAIL');
+const passN = shouldFail ? 0 : passCount;
+const failN = shouldFail ? 1 : 0;
+const report = {
+  numTotalTestSuites: 1,
+  numPassedTestSuites: shouldFail ? 0 : 1,
+  numFailedTestSuites: shouldFail ? 1 : 0,
+  numTotalTests: passN + failN,
+  numPassedTests: passN,
+  numFailedTests: failN,
+  numPendingTests: 0,
+  numTodoTests: 0,
+  startTime: Date.now(),
+  success: !shouldFail,
+  testResults: [{
+    name: testFile,
+    status: shouldFail ? 'failed' : 'passed',
+    startTime: Date.now(),
+    endTime: Date.now() + 1,
+    assertionResults: shouldFail ? [{
+      ancestorTitles: [pkgId],
+      title: 'desktop failure',
+      status: 'failed',
+      location: { line: 1, column: 1 },
+      failureMessages: ['AssertionError: expected 1 to equal 2\n    at ' + testFile + ':1:1'],
+    }] : [{
+      ancestorTitles: [pkgId],
+      title: 'ok',
+      status: 'passed',
+      failureMessages: [],
+    }],
+  }],
+};
+if (outFile) {
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  fs.writeFileSync(outFile, JSON.stringify(report));
+}
+process.exit(shouldFail ? 1 : 0);
+`
+		out, _ := strings.concatenate({hdr, body}, alloc)
+		return out
+	}
+
+	desk_shim := make_shim("desktop", "src/a.ts", "src/a.test.ts", 2, alloc)
+	defer delete(desk_shim, alloc)
+	_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "node_modules", ".bin", "vitest"}, desk_shim, alloc)
+	desk_bin, _ := os.join_path({tmp_dir, "apps", "desktop", "frontend", "node_modules", ".bin", "vitest"}, alloc)
+	defer delete(desk_bin, alloc)
+	testing.expect_value(t, os.chmod(desk_bin, os.perm(0o755)), nil)
+
+	web_shim := make_shim("web", "src/b.ts", "src/b.test.ts", 3, alloc)
+	defer delete(web_shim, alloc)
+	_write_file(t, tmp_dir, {"apps", "web", "node_modules", ".bin", "vitest"}, web_shim, alloc)
+	web_bin, _ := os.join_path({tmp_dir, "apps", "web", "node_modules", ".bin", "vitest"}, alloc)
+	defer delete(web_bin, alloc)
+	testing.expect_value(t, os.chmod(web_bin, os.perm(0o755)), nil)
+
+	web_marker, _ := os.join_path({tmp_dir, "apps", "web", "ran.marker"}, alloc)
+	defer delete(web_marker, alloc)
+
+	// 1. Full run across both frontends (skipping pure-types `packages/types/`!):
+	//    Aggregated passed=5, total=5, suites=2/2 + merged Path B `mimir-v8` coverage across BOTH frontends!
+	{
+		c := _run_capture({"test", "--coverage", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "two-frontend mimir-v8 failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":5`), "expected aggregated passed=5, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suites_passed":2`), "expected suites_passed=2, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"files_total":2`), "expected 2 files in merged mimir-v8 coverage, got: %s", c.stdout)
+		testing.expect(t, !strings.contains(c.stdout, "RUNNER_NOT_FOUND"), "pure-types package must be skipped cleanly")
+	}
+
+	// 2. Path A (`--coverage-provider v8`) merges BOTH frontends' Istanbul reports!
+	{
+		c := _run_capture({"test", "--coverage", "--coverage-provider", "v8", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "two-frontend Path A v8 failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"provider":"vitest-v8"`), "expected vitest-v8 provider, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"files_total":2`), "expected 2 files in merged Path A coverage, got: %s", c.stdout)
+	}
+
+	// 3. Status precedence: `Pass` (desktop) + `No_Tests` (web) == `Pass`!
+	{
+		c := _run_capture({"test", "-t", "WEB_NO_TESTS", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "Pass + No_Tests must exit Ok: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"status":"pass"`), "Pass + No_Tests must aggregate to pass, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":2`), "expected passed=2, got: %s", c.stdout)
+	}
+
+	// 4. Failure without `--bail` runs BOTH frontends (failed=1, passed=3, total=4).
+	_ = os.remove(web_marker)
+	{
+		c := _run_capture({"test", "-t", "DESKTOP_FAIL", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expectf(t, strings.contains(c.stdout, `"status":"fail"`), "expected fail status, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":3`), "without --bail web must still run, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"failed":1`), "expected failed=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"file":"apps/desktop/frontend/src/a.test.ts"`), "failure file must be repo-relative, got: %s", c.stdout)
+		testing.expect(t, os.is_file(web_marker), "web ran when --bail was not set")
+	}
+
+	// 5. Failure WITH `--bail` stops immediately after `apps/desktop/frontend` fails (NEVER runs `apps/web`!).
+	_ = os.remove(web_marker)
+	{
+		c := _run_capture({"test", "-t", "DESKTOP_FAIL", "--bail", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expectf(t, strings.contains(c.stdout, `"failed":1`), "expected failed=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":0`), "with --bail web must NOT run, got: %s", c.stdout)
+		testing.expect(t, !os.exists(web_marker), "apps/web must NOT be executed after --bail in pkg 1")
+	}
+
+	// 6. Classic subdirectory `mimir init` inside hoisted monorepo (unchanged!):
+	//    `mono/node_modules/.bin/vitest` hoisted above `mono/packages/sub/mimir.toml` (sub has package.json without vitest).
+	mono_dir, merr := os.make_directory_temp("", "mimir-cli-classic-sub-*", alloc)
+	testing.expect_value(t, merr, nil)
+	if merr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(mono_dir)
+		delete(mono_dir, alloc)
+	}
+	_write_file(t, mono_dir, {"node_modules", ".bin", "vitest"}, desk_shim, alloc)
+	hoisted_bin, _ := os.join_path({mono_dir, "node_modules", ".bin", "vitest"}, alloc)
+	defer delete(hoisted_bin, alloc)
+	testing.expect_value(t, os.chmod(hoisted_bin, os.perm(0o755)), nil)
+
+	_write_file(t, mono_dir, {"packages", "sub", "mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "**/node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+	_write_file(t, mono_dir, {"packages", "sub", "package.json"}, `{"name":"sub-pkg"}`, alloc)
+	_write_file(t, mono_dir, {"packages", "sub", "src", "a.ts"}, "export const x = 1;\n", alloc)
+	_write_file(t, mono_dir, {"packages", "sub", "src", "a.test.ts"}, "export const t = 1;\n", alloc)
+
+	sub_dir, _ := os.join_path({mono_dir, "packages", "sub"}, alloc)
+	defer delete(sub_dir, alloc)
+	{
+		c := _run_capture({"test", "--json"}, sub_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "classic subdirectory mimir init must still find hoisted vitest: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":2`), "expected passed=2, got: %s", c.stdout)
+	}
+}

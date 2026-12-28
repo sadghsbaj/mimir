@@ -235,9 +235,21 @@ _collect_git_changed_files :: proc(
 		if !is_existing_file {
 			// A workspace-included file was deleted or renamed away: escalate to full workspace
 			// so broken importers/tests are ALWAYS caught even on a cold `.mimir/cache`.
-			res.escalated = true
-			if res.escalation_reason == .None {
-				res.escalation_reason = .Deleted_Or_Renamed
+			// When `skip_workspace_include` is enabled (e.g. `mimir test --changed`), avoid
+			// spuriously escalating JS/TS tests on deletion of non-JS files outside `[workspace].include`
+			// (such as `crates/foo/Cargo.toml` or `apps/android/build.gradle`).
+			should_escalate_del := true
+			if opts.skip_workspace_include && len(cfg.workspace.include) > 0 {
+				if !workspace.glob_set_matches(&include_set, owned_rel, false) &&
+				   !_is_js_ts_web_path(owned_rel) {
+					should_escalate_del = false
+				}
+			}
+			if should_escalate_del {
+				res.escalated = true
+				if res.escalation_reason == .None {
+					res.escalation_reason = .Deleted_Or_Renamed
+				}
 			}
 			continue
 		}
@@ -348,6 +360,30 @@ _is_git_changed_escalation_file :: proc(
 		}
 	}
 
+	return false
+}
+
+@(private = "file", rodata)
+_JS_TS_WEB_EXTS := [?]string{
+	".js", ".mjs", ".cjs", ".jsx",
+	".ts", ".mts", ".cts", ".tsx",
+	".svelte", ".vue", ".astro",
+	".css", ".scss", ".sass", ".less",
+	".json", ".jsonc", ".html", ".htm",
+}
+
+// Returns true iff `rel_path` has a JS/TS/web-frontend file extension (used to avoid
+// spuriously escalating JS tests when Rust/Android/native files change or are deleted).
+@(private = "package", require_results)
+_is_js_ts_web_path :: proc(rel_path: string) -> bool {
+	if len(rel_path) == 0 {
+		return false
+	}
+	for ext in _JS_TS_WEB_EXTS {
+		if strings.has_suffix(rel_path, ext) {
+			return true
+		}
+	}
 	return false
 }
 

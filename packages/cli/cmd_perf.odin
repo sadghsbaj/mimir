@@ -336,25 +336,28 @@ _cmd_perf_run :: proc(
 
 	rep := perf.run_node_perf(
 		perf.Node_Run_Options{
-			project_root = cfg.project_root,
-			cache_dir    = cache_rel,
-			node_binary  = node_bin,
-			targets      = resolved_targets[:],
-			filter       = filter,
-			args_json    = args_json,
-			clone_args   = clone_args,
-			iterations   = iterations,
-			warmup_ms    = warmup_ms,
-			time_ms      = time_ms,
-			cpu_ms       = cpu_ms,
-			alloc_ms     = alloc_ms,
-			top_n        = top_n,
-			no_profile   = no_profile,
-			no_leak      = no_leak,
-			leak_cycles  = leak_cycles,
-			stub_assets  = stub_assets,
-			timeout_ms   = timeout_ms,
-			fail_on_leak = fail_on_leak,
+			project_root      = cfg.project_root,
+			cache_dir         = cache_rel,
+			workspace_include = cfg.workspace.include,
+			workspace_ignore  = cfg.workspace.ignore,
+			respect_gitignore = cfg.workspace.respect_gitignore,
+			node_binary       = node_bin,
+			targets           = resolved_targets[:],
+			filter            = filter,
+			args_json         = args_json,
+			clone_args        = clone_args,
+			iterations        = iterations,
+			warmup_ms         = warmup_ms,
+			time_ms           = time_ms,
+			cpu_ms            = cpu_ms,
+			alloc_ms          = alloc_ms,
+			top_n             = top_n,
+			no_profile        = no_profile,
+			no_leak           = no_leak,
+			leak_cycles       = leak_cycles,
+			stub_assets       = stub_assets,
+			timeout_ms        = timeout_ms,
+			fail_on_leak      = fail_on_leak,
 		},
 		allocator,
 	)
@@ -654,6 +657,16 @@ _cmd_perf_e2e :: proc(
 	e2e_cfg := cfg.test.e2e
 	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 
+	e2e_cwd, owns_e2e_cwd, cwd_err, cwd_ok := _resolve_e2e_dev_server_cwd(&cfg, allocator)
+	if !cwd_ok {
+		_emit_perf_error(io_ctx, json_mode, "X9114", cwd_err)
+		delete(cwd_err, allocator)
+		return .Usage_Or_Config
+	}
+	defer if owns_e2e_cwd {
+		delete(e2e_cwd, allocator)
+	}
+
 	if len(scenario_arg) == 0 && !has_url && len(e2e_cfg.start_command) == 0 && (!has_disk_cfg || len(e2e_cfg.url) == 0) {
 		_emit_perf_error(io_ctx, json_mode, "X19201", "error: 'perf e2e' requires a .e2e.toml scenario or '--url <url>'")
 		return .Usage_Or_Config
@@ -734,7 +747,7 @@ _cmd_perf_e2e :: proc(
 				ready_contains     = e2e_cfg.ready_contains,
 				ready_url_pattern  = e2e_cfg.ready_url_pattern,
 				start_command      = e2e_cfg.start_command,
-				cwd                = cfg.project_root,
+				cwd                = e2e_cwd,
 				startup_timeout_ms = e2e_cfg.ready_timeout_ms,
 				reuse_existing     = e2e_cfg.reuse_existing_server,
 			},

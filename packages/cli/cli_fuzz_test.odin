@@ -325,3 +325,66 @@ export function alwaysErr(x: number): number {
 	_ = _fuzz_cli_expect_strict_jsonl(t, out)
 	testing.expect(t, strings.contains(out, `,"runs":6,`), "CLI --runs must override JSDoc runs=5000")
 }
+
+@(test)
+test_polyglot_root_cli_fuzz_auto_discover_and_alias :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, terr := os.make_directory_temp("", "mimir-cli-fuzz-polyglot-*", alloc)
+	testing.expect_value(t, terr, nil)
+	if terr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	// Polyglot root `mimir.toml` restricting `[workspace]` to `apps/desktop/frontend/**` and ignoring `crates/**`.
+	f_toml := _fuzz_cli_write_file(t, root, "mimir.toml",
+		"[workspace]\n" +
+		"include = [\"apps/desktop/frontend/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\", \"crates/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n",
+	)
+	defer delete(f_toml, alloc)
+
+	f_bad := _fuzz_cli_write_file(t, root, "crates/rust_pkg/ignored.prop.ts", "export function propIgnored() { throw new Error('must not run'); }\n")
+	defer delete(f_bad, alloc)
+
+	f_pkg := _fuzz_cli_write_file(t, root, "apps/desktop/frontend/package.json", `{"name":"frontend","type":"module"}` + "\n")
+	defer delete(f_pkg, alloc)
+	f_ts := _fuzz_cli_write_file(t, root, "apps/desktop/frontend/tsconfig.json", `{"files":[],"references":[{"path":"./tsconfig.app.json"}]}` + "\n")
+	defer delete(f_ts, alloc)
+	f_ts_app := _fuzz_cli_write_file(t, root, "apps/desktop/frontend/tsconfig.app.json", `{
+	"compilerOptions": {
+		"strict": true,
+		"paths": { "@/*": ["./src/*"] }
+	},
+	"include": ["src"]
+}` + "\n")
+	defer delete(f_ts_app, alloc)
+	f_cwd := _fuzz_cli_write_file(t, root, "apps/desktop/frontend/pkg-cwd.txt", "ok-fe")
+	defer delete(f_cwd, alloc)
+	f_lib := _fuzz_cli_write_file(t, root, "apps/desktop/frontend/src/calc.ts", "export function doubleVal(n: number): number { return n * 2; }\n")
+	defer delete(f_lib, alloc)
+	f_prop := _fuzz_cli_write_file(t, root, "apps/desktop/frontend/src/calc.prop.ts",
+		"import fs from \"node:fs\";\n" +
+		"import { doubleVal } from \"@/calc\";\n" +
+		"const tag = fs.readFileSync(\"pkg-cwd.txt\", \"utf8\").trim();\n" +
+		"export function propDouble(n: number): void {\n" +
+		"  if (tag !== \"ok-fe\") throw new Error(\"wrong cwd: \" + process.cwd());\n" +
+		"  if (Number.isFinite(n) && doubleVal(n) !== n * 2) throw new Error(\"mismatch\");\n" +
+		"}\n",
+	)
+	defer delete(f_prop, alloc)
+
+	code, out, err_out := _run_fuzz_cli(root, {"--runs", "20", "--seed", "7", "--allow-throws", "none", "--json"})
+	defer delete(out, alloc)
+	defer delete(err_out, alloc)
+	testing.expectf(t, code == .Ok, "polyglot CLI fuzz failed: code=%v stderr=%q stdout=%q", code, err_out, out)
+	testing.expect_value(t, err_out, "")
+	_ = _fuzz_cli_expect_strict_jsonl(t, out)
+	testing.expect(t, strings.contains(out, `"export":"propDouble"`), "must discover and run frontend propDouble")
+	testing.expect(t, !strings.contains(out, "propIgnored"), "must NOT discover ignored crates/ prop file")
+}

@@ -1922,3 +1922,277 @@ patterns = ["fuzz/**/*.ts", "**/*.prop.*", "**/*.fuzz.*"]
 		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/dead.ts"))
 	}
 }
+
+// =============================================================================
+// Polyglot Root Discovery, Child Config Probing & Cross-Package Isolation (P0-4, P1-8)
+// =============================================================================
+
+@(test)
+test_polyglot_single_frontend_both_include_modes :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "polyglot-single-fe")
+	defer _cleanup_temp_project(dir)
+
+	// Polyglot root: NO root package.json and NO root tsconfig.json.
+	_write_project_file(t, dir, "apps/desktop/frontend/package.json", `{
+		"name": "desktop-frontend",
+		"private": true,
+		"dependencies": {
+			"react": "^18.3.0",
+			"react-dom": "^18.3.0",
+			"zod": "^3.23.0",
+			"unused-runtime-dep": "^1.0.0"
+		},
+		"devDependencies": {
+			"vite": "^6.0.0",
+			"@vitejs/plugin-react": "^4.3.0",
+			"vitest": "^2.0.0",
+			"unused-dev-dep": "^1.0.0"
+		},
+		"scripts": {
+			"test": "vitest run"
+		}
+	}`)
+	_write_project_file(t, dir, "apps/desktop/frontend/tsconfig.json", `{
+		"compilerOptions": {
+			"jsx": "react-jsx",
+			"paths": {
+				"@/*": ["./src/*"]
+			}
+		}
+	}`)
+	_write_project_file(t, dir, "apps/desktop/frontend/vite.config.ts", `
+		import { defineConfig } from "vite";
+		import react from "@vitejs/plugin-react";
+		export default defineConfig({ plugins: [react()] });
+	`)
+	_write_project_file(t, dir, "apps/desktop/frontend/src/lib/model.ts", `
+		import { z } from "zod";
+		export const Item = z.object({ id: z.string() });
+	`)
+	_write_project_file(t, dir, "apps/desktop/frontend/src/App.tsx", `
+		import { Item } from "@/lib/model";
+		export function App() { return <div>{String(Item)}</div>; }
+	`)
+	_write_project_file(t, dir, "apps/desktop/frontend/src/main.tsx", `
+		import { createRoot } from "react-dom/client";
+		import { App } from "@/App";
+		createRoot(document.getElementById("root")!).render(<App />);
+	`)
+	_write_project_file(t, dir, "apps/desktop/frontend/src/orphan.ts", `
+		export const dead = 1;
+	`)
+
+	// 1. Wide include: `apps/desktop/frontend/**`
+	{
+		inc := [1]string{"apps/desktop/frontend/**"}
+		res := analyze_unused(Unused_Options{
+			root_dir = dir,
+			include  = inc[:],
+		})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, res.workspaces_found, u32(2))
+		// Zero unresolved @/* aliases (X17008).
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+		// Only orphan.ts is flagged X17001 (NOT main.tsx, App.tsx, model.ts, vite.config.ts).
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "apps/desktop/frontend/src/orphan.ts"))
+		// Used deps credited (react, react-dom, zod, vite, @vitejs/plugin-react, vitest), unused flagged.
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "unused-runtime-dep", "apps/desktop/frontend/package.json"))
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "unused-dev-dep", "apps/desktop/frontend/package.json"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "react"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "react-dom"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "zod"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "vite"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@vitejs/plugin-react"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "vitest"))
+	}
+
+	// 2. Narrowed src-only include: `apps/desktop/frontend/src/**` (vite.config.ts is OUTSIDE include!)
+	{
+		inc := [1]string{"apps/desktop/frontend/src/**"}
+		res := analyze_unused(Unused_Options{
+			root_dir = dir,
+			include  = inc[:],
+		})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, res.workspaces_found, u32(2))
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "apps/desktop/frontend/src/orphan.ts"))
+		// vite.config.ts MUST still be discovered at depth-1 of apps/desktop/frontend and credit its deps!
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "vite"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@vitejs/plugin-react"))
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "unused-runtime-dep", "apps/desktop/frontend/package.json"))
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "unused-dev-dep", "apps/desktop/frontend/package.json"))
+	}
+}
+
+@(test)
+test_polyglot_two_frontends_strict_cross_package_isolation :: proc(t: ^testing.T) {
+	dir := _make_temp_project(t, "polyglot-two-fe-isolation")
+	defer _cleanup_temp_project(dir)
+
+	// NO root package.json; two independent polyglot packages: apps/desktop/frontend and apps/web.
+	_write_project_file(t, dir, "apps/desktop/frontend/package.json", `{
+		"name": "desktop-fe",
+		"dependencies": {
+			"react": "^18.3.0",
+			"zod": "^3.23.0"
+		},
+		"devDependencies": {
+			"@types/node": "^22.0.0"
+		}
+	}`)
+	_write_project_file(t, dir, "apps/desktop/frontend/tsconfig.json", `{
+		"compilerOptions": {
+			"jsx": "react-jsx",
+			"paths": { "@/*": ["./src/*"] }
+		}
+	}`)
+	_write_project_file(t, dir, "apps/desktop/frontend/src/util.ts", `
+		import fs from "node:fs";
+		import { z } from "zod";
+		export const check = (s: string) => z.string().parse(fs.existsSync(s) ? s : "");
+	`)
+	_write_project_file(t, dir, "apps/desktop/frontend/src/main.tsx", `
+		import { check } from "@/util";
+		export function Main() { return <div>{check("a")}</div>; }
+	`)
+
+	_write_project_file(t, dir, "apps/web/package.json", `{
+		"name": "web-srv",
+		"dependencies": {
+			"zod": "^3.23.0",
+			"react": "^18.3.0",
+			"hono": "^4.0.0"
+		},
+		"devDependencies": {
+			"@types/node": "^22.0.0"
+		}
+	}`)
+	_write_project_file(t, dir, "apps/web/tsconfig.json", `{
+		"compilerOptions": {
+			"paths": { "~/*": ["./src/*"] }
+		}
+	}`)
+	_write_project_file(t, dir, "apps/web/src/routes.ts", `
+		import { Hono } from "hono";
+		export const app = new Hono();
+	`)
+	_write_project_file(t, dir, "apps/web/src/index.ts", `
+		import { app } from "~/routes";
+		console.log(app);
+	`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect(t, !res.oom_hit)
+	testing.expect_value(t, res.workspaces_found, u32(3))
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+	testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+
+	// Strict P1-8 isolation:
+	// - apps/desktop/frontend uses zod, react (via .tsx), and node:fs -> 0 unused deps there!
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "zod", "apps/desktop/frontend/package.json"))
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "react", "apps/desktop/frontend/package.json"))
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@types/node", "apps/desktop/frontend/package.json"))
+
+	// - apps/web uses ONLY hono -> zod, react, AND @types/node MUST all be flagged in apps/web/package.json!
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "zod", "apps/web/package.json"), "zod from frontend must NOT credit apps/web")
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "react", "apps/web/package.json"), "TSX in frontend must NOT credit react in non-JSX apps/web")
+	testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@types/node", "apps/web/package.json"), "node:fs in frontend must NOT credit @types/node in apps/web")
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "hono", "apps/web/package.json"))
+}
+
+@(test)
+test_polyglot_nested_mimir_toml_and_classic_root_unchanged :: proc(t: ^testing.T) {
+	// 1. Polyglot root skips nested subdirectory containing its own `mimir.toml`, while running
+	//    directly inside that subdirectory (classic root package.json) works 100% unchanged.
+	{
+		dir := _make_temp_project(t, "polyglot-nested-mimir")
+		defer _cleanup_temp_project(dir)
+
+		// Active polyglot frontend (no nested mimir.toml)
+		_write_project_file(t, dir, "apps/web/package.json", `{
+			"name": "web",
+			"dependencies": { "used-web": "^1.0.0", "dead-web": "^1.0.0" }
+		}`)
+		_write_project_file(t, dir, "apps/web/src/index.ts", `
+			import "used-web";
+			export const ok = 1;
+		`)
+
+		// Standalone nested subproject with its OWN mimir.toml
+		_write_project_file(t, dir, "apps/desktop/frontend/mimir.toml", `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+`)
+		_write_project_file(t, dir, "apps/desktop/frontend/package.json", `{
+			"name": "nested-fe",
+			"dependencies": { "nested-unused-dep": "^1.0.0" }
+		}`)
+		_write_project_file(t, dir, "apps/desktop/frontend/vite.config.ts", `
+			import "nested-config-dep";
+			export default {};
+		`)
+		_write_project_file(t, dir, "apps/desktop/frontend/src/main.tsx", `export const a = 1;`)
+		_write_project_file(t, dir, "apps/desktop/frontend/src/orphan.ts", `export const b = 2;`)
+
+		// A. From polyglot root: ONLY apps/web is discovered; apps/desktop/frontend is skipped!
+		root_res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&root_res)
+
+		testing.expect(t, !root_res.oom_hit)
+		testing.expect_value(t, root_res.workspaces_found, u32(2))
+		testing.expect(t, _has_diag(&root_res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "dead-web", "apps/web/package.json"))
+		testing.expect(t, !_has_diag(&root_res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "nested-unused-dep"), "nested mimir.toml package must be skipped from parent root")
+		testing.expect(t, !_has_diag(&root_res, lint_core.DIAG_X_LINT_UNUSED_FILES, "apps/desktop/frontend/src/orphan.ts"), "nested mimir.toml files must be skipped from parent root")
+
+		// B. Running directly inside apps/desktop/frontend (classic root package.json): unchanged!
+		nested_root := fmt.aprintf("%s/apps/desktop/frontend", dir, allocator = context.allocator)
+		defer delete(nested_root, context.allocator)
+
+		nested_res := analyze_unused(Unused_Options{root_dir = nested_root})
+		defer unused_result_destroy(&nested_res)
+
+		testing.expect(t, !nested_res.oom_hit)
+		testing.expect_value(t, nested_res.workspaces_found, u32(1))
+		testing.expect(t, _has_diag(&nested_res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "nested-unused-dep", "package.json"))
+		testing.expect(t, _has_diag(&nested_res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/orphan.ts"))
+	}
+
+	// 2. Classic root `package.json` repo (no workspaces globs) with an unrelated nested
+	//    `examples/demo/package.json` does NOT auto-discover sub-packages (100% unchanged!).
+	{
+		dir := _make_temp_project(t, "classic-root-pkg")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "classic-app",
+			"dependencies": { "root-used": "^1.0.0" }
+		}`)
+		_write_project_file(t, dir, "src/index.ts", `
+			import "root-used";
+			export const ok = 1;
+		`)
+		_write_project_file(t, dir, "examples/demo/package.json", `{
+			"name": "demo",
+			"dependencies": { "demo-unused": "^1.0.0" }
+		}`)
+		_write_project_file(t, dir, "examples/demo/src/index.ts", `export const demo = 1;`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, res.workspaces_found, u32(1))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "demo-unused"))
+	}
+}

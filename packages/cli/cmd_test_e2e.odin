@@ -412,6 +412,20 @@ _cmd_test_e2e :: proc(
 
 	e2e_cfg := cfg.test.e2e
 
+	e2e_cwd, owns_e2e_cwd, cwd_err, cwd_ok := _resolve_e2e_dev_server_cwd(&cfg, allocator)
+	if !cwd_ok {
+		if has_replay {
+			_emit_chaos_cli_error(io_ctx, json_mode, "X9114", cwd_err, allocator)
+		} else {
+			_emit_e2e_error(io_ctx, json_mode, "X9114", cwd_err)
+		}
+		delete(cwd_err, allocator)
+		return .Usage_Or_Config
+	}
+	defer if owns_e2e_cwd {
+		delete(e2e_cwd, allocator)
+	}
+
 	merged_chrome_args, mca_ok := _merge_chrome_args(e2e_cfg.chrome_args, cli_chrome_args[:], allocator)
 	if !mca_ok {
 		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
@@ -486,7 +500,7 @@ _cmd_test_e2e :: proc(
 					ready_contains     = e2e_cfg.ready_contains,
 					ready_url_pattern  = e2e_cfg.ready_url_pattern,
 					start_command      = e2e_cfg.start_command,
-					cwd                = cfg.project_root,
+					cwd                = e2e_cwd,
 					startup_timeout_ms = e2e_cfg.ready_timeout_ms,
 					reuse_existing     = e2e_cfg.reuse_existing_server,
 				},
@@ -615,7 +629,7 @@ _cmd_test_e2e :: proc(
 				return code
 			}
 		} else {
-			if code := _discover_e2e_dir_scenarios(cfg.project_root, e2e_cfg.dir, e2e_cfg.pattern, &scenario_files, json_mode, io_ctx, allocator); code != .Ok {
+			if code := _discover_e2e_dir_scenarios(&cfg, e2e_cwd, &scenario_files, json_mode, io_ctx, allocator); code != .Ok {
 				return code
 			}
 		}
@@ -712,7 +726,7 @@ _cmd_test_e2e :: proc(
 				ready_contains     = e2e_cfg.ready_contains,
 				ready_url_pattern  = e2e_cfg.ready_url_pattern,
 				start_command      = e2e_cfg.start_command,
-				cwd                = cfg.project_root,
+				cwd                = e2e_cwd,
 				startup_timeout_ms = e2e_cfg.ready_timeout_ms,
 				reuse_existing     = e2e_cfg.reuse_existing_server,
 			},
@@ -1166,17 +1180,122 @@ _collect_e2e_explicit_paths :: proc(
 	return .Ok
 }
 
+// Resolve `[test.e2e].cwd` strictly inside `cfg.project_root`.
+// When `cfg.test.e2e.cwd` is empty, preserves `cfg.project_root` verbatim so existing
+// commands (e.g. `pnpm --dir apps/web ...`) keep exact compatibility.
+@(private = "package", require_results)
+_resolve_e2e_dev_server_cwd :: proc(
+	cfg: ^config.Config,
+	allocator: mem.Allocator,
+) -> (
+	cwd: string,
+	owned: bool,
+	err_msg: string,
+	ok: bool,
+) {
+	if len(cfg.test.e2e.cwd) == 0 {
+		return cfg.project_root, false, "", true
+	}
+	canon_cwd, confined := workspace.confine_subdir_in_root(cfg.project_root, cfg.test.e2e.cwd, allocator)
+	if !confined {
+		msg := fmt.aprintf(
+			"E[X9114] invalid [test.e2e].cwd '%s': must resolve to an existing directory strictly inside project root",
+			cfg.test.e2e.cwd,
+			allocator = allocator,
+		)
+		return "", false, msg, false
+	}
+	return canon_cwd, true, "", true
+}
+
+// Resolve the scenario directory for auto-discovery:
+// - Existing `<project_root>/<dir>` or any explicit non-default `dir` is kept 100% literal.
+// - When `dir == "tests/e2e"` (default) and `<project_root>/tests/e2e` does not exist:
+//   1. If `[test.e2e].cwd` is set and `<e2e_cwd>/tests/e2e` exists inside `project_root`, use it.
+//   2. Else if `<project_root>/package.json` does not exist and workspace discovery finds a single
+//      JS package root `<pkg_root>` containing `tests/e2e`, use `<pkg_root>/tests/e2e`.
+@(private = "package", require_results)
+_resolve_e2e_scenario_dir :: proc(
+	cfg: ^config.Config,
+	e2e_cwd: string,
+	allocator: mem.Allocator,
+) -> (
+	dir_path: string,
+	owned: bool,
+	ok: bool,
+) {
+	rel_dir := cfg.test.e2e.dir
+	resolved, res_owned, res_ok := _resolve_path_from_dir(cfg.project_root, rel_dir, allocator)
+	if !res_ok {
+		return "", false, false
+	}
+	if os.is_directory(resolved) || rel_dir != config.DEFAULT_TEST_E2E_DIR {
+		return resolved, res_owned, true
+	}
+
+	if len(cfg.test.e2e.cwd) > 0 && len(e2e_cwd) > 0 {
+		if cand, jerr := os.join_path({e2e_cwd, config.DEFAULT_TEST_E2E_DIR}, allocator); jerr == .None {
+			canon_cand, confined := workspace.confine_subdir_in_root(cfg.project_root, cand, allocator)
+			delete(cand, allocator)
+			if confined {
+				if res_owned {
+					delete(resolved, allocator)
+				}
+				return canon_cand, true, true
+			}
+		}
+	}
+
+	has_root_pkg := false
+	if root_pkg, rerr := os.join_path({cfg.project_root, "package.json"}, allocator); rerr == .None {
+		has_root_pkg = os.exists(root_pkg)
+		delete(root_pkg, allocator)
+	}
+	if !has_root_pkg {
+		pkgs, pkgs_ok := workspace.discover_workspace_package_roots(
+			cfg.project_root,
+			cfg.workspace.include,
+			cfg.workspace.ignore,
+			cfg.workspace.respect_gitignore,
+			allocator,
+		)
+		if pkgs_ok {
+			defer {
+				for p in pkgs {
+					delete(p, allocator)
+				}
+				delete(pkgs, allocator)
+			}
+			if len(pkgs) == 1 {
+				if cand, jerr := os.join_path({pkgs[0], config.DEFAULT_TEST_E2E_DIR}, allocator); jerr == .None {
+					canon_cand, confined := workspace.confine_subdir_in_root(cfg.project_root, cand, allocator)
+					delete(cand, allocator)
+					if confined {
+						if res_owned {
+							delete(resolved, allocator)
+						}
+						return canon_cand, true, true
+					}
+				}
+			}
+		}
+	}
+
+	return resolved, res_owned, true
+}
+
 @(private = "file", require_results)
 _discover_e2e_dir_scenarios :: proc(
-	project_root: string,
-	rel_dir: string,
-	patterns: []string,
+	cfg: ^config.Config,
+	e2e_cwd: string,
 	out_files: ^[dynamic]string,
 	json_mode: bool,
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
-	dir_path, owned, ok := _resolve_path_from_dir(project_root, rel_dir, allocator)
+	rel_dir := cfg.test.e2e.dir
+	patterns := cfg.test.e2e.pattern
+	dir_path, owned, ok := _resolve_e2e_scenario_dir(cfg, e2e_cwd, allocator)
 	if !ok {
 		msg := fmt.aprintf("error: failed to resolve E2E directory '%s'", rel_dir, allocator = allocator)
 		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, msg)

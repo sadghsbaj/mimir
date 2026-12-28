@@ -8,7 +8,6 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
-import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -19,6 +18,7 @@ import "mimir:source"
 import cdp "mimir_browser:cdp"
 import bproc "mimir_browser:proc"
 import json "../json"
+import workspace "../workspace"
 
 // =============================================================================
 // Binary IPC Framing ("MMPF" + u8 type + 3B pad + u32 LE length, 32 MiB cap)
@@ -859,64 +859,104 @@ _is_bench_suite_file :: proc(name: string) -> bool {
 }
 
 @(private = "file")
-_WALK_BENCH_MAX_DEPTH :: 64
-
-@(private = "file")
-_Walk_Dir_Entry :: struct {
-	name: string,
-	type: os.File_Type,
+@(rodata)
+_BENCH_HARD_IGNORE_GLOBS := [3]string{
+	"**/node_modules/**",
+	"**/.git/**",
+	"**/.mimir/**",
 }
 
 @(private = "package")
-_walk_bench_files :: proc(dir: string, out: ^[dynamic]string, allocator: mem.Allocator, depth: int = 0, skip_abs: string = "") {
-	if depth > _WALK_BENCH_MAX_DEPTH {
+_walk_bench_files :: proc(
+	dir: string,
+	out: ^[dynamic]string,
+	allocator: mem.Allocator,
+	project_root: string = "",
+	include: []string = nil,
+	ignore: []string = nil,
+	respect_gitignore: bool = false,
+	cache_dir: string = "",
+) {
+	if len(dir) == 0 || out == nil {
 		return
 	}
-	if len(skip_abs) > 0 && dir == skip_abs {
-		return
-	}
-	entries, err := os.read_all_directory_by_path(dir, allocator)
-	if err != nil {
-		return
-	}
-	defer os.file_info_slice_delete(entries, allocator)
 
-	items, ierr := make([dynamic]_Walk_Dir_Entry, 0, len(entries), allocator)
+	// Always skip node_modules, .git, and .mimir at any depth (plus dist when no workspace filters are set).
+	eff_ignore, ierr := make([dynamic]string, 0, len(ignore) + 4, allocator)
 	if ierr != .None {
 		return
 	}
-	defer delete(items)
+	defer delete(eff_ignore)
 
-	for fi in entries {
-		if fi.name == "." || fi.name == ".." || fi.name == "node_modules" || fi.name == ".git" || fi.name == ".mimir" || fi.name == "dist" {
-			continue
-		}
-		_, _ = append(&items, _Walk_Dir_Entry{name = fi.name, type = fi.type})
+	for pat in ignore {
+		_, _ = append(&eff_ignore, pat)
 	}
-	slice.sort_by(items[:], proc(a, b: _Walk_Dir_Entry) -> bool {
-		return a.name < b.name
-	})
+	for pat in _BENCH_HARD_IGNORE_GLOBS {
+		_, _ = append(&eff_ignore, pat)
+	}
+	if len(ignore) == 0 && len(include) == 0 {
+		_, _ = append(&eff_ignore, "**/dist/**")
+	}
 
-	for item in items {
-		// Never follow symlinks to prevent symlink directory loops.
-		if item.type == .Symlink {
-			continue
-		}
-		full, jerr := os.join_path({dir, item.name}, allocator)
-		if jerr != .None {
-			continue
-		}
-		if item.type == .Directory {
-			if len(skip_abs) == 0 || full != skip_abs {
-				_walk_bench_files(full, out, allocator, depth + 1, skip_abs)
+	skip_buf: [5]string
+	skip_count := 0
+	skip_buf[skip_count] = ".mimir"
+	skip_count += 1
+	skip_buf[skip_count] = "node_modules"
+	skip_count += 1
+	skip_buf[skip_count] = ".git"
+	skip_count += 1
+	if len(ignore) == 0 && len(include) == 0 {
+		skip_buf[skip_count] = "dist"
+		skip_count += 1
+	}
+	if len(cache_dir) > 0 {
+		skip_buf[skip_count] = cache_dir
+		skip_count += 1
+	}
+
+	wres, werr := workspace.walk_workspace(workspace.Walk_Options{
+		root_dir          = dir,
+		project_root      = project_root,
+		include           = include,
+		ignore            = eff_ignore[:],
+		skip_rel_dirs     = skip_buf[:skip_count],
+		respect_gitignore = respect_gitignore,
+		follow_symlinks   = false,
+	}, allocator)
+	if werr != .None {
+		return
+	}
+	defer workspace.walk_result_destroy(&wres)
+
+	for ent in wres.entries {
+		if _is_bench_suite_file(os.base(ent.abs_path)) {
+			cloned, cerr := strings.clone(ent.abs_path, allocator)
+			if cerr == .None {
+				_, _ = append(out, cloned)
 			}
-			delete(full, allocator)
-		} else if item.type == .Regular && _is_bench_suite_file(item.name) {
-			_, _ = append(out, full)
-		} else {
-			delete(full, allocator)
 		}
 	}
+}
+
+// Resolve the owning JS/TS package root for `target_abs` within `project_root`,
+// falling back to `fallback_cwd` when no owning `package.json` exists inside `project_root`.
+@(private = "file", require_results)
+_resolve_worker_cwd :: proc(
+	target_abs: string,
+	project_root: string,
+	fallback_cwd: string,
+	allocator: mem.Allocator,
+) -> (
+	dir: string,
+	owned: bool,
+) {
+	if len(project_root) > 0 && len(target_abs) > 0 {
+		if pkg_root, found := workspace.discover_owning_package_root(target_abs, project_root, allocator); found {
+			return pkg_root, true
+		}
+	}
+	return fallback_cwd, false
 }
 
 @(private = "file")
@@ -1459,34 +1499,43 @@ run_node_perf :: proc(
 			}
 
 			if os.is_directory(abs_p) {
-				skip_cache_abs := ""
-				if len(opts.project_root) > 0 && len(opts.cache_dir) > 0 {
-					if cj, cj_err := os.join_path({opts.project_root, opts.cache_dir}, allocator); cj_err == .None {
-						if ca, ca_err := os.get_absolute_path(cj, allocator); ca_err == nil {
-							skip_cache_abs = ca
-						}
-						delete(cj, allocator)
+				use_include := len(opts.targets) == 0
+				if !use_include && len(opts.project_root) > 0 {
+					if root_abs, rerr := os.get_absolute_path(opts.project_root, allocator); rerr == nil {
+						use_include = strings.trim_right(abs_p, "/") == strings.trim_right(root_abs, "/")
+						delete(root_abs, allocator)
 					}
 				}
-				defer if len(skip_cache_abs) > 0 {
-					delete(skip_cache_abs, allocator)
-				}
-				_walk_bench_files(abs_p, &files, allocator, 0, skip_cache_abs)
+				walk_include := opts.workspace_include if use_include else nil
+				_walk_bench_files(
+					abs_p,
+					&files,
+					allocator,
+					project_root      = opts.project_root,
+					include           = walk_include,
+					ignore            = opts.workspace_ignore,
+					respect_gitignore = opts.respect_gitignore,
+					cache_dir         = opts.cache_dir,
+				)
 			} else {
 				_, _ = append(&files, strings.clone(abs_p, allocator))
 			}
 
 			for fpath in files {
+				disc_cwd, owns_disc_cwd := _resolve_worker_cwd(fpath, opts.project_root, cwd, allocator)
 				exports, derr_msg, dok := _discover_file_exports(
 					node_bin,
 					worker_script,
-					cwd,
+					disc_cwd,
 					fpath,
 					opts.filter,
 					opts.stub_assets,
 					timeout_ms,
 					allocator,
 				)
+				if owns_disc_cwd {
+					delete(disc_cwd, allocator)
+				}
 				if !dok {
 					_, _ = append(&diags, Perf_Diag{
 						code     = DIAG_X_PERF_WORKER_ERROR,
@@ -1528,7 +1577,11 @@ run_node_perf :: proc(
 
 	// 4. Execute each resolved target in its OWN fresh isolated Node worker!
 	for rt in resolved {
-		r := _run_single_node_target(node_bin, worker_script, cwd, rt, opts, allocator)
+		run_cwd, owns_run_cwd := _resolve_worker_cwd(rt.abs_file, opts.project_root, cwd, allocator)
+		r := _run_single_node_target(node_bin, worker_script, run_cwd, rt, opts, allocator)
+		if owns_run_cwd {
+			delete(run_cwd, allocator)
+		}
 		if !r.ok {
 			has_fatal = true
 			_, _ = append(&diags, Perf_Diag{

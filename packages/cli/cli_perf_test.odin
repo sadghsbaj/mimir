@@ -6,6 +6,7 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -576,6 +577,183 @@ url = "/"
 		c := _perf_cli_run({"perf", "e2e", "rel.e2e.toml", "--runs", "1", "--json"}, tmp_dir, alloc)
 		defer _perf_cli_cap_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
+		_expect_valid_rfc8259_jsonl(t, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"type":"perf_e2e"`))
+	}
+}
+
+@(test)
+test_cli_perf_polyglot_workspace_include_and_owning_pkg_cwd :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-perf-polyglot-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Unreadable `crates/` directory with decoy bench that MUST never be opened.
+	crates_dir, _ := os.join_path({tmp_dir, "crates"}, alloc)
+	defer delete(crates_dir, alloc)
+	testing.expect_value(t, os.make_directory(crates_dir), nil)
+	crates_bench, _ := os.join_path({crates_dir, "bad.bench.ts"}, alloc)
+	defer delete(crates_bench, alloc)
+	testing.expect_value(t, os.write_entire_file(crates_bench, transmute([]u8)string("export function bad() { return 0; }\n")), nil)
+
+	c_crates, _ := strings.clone_to_cstring(crates_dir, alloc)
+	defer delete(c_crates, alloc)
+	testing.expect_value(t, posix.chmod(c_crates, {}), posix.result.OK)
+	defer _ = posix.chmod(c_crates, {.IRUSR, .IWUSR, .IXUSR})
+
+	// Frontend package under `apps/desktop/frontend/`.
+	fe_dir, _ := os.join_path({tmp_dir, "apps", "desktop", "frontend"}, alloc)
+	defer delete(fe_dir, alloc)
+	fe_src, _ := os.join_path({fe_dir, "src"}, alloc)
+	defer delete(fe_src, alloc)
+	testing.expect_value(t, os.make_directory_all(fe_src), nil)
+
+	pkg_path, _ := os.join_path({fe_dir, "package.json"}, alloc)
+	defer delete(pkg_path, alloc)
+	testing.expect_value(t, os.write_entire_file(pkg_path, transmute([]u8)string(`{"name":"fe","type":"module"}`)), nil)
+
+	bench_path, _ := os.join_path({fe_src, "math.bench.ts"}, alloc)
+	defer delete(bench_path, alloc)
+	bench_src := `import { realpathSync } from "node:fs";
+import { basename, dirname } from "node:path";
+
+export function verifyPkgCwd(): number {
+	const cwd = realpathSync(process.cwd());
+	if (basename(cwd) !== "frontend" || basename(dirname(cwd)) !== "desktop") {
+		throw new Error("wrong worker cwd: " + cwd);
+	}
+	let sum = 0;
+	for (let i = 0; i < 300; i++) sum += i;
+	return sum;
+}
+`
+	testing.expect_value(t, os.write_entire_file(bench_path, transmute([]u8)bench_src), nil)
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_toml := `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 0
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_toml), nil)
+
+	c := _perf_cli_run({"perf", "--warmup-ms", "0", "--iterations", "5", "--no-profile", "--no-leak", "--json"}, tmp_dir, alloc)
+	defer _perf_cli_cap_destroy(&c)
+	testing.expectf(t, c.code == .Ok, "expected Ok, got %v (stdout=%q stderr=%q)", c.code, c.stdout, c.stderr)
+	_expect_valid_rfc8259_jsonl(t, c.stdout)
+	testing.expect(t, strings.contains(c.stdout, "apps/desktop/frontend/src/math.bench.ts#verifyPkgCwd"))
+	testing.expect(t, !strings.contains(c.stdout, "crates"))
+}
+
+@(test)
+test_cli_perf_e2e_cwd_confinement_and_spawn_dir :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-perf-e2e-cwd-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	outside_dir, oerr := os.make_directory_temp("", "mimir-cli-perf-e2e-outside-*", alloc)
+	testing.expect_value(t, oerr, nil)
+	defer {
+		_ = os.remove_all(outside_dir)
+		delete(outside_dir, alloc)
+	}
+
+	// Create symlink pointing outside project_root.
+	escape_link, _ := os.join_path({tmp_dir, "escape-link"}, alloc)
+	defer delete(escape_link, alloc)
+	c_out, _ := strings.clone_to_cstring(outside_dir, alloc)
+	defer delete(c_out, alloc)
+	c_lnk, _ := strings.clone_to_cstring(escape_link, alloc)
+	defer delete(c_lnk, alloc)
+	testing.expect_value(t, posix.symlink(c_out, c_lnk), posix.result.OK)
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+
+	// 1. Escaping symlink `[test.e2e].cwd` MUST fail closed with exit 2 (`Usage_Or_Config`) and X9114.
+	esc_cfg := `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = []
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+cwd = "escape-link"
+url = "http://127.0.0.1:5173"
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)esc_cfg), nil)
+	{
+		c := _perf_cli_run({"perf", "e2e", "--json"}, tmp_dir, alloc)
+		defer _perf_cli_cap_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_rfc8259_jsonl(t, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, "X9114"))
+	}
+
+	// 2. Missing `[test.e2e].cwd` directory MUST fail closed with exit 2 (`Usage_Or_Config`) and X9114.
+	missing_cfg := `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = []
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+cwd = "apps/does-not-exist"
+url = "http://127.0.0.1:5173"
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)missing_cfg), nil)
+	{
+		c := _perf_cli_run({"perf", "e2e", "--json"}, tmp_dir, alloc)
+		defer _perf_cli_cap_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_rfc8259_jsonl(t, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, "X9114"))
+	}
+
+	// 3. Valid `[test.e2e].cwd = "apps/desktop/frontend"` spawns dev server inside that subdir!
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	fe_dir, _ := os.join_path({tmp_dir, "apps", "desktop", "frontend"}, alloc)
+	defer delete(fe_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(fe_dir), nil)
+
+	marker_path, _ := os.join_path({fe_dir, "frontend.marker"}, alloc)
+	defer delete(marker_path, alloc)
+	testing.expect_value(t, os.write_entire_file(marker_path, transmute([]u8)string("ok\n")), nil)
+
+	valid_cfg := `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = []
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+cwd = "apps/desktop/frontend"
+url = "http://127.0.0.1:{port}"
+start_command = ["node", "-e", "const fs=require('node:fs'),http=require('node:http'); if(!fs.existsSync('frontend.marker')) process.exit(42); const s=http.createServer((_,r)=>{r.writeHead(200,{'content-type':'text/html'});r.end('<!doctype html><html><body><h1>Perf CWD OK</h1></body></html>');}); s.listen(Number(process.env.MIMIR_E2E_PORT),'127.0.0.1');"]
+ready_timeout_ms = 8000
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)valid_cfg), nil)
+	{
+		c := _perf_cli_run({"perf", "e2e", "--runs", "1", "--json"}, tmp_dir, alloc)
+		defer _perf_cli_cap_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "expected Ok, got %v (stdout=%q stderr=%q)", c.code, c.stdout, c.stderr)
 		_expect_valid_rfc8259_jsonl(t, c.stdout)
 		testing.expect(t, strings.contains(c.stdout, `"type":"perf_e2e"`))
 	}

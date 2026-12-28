@@ -609,3 +609,124 @@ process.exit(passed ? 0 : 1);
 	testing.expectf(t, c4.code == .Ok, "Run 4 failed: code=%v stderr=%q stdout=%q", c4.code, c4.stderr, c4.stdout)
 	testing.expectf(t, strings.contains(c4.stdout, `"cache_hits":0`), "editing mimir.toml must invalidate cache, got:\n%s", c4.stdout)
 }
+
+@(test)
+test_polyglot_root_cli_mutate_end_to_end :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-mutate-polyglot-*", alloc)
+	testing.expect_value(t, terr, nil)
+	if terr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Polyglot root: Rust crate + nested frontend JS package, NO root `src/` or `package.json`.
+	_mutate_write_file(t, tmp_dir, {"crates", "app", "src", "main.rs"}, "fn main() {}\n", alloc)
+	_mutate_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "package.json"}, `{"name":"frontend","type":"module"}` + "\n", alloc)
+	_mutate_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "tsconfig.json"}, `{"compilerOptions":{"strict":true},"include":["src"]}` + "\n", alloc)
+	_mutate_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "vitest.config.ts"}, "export default { test: { environment: 'node' } };\n", alloc)
+	_mutate_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "math.mjs"}, "export function add(a, b) { return a + b; }\n", alloc)
+	_mutate_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "src", "math.test.mjs"}, "import { add } from './math.mjs';\nexport const ok = add(2, 3) === 5;\n", alloc)
+
+	// Fake runner placed inside `apps/desktop/frontend/fake-runner.mjs`:
+	// asserts cwd is `apps/desktop/frontend`, receives `pkg_root`-relative target `src/math.test.mjs`,
+	// and emits `pkg_root`-relative dry-run coverage which Mimir must normalize back to `norm_root`-relative!
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"apps", "desktop", "frontend", "fake-runner.mjs"},
+		`import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const args = process.argv.slice(2);
+let outFile = '';
+let cfgFile = '';
+const positional = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith('--outputFile=')) outFile = args[i].slice('--outputFile='.length);
+  else if (args[i] === '--config' && i + 1 < args.length) cfgFile = args[++i];
+  else if (args[i] !== 'run' && !args[i].startsWith('-')) positional.push(args[i]);
+}
+if (!fs.existsSync(path.join(process.cwd(), 'package.json'))) {
+  console.error('wrong cwd: ' + process.cwd());
+  process.exit(2);
+}
+const mode = process.env.MIMIR_MUTATE_MODE || 'run';
+if (mode !== 'dry-run' && (positional.length !== 1 || positional[0] !== 'src/math.test.mjs')) {
+  console.error('expected pkg-relative target src/math.test.mjs, got: ' + JSON.stringify(positional));
+  process.exit(2);
+}
+const runDir = path.dirname(cfgFile);
+const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'manifest.json'), 'utf8'));
+const activeId = Number(process.env.MIMIR_ACTIVE_MUTANT || '0');
+const hits = new Set();
+globalThis.__mm = (id) => {
+  if (mode === 'dry-run') { hits.add(id); return false; }
+  return id === activeId;
+};
+const mod = await import(pathToFileURL(manifest.files[0].schemataPath).href + '?m=' + activeId);
+const passed = mod.add(2, 3) === 5;
+if (mode === 'dry-run') {
+  const covDir = process.env.MIMIR_MUTATE_COV_DIR || path.join(runDir, 'cov');
+  fs.mkdirSync(covDir, { recursive: true });
+  fs.writeFileSync(path.join(covDir, 'cov-poly.ndjson'), JSON.stringify({ type: 'test', file: 'src/math.test.mjs', name: 'adds', duration_ms: 2, ids: Array.from(hits) }) + '\n');
+}
+if (outFile) {
+  fs.writeFileSync(outFile, JSON.stringify({
+    success: passed,
+    numTotalTests: 1,
+    numPassedTests: passed ? 1 : 0,
+    numFailedTests: passed ? 0 : 1,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    numTotalTestSuites: 1,
+    numPassedTestSuites: passed ? 1 : 0,
+    numFailedTestSuites: passed ? 0 : 1,
+    testResults: passed ? [] : [{ name: 'src/math.test.mjs', status: 'failed', assertionResults: [{ fullName: 'adds', status: 'failed', failureMessages: ['mismatch'] }] }],
+  }));
+}
+process.exit(passed ? 0 : 1);
+`,
+		alloc,
+	)
+
+	// Canonical default `[test.mutate]` (`include = ["src/**"]`) with polyglot `[workspace]`!
+	toml_cfg :: "[workspace]\n" +
+		"include = [\"apps/desktop/frontend/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\", \"crates/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n\n" +
+		"[test]\n" +
+		"runner = \"custom\"\n" +
+		"runner_cmd = [\"node\", \"fake-runner.mjs\"]\n\n" +
+		"[test.mutate]\n" +
+		"include = [\"src/**\"]\n" +
+		"mutators = [\"arithmetic\"]\n" +
+		"type_check = false\n" +
+		"cache = true\n"
+	_mutate_write_file(t, tmp_dir, {"mimir.toml"}, toml_cfg, alloc)
+
+	// Run 1: auto-discovers `apps/desktop/frontend/src/math.mjs`, runs inside `apps/desktop/frontend`,
+	// keeps JSONL `file` strictly `norm_root`-relative, and populates cache!
+	c1 := _mutate_run_capture({"test", "mutate", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c1)
+	testing.expectf(t, c1.code == .Ok, "polyglot mutate Run 1 failed: code=%v stderr=%q stdout=%q", c1.code, c1.stderr, c1.stdout)
+	testing.expect(t, strings.contains(c1.stdout, `"file":"apps/desktop/frontend/src/math.mjs"`), "JSONL mutant file must remain norm_root-relative")
+	testing.expect(t, strings.contains(c1.stdout, `"cache_hits":0`), "cold run must have cache_hits=0")
+
+	// Run 2: no edits -> hits SQLite cache!
+	c2 := _mutate_run_capture({"test", "mutate", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c2)
+	testing.expectf(t, c2.code == .Ok, "polyglot mutate Run 2 failed: code=%v stderr=%q stdout=%q", c2.code, c2.stderr, c2.stdout)
+	testing.expect(t, !strings.contains(c2.stdout, `"cache_hits":0`), "second identical polyglot run must hit SQLite cache")
+
+	// Run 3: Edit `apps/desktop/frontend/vitest.config.ts` -> per-package env_hash invalidates cache!
+	_mutate_write_file(t, tmp_dir, {"apps", "desktop", "frontend", "vitest.config.ts"}, "export default { test: { environment: 'happy-dom' } };\n", alloc)
+	c3 := _mutate_run_capture({"test", "mutate", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c3)
+	testing.expectf(t, c3.code == .Ok, "polyglot mutate Run 3 failed: code=%v stderr=%q stdout=%q", c3.code, c3.stderr, c3.stdout)
+	testing.expectf(t, strings.contains(c3.stdout, `"cache_hits":0`), "editing package vitest.config.ts must invalidate cache, got:\n%s", c3.stdout)
+}

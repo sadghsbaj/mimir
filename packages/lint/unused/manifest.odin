@@ -21,6 +21,7 @@ discover_workspaces :: proc(
 	scratch: ^arena.Arena,
 	root_dir: string,
 	all_rel_paths: []string,
+	source_files: []File_Module_Info = nil,
 ) -> ([]Workspace_Pkg, bool) {
 	alloc := arena.allocator(out_arena)
 	pkgs, mk_err := make([dynamic]Workspace_Pkg, 0, 8, alloc)
@@ -80,6 +81,75 @@ discover_workspaces :: proc(
 				continue
 			}
 			seen_dirs[abs_d] = {}
+			owned_rel, r_err := arena.alloc_string(out_arena, rel_d)
+			if r_err != nil {
+				continue
+			}
+			child_pkg := _load_workspace_pkg(out_arena, scratch, abs_d, owned_rel, false)
+			_, _ = append(&pkgs, child_pkg)
+		}
+	} else if !root_pkg.has_pkg_json && len(source_files) > 0 {
+		// 4. Polyglot root discovery: when root has no `package.json` and no monorepo workspace globs,
+		// discover independent sub-packages (e.g. `apps/desktop/frontend/`) by walking upward from the
+		// unique parent directories of collected workspace source files (bounded strictly by `root_dir`,
+		// skipping any directory at/inside a nested `mimir.toml` subproject).
+		seen_parents := make(map[string]struct{}, 32, tmp_alloc)
+		seen_cands := make(map[string]struct{}, 8, tmp_alloc)
+		nested_mimir_cache := make(map[string]bool, 16, tmp_alloc)
+		cand_rel_dirs, _ := make([dynamic]string, 0, 8, tmp_alloc)
+
+		for &f in source_files {
+			parent_rel := _rel_parent_dir(f.rel_path)
+			if len(parent_rel) == 0 || parent_rel in seen_parents {
+				continue
+			}
+			seen_parents[parent_rel] = {}
+
+			found_pkg_dir := ""
+			fallback_ts_dir := ""
+			cur := parent_rel
+			for len(cur) > 0 {
+				if _is_dir_in_nested_mimir_subproject(root_dir, cur, &nested_mimir_cache, scratch) {
+					found_pkg_dir = ""
+					fallback_ts_dir = ""
+					break
+				}
+				probe_tmp := arena.temp_begin(scratch)
+				pkg_cand, pj_err := arena.alloc_concat(scratch, root_dir, "/", cur, "/package.json")
+				has_pkg := pj_err == nil && os.is_file(pkg_cand)
+				has_ts := false
+				if !has_pkg && len(fallback_ts_dir) == 0 {
+					ts_cand, ts_err := arena.alloc_concat(scratch, root_dir, "/", cur, "/tsconfig.json")
+					has_ts = ts_err == nil && os.is_file(ts_cand)
+				}
+				arena.temp_end(probe_tmp)
+
+				if has_pkg {
+					found_pkg_dir = cur
+					break
+				}
+				if has_ts {
+					fallback_ts_dir = cur
+				}
+				cur = _rel_parent_dir(cur)
+			}
+
+			chosen := found_pkg_dir if len(found_pkg_dir) > 0 else fallback_ts_dir
+			if len(chosen) > 0 && chosen not_in seen_cands {
+				seen_cands[chosen] = {}
+				_, _ = append(&cand_rel_dirs, chosen)
+			}
+		}
+
+		if len(cand_rel_dirs) > 1 {
+			slice.sort(cand_rel_dirs[:])
+		}
+
+		for rel_d in cand_rel_dirs {
+			abs_d, c_err := arena.alloc_concat(out_arena, root_dir, "/", rel_d)
+			if c_err != nil {
+				continue
+			}
 			owned_rel, r_err := arena.alloc_string(out_arena, rel_d)
 			if r_err != nil {
 				continue
@@ -940,6 +1010,16 @@ _trim_leading_dot_slash :: proc "contextless" (s: string) -> string {
 		return s[2:]
 	}
 	return s
+}
+
+@(private = "file", require_results)
+_rel_parent_dir :: proc "contextless" (rel: string) -> string {
+	for i := len(rel) - 1; i >= 0; i -= 1 {
+		if rel[i] == '/' {
+			return rel[:i]
+		}
+	}
+	return ""
 }
 
 @(private = "file", require_results)

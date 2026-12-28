@@ -122,23 +122,24 @@ _overlay_fs_hooks :: proc "contextless" (ov: ^_Overlay_FS) -> resolver.FS_Hooks 
 // Single-File Type-Check Pre-Filter (`packages/check` + Shared `Lib_Cache`)
 // =============================================================================
 
-// Shared type-check pre-filter session owning a single `libs.Lib_Cache` and parsed
-// project `tsconfig.json` compiler options reused across all TypeScript, Svelte TS,
+// Shared type-check pre-filter session owning per-group `libs.Lib_Cache` instances and a
+// bounded `tsconfig.Tsconfig_Discovery_Cache` reused across all TypeScript, Svelte TS,
 // and Astro target files.
 Type_Filter_Context :: struct {
-	lib_cache:    libs.Lib_Cache,
-	ts_arena:     arena.Arena,
-	compiler_opt: tsconfig.Compiler_Options,
-	base_dir:     string,
-	lib_dir:      string,
-	uses_astro:   bool,
-	initialized:  bool,
-	_alloc:       mem.Allocator,
+	ts_disc:        tsconfig.Tsconfig_Discovery_Cache,
+	ts_arena:       arena.Arena,
+	project_root:   string,
+	root_lib_dir:   string,
+	lib_caches:     map[string]^libs.Lib_Cache,
+	astro_probed:   map[string]bool,
+	initialized:    bool,
+	_alloc:         mem.Allocator,
 }
 
-// Initializes a reusable `Type_Filter_Context` for `project_root`.
-// Automatically discovers `<project_root>/tsconfig.json` and `<project_root>/node_modules/typescript/lib`
-// (falling back cleanly to Mimir's fast zero-disk built-in ES+DOM prelude).
+// Initializes a reusable `Type_Filter_Context` bounded to `project_root`.
+// Discovers each target file's owning `tsconfig.json` (including solution-style `references`),
+// probes `libs.detect_node_modules_lib_dir(group_dir)` -> `project_root`, and falls back to
+// Mimir's embedded official Microsoft `lib.*.d.ts` bundle (`use_embedded_libs = true`).
 @(require_results)
 type_filter_init :: proc(
 	ctx: ^Type_Filter_Context,
@@ -159,50 +160,36 @@ type_filter_init :: proc(
 		return false
 	}
 
-	ctx.compiler_opt = tsconfig.default_compiler_options()
-	ctx.compiler_opt.skip_lib_check = true
-	ctx.compiler_opt.present += {.Skip_Lib_Check}
-
-	if len(project_root) > 0 {
-		if root_a, err := arena.alloc_string(&ctx.ts_arena, _strip_trailing_slashes(project_root)); err == nil {
-			ctx.base_dir = root_a
-		}
-
-		// Load project tsconfig.json if present.
-		if ts_path, ok := _join_path_alloc(project_root, "tsconfig.json", alloc); ok {
-			if os.is_file(ts_path) {
-				ts_res := tsconfig.load_tsconfig(&ctx.ts_arena, ts_path)
-				ctx.compiler_opt = ts_res.config.options
-				ctx.compiler_opt.skip_lib_check = true
-				ctx.compiler_opt.present += {.Skip_Lib_Check}
-				if len(ts_res.config.config_dir) > 0 {
-					ctx.base_dir = ts_res.config.config_dir
-				}
-			}
-			delete(ts_path, alloc)
-		}
-
-		// Prefer local TypeScript lib dir if installed, else built-in prelude.
-		if nm_lib, ok := _join_path_alloc(project_root, "node_modules/typescript/lib", alloc); ok {
-			if os.is_directory(nm_lib) {
-				if lib_a, err := arena.alloc_string(&ctx.ts_arena, nm_lib); err == nil {
-					ctx.lib_dir = lib_a
-				}
-			}
-			delete(nm_lib, alloc)
-		}
-	}
-
-	if libs.cache_init(&ctx.lib_cache, libs.Lib_Cache_Options{
-		lib_dir = ctx.lib_dir,
-	}, alloc) != nil {
+	lc_map, lc_err := make(map[string]^libs.Lib_Cache, 4, alloc)
+	if lc_err != .None {
 		arena.destroy(&ctx.ts_arena)
 		ctx^ = {}
 		return false
 	}
+	ap_map, ap_err := make(map[string]bool, 4, alloc)
+	if ap_err != .None {
+		delete(lc_map)
+		arena.destroy(&ctx.ts_arena)
+		ctx^ = {}
+		return false
+	}
+	ctx.lib_caches = lc_map
+	ctx.astro_probed = ap_map
 
-	if len(ctx.base_dir) > 0 {
-		ctx.uses_astro = astro_check.workspace_uses_astro(ctx.base_dir, nil, alloc)
+	if len(project_root) > 0 {
+		stripped := _strip_trailing_slashes(project_root)
+		if root_a, err := arena.alloc_string(&ctx.ts_arena, stripped); err == nil {
+			ctx.project_root = root_a
+		}
+		extra_exts := [2]string{".svelte", ".astro"}
+		_ = tsconfig.tsconfig_discovery_cache_init(&ctx.ts_disc, stripped, alloc, extra_exts[:])
+
+		if det_lib, ok := libs.detect_node_modules_lib_dir(stripped, alloc); ok {
+			if lib_a, err := arena.alloc_string(&ctx.ts_arena, det_lib); err == nil {
+				ctx.root_lib_dir = lib_a
+			}
+			delete(det_lib, alloc)
+		}
 	}
 
 	ctx.initialized = true
@@ -214,10 +201,68 @@ type_filter_destroy :: proc(ctx: ^Type_Filter_Context) {
 		return
 	}
 	if ctx.initialized {
-		libs.cache_destroy(&ctx.lib_cache)
+		for _, lc in ctx.lib_caches {
+			if lc != nil {
+				libs.cache_destroy(lc)
+				free(lc, ctx._alloc)
+			}
+		}
+		delete(ctx.lib_caches)
+		delete(ctx.astro_probed)
+		tsconfig.tsconfig_discovery_cache_destroy(&ctx.ts_disc)
 		arena.destroy(&ctx.ts_arena)
 	}
 	ctx^ = {}
+}
+
+@(private = "file", require_results)
+_type_filter_get_or_init_lib_cache :: proc(
+	ctx: ^Type_Filter_Context,
+	lib_dir: string,
+) -> ^libs.Lib_Cache {
+	if existing, ok := ctx.lib_caches[lib_dir]; ok {
+		return existing
+	}
+	key := ""
+	if len(lib_dir) > 0 {
+		k_a, k_err := arena.alloc_string(&ctx.ts_arena, lib_dir)
+		if k_err != nil {
+			return nil
+		}
+		key = k_a
+	}
+	lc, n_err := new(libs.Lib_Cache, ctx._alloc)
+	if n_err != .None || lc == nil {
+		return nil
+	}
+	if libs.cache_init(lc, libs.Lib_Cache_Options{
+		lib_dir           = key,
+		use_embedded_libs = len(key) == 0,
+	}, ctx._alloc) != nil {
+		free(lc, ctx._alloc)
+		return nil
+	}
+	ctx.lib_caches[key] = lc
+	return lc
+}
+
+@(private = "file", require_results)
+_type_filter_group_uses_astro :: proc(
+	ctx: ^Type_Filter_Context,
+	group_dir: string,
+	alloc: mem.Allocator,
+) -> bool {
+	if len(group_dir) == 0 {
+		return false
+	}
+	if cached, ok := ctx.astro_probed[group_dir]; ok {
+		return cached
+	}
+	uses := astro_check.workspace_uses_astro(group_dir, nil, alloc)
+	if key_a, err := arena.alloc_string(&ctx.ts_arena, group_dir); err == nil {
+		ctx.astro_probed[key_a] = uses
+	}
+	return uses
 }
 
 @(private = "file")
@@ -244,7 +289,7 @@ _Line_Remap :: struct {
 //   (with leading `;` when `m.needs_stmt_semi`) and inspects both `prog.diags` & `bag`.
 // - P0-10: Remaps diagnostic lines after `patch_end_offset` by `orig_newlines - repl_newlines`
 //   so multi-line mutants NEVER misattribute shifted pre-existing baseline errors!
-// - P1-4: Normalizes `override_abs` with `resolver.normalize_path` rebased against `ctx.base_dir`.
+// - P1-4: Normalizes `override_abs` with `resolver.normalize_path` rebased against `base_dir`.
 // Returns the number of mutants marked `.Compile_Error`.
 type_filter_file_mutants :: proc(
 	ctx: ^Type_Filter_Context,
@@ -276,7 +321,7 @@ type_filter_file_mutants :: proc(
 		return 0
 	}
 
-	// P1-4: Canonicalize and normalize `file_abs` (rebased against `ctx.base_dir` if relative).
+	// P1-4: Canonicalize and normalize `file_abs` (rebased against `ctx.project_root` if relative).
 	norm_arena: arena.Arena
 	if arena.init(&norm_arena, arena.Arena_Options{
 		mode         = .Growing_VM,
@@ -289,8 +334,8 @@ type_filter_file_mutants :: proc(
 
 	rebased_abs := file_abs
 	rebased_owned := false
-	if len(file_abs) > 0 && file_abs[0] != '/' && len(ctx.base_dir) > 0 {
-		if joined, jok := _join_path_alloc(ctx.base_dir, file_abs, alloc); jok {
+	if len(file_abs) > 0 && file_abs[0] != '/' && len(ctx.project_root) > 0 {
+		if joined, jok := _join_path_alloc(ctx.project_root, file_abs, alloc); jok {
 			rebased_abs = joined
 			rebased_owned = true
 		}
@@ -311,6 +356,46 @@ type_filter_file_mutants :: proc(
 		delete(canon_abs, alloc)
 	}
 
+	// Discover this file's owning `tsconfig.json` (including solution-style `references`),
+	// strictly bounded by `ctx.project_root`.
+	opts := tsconfig.default_compiler_options()
+	base_dir := ctx.project_root
+	if ctx.ts_disc.initialized {
+		if ts_path, ts_found := tsconfig.find_owning_tsconfig(&ctx.ts_disc, canon_abs); ts_found && len(ts_path) > 0 {
+			if ts_cfg := tsconfig.tsconfig_discovery_cache_get(&ctx.ts_disc, ts_path); ts_cfg != nil {
+				opts = ts_cfg.options
+				if len(ts_cfg.config_dir) > 0 {
+					base_dir = ts_cfg.config_dir
+				}
+			}
+		}
+	}
+	opts.skip_lib_check = true
+	opts.present += {.Skip_Lib_Check}
+	if kind == .TSX && opts.jsx == .None {
+		opts.jsx = .Preserve
+		opts.present += {.Jsx}
+	}
+
+	// Probe `node_modules` TypeScript lib dir in `group_dir` (`base_dir`) first, then `project_root`,
+	// falling back cleanly to Mimir's embedded official Microsoft `lib.*.d.ts` bundle!
+	eff_lib_dir := ctx.root_lib_dir
+	owned_group_lib := false
+	if len(base_dir) > 0 && base_dir != ctx.project_root {
+		if det_group, det_ok := libs.detect_node_modules_lib_dir(base_dir, alloc); det_ok {
+			eff_lib_dir = det_group
+			owned_group_lib = true
+		}
+	}
+	defer if owned_group_lib {
+		delete(eff_lib_dir, alloc)
+	}
+
+	eff_lib_cache := _type_filter_get_or_init_lib_cache(ctx, eff_lib_dir)
+	if eff_lib_cache == nil {
+		return 0
+	}
+
 	ov := _Overlay_FS{
 		base           = resolver.os_fs_hooks(),
 		override_abs   = rebased_abs,
@@ -318,12 +403,6 @@ type_filter_file_mutants :: proc(
 		override_norm  = norm_abs,
 		override_src   = source_text,
 		has_override   = true,
-	}
-
-	opts := ctx.compiler_opt
-	if kind == .TSX && opts.jsx == .None {
-		opts.jsx = .Preserve
-		opts.present += {.Jsx}
 	}
 
 	// P1-8: Wire Svelte/Astro preprocessor hooks + ambient preludes when checking SFCs.
@@ -356,7 +435,7 @@ type_filter_file_mutants :: proc(
 		}
 		ambient_len += 1
 	}
-	if kind == .Astro || ctx.uses_astro {
+	if kind == .Astro || _type_filter_group_uses_astro(ctx, base_dir, alloc) {
 		extra_exts_buf[extra_exts_len] = ".astro"
 		extra_exts_len += 1
 		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)
@@ -370,11 +449,12 @@ type_filter_file_mutants :: proc(
 
 	load_cfg := program.Load_Config{
 		options                      = opts,
-		base_dir                     = ctx.base_dir,
+		base_dir                     = base_dir,
 		fs                           = _overlay_fs_hooks(&ov),
-		lib_cache                    = &ctx.lib_cache,
-		lib_dir                      = ctx.lib_dir,
-		use_builtin_prelude          = len(ctx.lib_dir) == 0,
+		lib_cache                    = eff_lib_cache,
+		lib_dir                      = eff_lib_dir,
+		use_embedded_libs            = len(eff_lib_dir) == 0,
+		use_builtin_prelude          = false,
 		emit_unresolved_module_diags = false,
 		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
 		extra_ambient_sources        = ambient_buf[:ambient_len],

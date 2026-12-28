@@ -19,6 +19,7 @@ import "mimir:source"
 import sp "mimir:span"
 import "mimir:syntax"
 import astro_check "mimir_check:astro"
+import libs "mimir_check:libs"
 import program "mimir_check:program"
 import resolver "mimir_check:resolver"
 import svelte_check "mimir_check:svelte"
@@ -1595,336 +1596,261 @@ _resolve_tsconfig_ref_path :: proc(a: ^arena.Arena, cfg_dir: string, ref: string
 }
 
 @(private = "file")
-_run_type_aware_pass :: proc(
-	opts: ^Workspace_Lint_Options,
-	files: []Workspace_File_Result,
-	abs_to_target: map[string]int,
-	scratch: ^arena.Arena,
-	alloc: mem.Allocator,
-) {
-	// Collect eligible target files that have `.Type_Aware` enabled and at least one `ts/*` rule active.
-	root_files, rf_err := make([dynamic]string, 0, len(opts.targets), alloc)
-	if rf_err != .None {
+_TA_File_Fix_State :: struct {
+	seen_hashes: [_MAX_TS_FIX_PASSES + 1]u64,
+	seen_count:  int,
+	dirty:       bool,
+}
+
+@(private = "file")
+_TA_Lib_Cache_Pool :: struct {
+	caches:      map[string]^libs.Lib_Cache,
+	allocator:   mem.Allocator,
+	initialized: bool,
+}
+
+@(private = "file", require_results)
+_ta_lib_cache_pool_init :: proc(pool: ^_TA_Lib_Cache_Pool, alloc: mem.Allocator) -> bool {
+	m, err := make(map[string]^libs.Lib_Cache, 4, alloc)
+	if err != .None {
+		return false
+	}
+	pool.caches = m
+	pool.allocator = alloc
+	pool.initialized = true
+	return true
+}
+
+@(private = "file")
+_ta_lib_cache_pool_destroy :: proc(pool: ^_TA_Lib_Cache_Pool) {
+	if pool == nil || !pool.initialized {
 		return
 	}
-	defer delete(root_files)
+	for k, c in pool.caches {
+		if c != nil {
+			libs.cache_destroy(c)
+			free(c, pool.allocator)
+		}
+		if len(k) > 0 {
+			delete(k, pool.allocator)
+		}
+	}
+	delete(pool.caches)
+	pool^ = {}
+}
 
-	// Build union Rule_Config so any `ts/*` rule enabled in base or any target override runs once.
-	union_rules: lint_core.Rule_Config
-	any_ts_rule := false
-	has_svelte := opts.use_svelte
-	has_astro := opts.use_astro
-	has_astro_target := false
-	has_jsx := opts.use_jsx
+@(private = "file", require_results)
+_ta_lib_cache_pool_get :: proc(
+	pool: ^_TA_Lib_Cache_Pool,
+	lib_dir: string,
+	use_embedded_libs: bool,
+) -> ^libs.Lib_Cache {
+	if pool == nil || !pool.initialized {
+		return nil
+	}
+	if len(lib_dir) == 0 && !use_embedded_libs {
+		return nil
+	}
+	if existing, ok := pool.caches[lib_dir]; ok {
+		return existing
+	}
+	c, n_err := new(libs.Lib_Cache, pool.allocator)
+	if n_err != .None || c == nil {
+		return nil
+	}
+	if libs.cache_init(c, libs.Lib_Cache_Options{
+		lib_dir           = lib_dir,
+		use_embedded_libs = use_embedded_libs,
+	}, pool.allocator) != nil {
+		free(c, pool.allocator)
+		return nil
+	}
+	key := ""
+	if len(lib_dir) > 0 {
+		cloned, c_err := strings.clone(lib_dir, pool.allocator)
+		if c_err != .None {
+			libs.cache_destroy(c)
+			free(c, pool.allocator)
+			return nil
+		}
+		key = cloned
+	}
+	pool.caches[key] = c
+	return c
+}
 
-	// Track whether EVERY target running `ts/no-unnecessary-condition` also runs `no-constant-condition`.
-	any_unnecessary_cond := false
-	all_unnecessary_cond_have_const_cond := true
+@(private = "file", require_results)
+_ta_resolve_group_lib_dir :: proc(
+	explicit_lib_dir: string,
+	group_dir: string,
+	project_root: string,
+	alloc: mem.Allocator,
+) -> (
+	eff_lib_dir: string,
+	owned: bool,
+) {
+	if len(explicit_lib_dir) > 0 {
+		return explicit_lib_dir, false
+	}
+	if len(group_dir) > 0 {
+		if nm_lib, ok := libs.detect_node_modules_lib_dir(group_dir, alloc); ok {
+			return nm_lib, true
+		}
+	}
+	if len(project_root) > 0 && project_root != group_dir {
+		if nm_lib, ok := libs.detect_node_modules_lib_dir(project_root, alloc); ok {
+			return nm_lib, true
+		}
+	}
+	return "", false
+}
 
+@(private = "file", require_results)
+_ta_files_have_jsx :: proc "contextless" (group_files: []string) -> bool {
+	for f in group_files {
+		d := detect_dialect(f)
+		if d == .JSX || d == .TSX {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ta_files_have_astro :: proc "contextless" (group_files: []string) -> bool {
+	for f in group_files {
+		if detect_dialect(f) == .Astro {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ta_collect_fallback_ambient_dts :: proc(
+	opts: ^Workspace_Lint_Options,
+	files: []Workspace_File_Result,
+	ts_arena: ^arena.Arena,
+	extra_ambient_owned: ^[dynamic]string,
+	alloc: mem.Allocator,
+) -> []string {
+	discovered: []string
+	if ts_arena != nil && len(opts.project_root) > 0 && os.is_directory(opts.project_root) {
+		discovered = program.program_discover_ambient_dts_in_dir(
+			ts_arena,
+			opts.project_root,
+			alloc,
+		)
+	}
+	// Include any explicit `.d.ts` targets not already discovered (e.g. when project_root == "").
 	for &t, idx in opts.targets {
 		if files[idx].has_io_error {
 			continue
 		}
-		if !dialect_is_type_aware_eligible(t.dialect) {
+		if t.dialect != .D_TS && !program.is_declaration_file_path(t.abs_path) {
 			continue
 		}
-		if .Type_Aware not_in t.opts.parts {
-			continue
-		}
-		file_has_ts_rule := false
-		for id in _TS_RULE_IDS {
-			if lint_core.rule_enabled(&t.opts.rules, id) {
-				union_rules.severities[id] = .Error
-				file_has_ts_rule = true
-				any_ts_rule = true
+		already := false
+		for existing in discovered {
+			if existing == t.abs_path {
+				already = true
+				break
 			}
 		}
-		if !file_has_ts_rule {
-			continue
-		}
-		if lint_core.rule_enabled(&t.opts.rules, .Ts_No_Unnecessary_Condition) {
-			any_unnecessary_cond = true
-			if (.Rules not_in t.opts.parts) || !lint_core.rule_enabled(&t.opts.rules, .No_Constant_Condition) {
-				all_unnecessary_cond_have_const_cond = false
-			}
-		}
-		if t.dialect == .Svelte {
-			has_svelte = true
-		} else if t.dialect == .Astro {
-			has_astro = true
-			has_astro_target = true
-		} else if t.dialect == .JSX || t.dialect == .TSX {
-			has_jsx = true
-		}
-		_, _ = append(&root_files, t.abs_path)
-	}
-
-	if !any_ts_rule || len(root_files) == 0 {
-		return
-	}
-
-	if any_unnecessary_cond && all_unnecessary_cond_have_const_cond {
-		union_rules.severities[.No_Constant_Condition] = .Error
-	}
-
-	// Resolve TypeScript lib directory if not explicitly provided.
-	lib_dir := opts.lib_dir
-	lib_dir_owned := false
-	defer if lib_dir_owned {
-		delete(lib_dir, alloc)
-	}
-	if len(lib_dir) == 0 && len(opts.project_root) > 0 {
-		if nm_lib, join_err := os.join_path({opts.project_root, "node_modules", "typescript", "lib"}, alloc); join_err == .None {
-			if os.is_directory(nm_lib) {
-				lib_dir = nm_lib
-				lib_dir_owned = true
-			} else {
-				delete(nm_lib, alloc)
-			}
-		}
-	}
-
-	svelte_ctx := svelte_check.Svelte_Preprocess_Context{
-		check_svelte_runes = false,
-		check_unused_css   = false,
-		scratch_alloc      = alloc,
-	}
-	astro_ctx := astro_check.Astro_Preprocess_Context{
-		check_astro_directives = false,
-		check_unused_css       = false,
-		scratch_alloc          = alloc,
-	}
-
-	extra_exts_buf: [4]string
-	extra_exts_len := 0
-	ambient_buf: [4]program.Memory_File
-	ambient_len := 0
-	hooks_buf: [4]program.Preprocess_Hook
-	hooks_len := 0
-
-	if has_svelte {
-		extra_exts_buf[extra_exts_len] = ".svelte"
-		extra_exts_len += 1
-		hooks_buf[hooks_len] = svelte_check.svelte_preprocess_hook(&svelte_ctx)
-		hooks_len += 1
-		ambient_buf[ambient_len] = program.Memory_File{
-			path    = svelte_check.SVELTE5_PRELUDE_PATH,
-			content = svelte_check.SVELTE5_PRELUDE_DTS,
-		}
-		ambient_len += 1
-	}
-	if has_astro {
-		extra_exts_buf[extra_exts_len] = ".astro"
-		extra_exts_len += 1
-		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)
-		hooks_len += 1
-		if has_astro_target || astro_check.workspace_uses_astro(opts.project_root, nil, alloc) {
-			ambient_buf[ambient_len] = program.Memory_File{
-				path    = astro_check.ASTRO_PRELUDE_PATH,
-				content = astro_check.ASTRO_PRELUDE_DTS,
-			}
-			ambient_len += 1
-		}
-	}
-
-	abs_map_local := abs_to_target
-	overlay_fs := _TA_Overlay_FS{
-		base          = resolver.os_fs_hooks(),
-		files         = files,
-		abs_to_target = &abs_map_local,
-	}
-
-	load_cfg := program.Load_Config{
-		base_dir                     = opts.project_root,
-		fs                           = resolver.FS_Hooks{
-			user_data   = &overlay_fs,
-			file_exists = _ta_overlay_file_exists,
-			dir_exists  = _ta_overlay_dir_exists,
-			read_file   = _ta_overlay_read_file,
-			realpath    = _ta_overlay_realpath,
-		},
-		lib_dir                      = lib_dir,
-		use_builtin_prelude          = len(lib_dir) == 0,
-		emit_unresolved_module_diags = false,
-		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
-		extra_ambient_sources        = ambient_buf[:ambient_len],
-		preprocessors                = hooks_buf[:hooks_len],
-	}
-
-	// Load tsconfig.json options if configured or present at project_root/tsconfig.json.
-	ts_arena: arena.Arena
-	ts_arena_inited := false
-	defer if ts_arena_inited {
-		arena.destroy(&ts_arena)
-	}
-
-	ts_path := opts.tsconfig_path
-	ts_path_owned := false
-	defer if ts_path_owned {
-		delete(ts_path, alloc)
-	}
-	if len(ts_path) == 0 && len(opts.project_root) > 0 {
-		if auto_ts, j_err := os.join_path({opts.project_root, "tsconfig.json"}, alloc); j_err == .None {
-			if os.is_file(auto_ts) {
-				ts_path = auto_ts
-				ts_path_owned = true
-			} else {
-				delete(auto_ts, alloc)
-			}
-		}
-	}
-
-	extra_ambient_owned: [dynamic]string
-	defer delete(extra_ambient_owned)
-
-	loaded_ts := false
-	if len(ts_path) > 0 && os.is_file(ts_path) {
-		if arena.init(&ts_arena, arena.Arena_Options{
-			mode         = .Growing_VM,
-			reserve_size = 256 * mem.Kilobyte,
-		}) == nil {
-			ts_arena_inited = true
-			ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
-			load_cfg.options = ts_res.config.options
-			if len(ts_res.config.config_dir) > 0 {
-				load_cfg.base_dir = ts_res.config.config_dir
-			}
-			// Solution-style tsconfig (e.g. `create-vite` `{ "files": [], "references": [...] }`
-			// with no root compilerOptions): inherit compilerOptions from the first referenced config.
-			if ts_res.config.has_files && len(ts_res.config.files) == 0 && len(ts_res.config.references) > 0 && ts_res.config.options.present == {} {
-				cfg_dir := ts_res.config.config_dir if len(ts_res.config.config_dir) > 0 else opts.project_root
-				for ref in ts_res.config.references {
-					if ref_path, ok := _resolve_tsconfig_ref_path(&ts_arena, cfg_dir, ref); ok {
-						ref_res := tsconfig.load_tsconfig(&ts_arena, ref_path)
-						if ref_res.config.options.present != {} {
-							load_cfg.options = ref_res.config.options
-							if len(ref_res.config.config_dir) > 0 {
-								load_cfg.base_dir = ref_res.config.config_dir
-							}
-							break
-						}
-					}
+		if !already {
+			if extra_ambient_owned.allocator.procedure == nil {
+				extra_ambient_owned^ = make([dynamic]string, 0, len(discovered) + 4, alloc)
+				for existing in discovered {
+					_, _ = append(extra_ambient_owned, existing)
 				}
 			}
-			// Discover project ambient `.d.ts`/`.d.mts`/`.d.cts` files included by tsconfig
-			// (matching `mimir check` so `declare namespace JSX`, `declare module`, and
-			// `declare global` stay visible without running lint rules on `.d.ts` files).
-			abs_ts_path, abs_ts_err := os.get_absolute_path(ts_path, alloc)
-			if abs_ts_err == nil {
-				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
-					&ts_arena,
-					abs_ts_path,
-					{},
-					alloc,
-				)
-				delete(abs_ts_path, alloc)
-			} else {
-				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
-					&ts_arena,
-					ts_path,
-					{},
-					alloc,
-				)
-			}
-			loaded_ts = true
-		}
-	}
-	if !loaded_ts {
-		load_cfg.options = tsconfig.default_compiler_options()
-		// Workspace-walk fallback (no tsconfig.json): discover bounded project `.d.ts` files under
-		// `project_root` (skipping `node_modules`/build dirs) plus any `.d.ts` in `opts.targets`.
-		if len(opts.project_root) > 0 && os.is_directory(opts.project_root) {
-			if !ts_arena_inited && arena.init(&ts_arena, arena.Arena_Options{
-				mode         = .Growing_VM,
-				reserve_size = 256 * mem.Kilobyte,
-			}) == nil {
-				ts_arena_inited = true
-			}
-			if ts_arena_inited {
-				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_in_dir(
-					&ts_arena,
-					opts.project_root,
-					alloc,
-				)
-			}
-		}
-		// Include any explicit `.d.ts` targets not already discovered (e.g. when project_root == "").
-		for &t, idx in opts.targets {
-			if files[idx].has_io_error {
-				continue
-			}
-			if t.dialect != .D_TS && !program.is_declaration_file_path(t.abs_path) {
-				continue
-			}
-			already := false
-			for existing in load_cfg.extra_ambient_paths {
+			dup := false
+			for existing in extra_ambient_owned^ {
 				if existing == t.abs_path {
-					already = true
+					dup = true
 					break
 				}
 			}
-			if !already {
-				if extra_ambient_owned.allocator.procedure == nil {
-					extra_ambient_owned = make([dynamic]string, 0, len(load_cfg.extra_ambient_paths) + 4, alloc)
-					for existing in load_cfg.extra_ambient_paths {
-						_, _ = append(&extra_ambient_owned, existing)
-					}
-				}
-				dup := false
-				for existing in extra_ambient_owned {
-					if existing == t.abs_path {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					_, _ = append(&extra_ambient_owned, t.abs_path)
-				}
+			if !dup {
+				_, _ = append(extra_ambient_owned, t.abs_path)
 			}
 		}
-		if len(extra_ambient_owned) > 0 {
-			load_cfg.extra_ambient_paths = extra_ambient_owned[:]
+	}
+	if len(extra_ambient_owned^) > 0 {
+		return extra_ambient_owned[:]
+	}
+	return discovered
+}
+
+@(private = "file")
+_ta_prepare_group_astro_ambient :: proc(
+	has_astro: bool,
+	group_dir: string,
+	project_root: string,
+	group_files: []string,
+	base_ambients: []program.Memory_File,
+	out_buf: ^[4]program.Memory_File,
+	alloc: mem.Allocator,
+) -> []program.Memory_File {
+	n := copy(out_buf[:], base_ambients)
+	if !has_astro || n >= len(out_buf) {
+		return out_buf[:n]
+	}
+	uses_astro := _ta_files_have_astro(group_files)
+	if !uses_astro && len(group_dir) > 0 {
+		uses_astro = astro_check.workspace_uses_astro(group_dir, group_files, alloc)
+	}
+	if !uses_astro && len(project_root) > 0 && project_root != group_dir {
+		uses_astro = astro_check.workspace_uses_astro(project_root, group_files, alloc)
+	}
+	if uses_astro {
+		out_buf[n] = program.Memory_File{
+			path    = astro_check.ASTRO_PRELUDE_PATH,
+			content = astro_check.ASTRO_PRELUDE_DTS,
+		}
+		n += 1
+	}
+	return out_buf[:n]
+}
+
+@(private = "file")
+_run_type_aware_group :: proc(
+	group_files: []string,
+	load_cfg: program.Load_Config,
+	union_rules: ^lint_core.Rule_Config,
+	opts: ^Workspace_Lint_Options,
+	files: []Workspace_File_Result,
+	abs_to_target: map[string]int,
+	fix_states: []_TA_File_Fix_State,
+	scratch: ^arena.Arena,
+	alloc: mem.Allocator,
+) {
+	if len(group_files) == 0 {
+		return
+	}
+
+	// Scope routed diagnostics & fixes strictly to target indices owned by this group so
+	// cross-package imports (e.g. monorepo `apps/web` importing `packages/shared`) are never
+	// linted or auto-fixed under the wrong package's tsconfig.
+	group_targets, gt_err := make(map[int]struct{}, max(8, len(group_files) * 2), alloc)
+	if gt_err != .None {
+		return
+	}
+	defer delete(group_targets)
+	for gf in group_files {
+		norm_gf := _normalize_path_slashes_alloc(gf, scratch, alloc)
+		if tidx, found := abs_to_target[norm_gf]; found {
+			group_targets[tidx] = {}
+		}
+		if len(norm_gf) > 0 {
+			delete(norm_gf, alloc)
 		}
 	}
-	if has_jsx && .Jsx not_in load_cfg.options.present {
-		load_cfg.options.jsx = .Preserve
-		load_cfg.options.present += {.Jsx}
-	}
-	load_cfg.options.skip_lib_check = opts.skip_lib_check
-	load_cfg.options.present += {.Skip_Lib_Check}
 
 	max_passes := _MAX_TS_FIX_PASSES if opts.fix_mode != .None else 1
 
-	// Per-file cycle detection and single-flush tracking across multi-pass `ts/*` fixes.
-	_TA_File_Fix_State :: struct {
-		seen_hashes: [_MAX_TS_FIX_PASSES + 1]u64,
-		seen_count:  int,
-		dirty:       bool,
-	}
-	fix_states: []_TA_File_Fix_State
-	if opts.fix_mode != .None && len(files) > 0 {
-		if fs, fs_err := make([]_TA_File_Fix_State, len(files), alloc); fs_err == .None {
-			fix_states = fs
-		}
-	}
-	defer if fix_states != nil {
-		delete(fix_states, alloc)
-	}
-	// Flush every modified file to disk ONCE after multi-pass convergence (on all exit paths).
-	defer if opts.write_fixes && fix_states != nil {
-		for &st, tidx in fix_states {
-			if !st.dirty || files[tidx].has_io_error {
-				continue
-			}
-			if w_err := _lint_atomic_write_file(opts.targets[tidx].abs_path, files[tidx].source_text, alloc); w_err != nil {
-				files[tidx].has_io_error = true
-				files[tidx].write_err, _ = strings.clone(os.error_string(w_err), alloc)
-			}
-		}
-	}
-
 	for pass in 0 ..< max_passes {
-		prog, _ := program.program_load_files(root_files[:], load_cfg, alloc)
+		prog, _ := program.program_load_files(group_files, load_cfg, alloc)
 		if prog == nil {
 			return
 		}
@@ -1939,7 +1865,7 @@ _run_type_aware_pass :: proc(
 
 		lint_type_aware.lint_checked_program(
 			prog,
-			lint_type_aware.Type_Aware_Options{rules = &union_rules},
+			lint_type_aware.Type_Aware_Options{rules = union_rules},
 			&ta_bag,
 			scratch,
 			alloc,
@@ -1978,7 +1904,7 @@ _run_type_aware_pass :: proc(
 
 		for d, didx in ta_bag.items {
 			tidx, found := sid_to_target[d.source_id]
-			if !found || files[tidx].has_io_error {
+			if !found || tidx not_in group_targets || files[tidx].has_io_error {
 				continue
 			}
 			target := &opts.targets[tidx]
@@ -2182,6 +2108,389 @@ _run_type_aware_pass :: proc(
 		}
 		return
 	}
+}
+
+@(private = "file")
+_run_type_aware_pass :: proc(
+	opts: ^Workspace_Lint_Options,
+	files: []Workspace_File_Result,
+	abs_to_target: map[string]int,
+	scratch: ^arena.Arena,
+	alloc: mem.Allocator,
+) {
+	// Collect eligible target files that have `.Type_Aware` enabled and at least one `ts/*` rule active.
+	root_files, rf_err := make([dynamic]string, 0, len(opts.targets), alloc)
+	if rf_err != .None {
+		return
+	}
+	defer delete(root_files)
+
+	// Build union Rule_Config so any `ts/*` rule enabled in base or any target override runs once.
+	union_rules: lint_core.Rule_Config
+	any_ts_rule := false
+	has_svelte := opts.use_svelte
+	has_astro := opts.use_astro
+	has_jsx := opts.use_jsx
+
+	// Track whether EVERY target running `ts/no-unnecessary-condition` also runs `no-constant-condition`.
+	any_unnecessary_cond := false
+	all_unnecessary_cond_have_const_cond := true
+
+	for &t, idx in opts.targets {
+		if files[idx].has_io_error {
+			continue
+		}
+		if !dialect_is_type_aware_eligible(t.dialect) {
+			continue
+		}
+		if .Type_Aware not_in t.opts.parts {
+			continue
+		}
+		file_has_ts_rule := false
+		for id in _TS_RULE_IDS {
+			if lint_core.rule_enabled(&t.opts.rules, id) {
+				union_rules.severities[id] = .Error
+				file_has_ts_rule = true
+				any_ts_rule = true
+			}
+		}
+		if !file_has_ts_rule {
+			continue
+		}
+		if lint_core.rule_enabled(&t.opts.rules, .Ts_No_Unnecessary_Condition) {
+			any_unnecessary_cond = true
+			if (.Rules not_in t.opts.parts) || !lint_core.rule_enabled(&t.opts.rules, .No_Constant_Condition) {
+				all_unnecessary_cond_have_const_cond = false
+			}
+		}
+		if t.dialect == .Svelte {
+			has_svelte = true
+		} else if t.dialect == .Astro {
+			has_astro = true
+		} else if t.dialect == .JSX || t.dialect == .TSX {
+			has_jsx = true
+		}
+		_, _ = append(&root_files, t.abs_path)
+	}
+
+	if !any_ts_rule || len(root_files) == 0 {
+		return
+	}
+
+	if any_unnecessary_cond && all_unnecessary_cond_have_const_cond {
+		union_rules.severities[.No_Constant_Condition] = .Error
+	}
+
+	svelte_ctx := svelte_check.Svelte_Preprocess_Context{
+		check_svelte_runes = false,
+		check_unused_css   = false,
+		scratch_alloc      = alloc,
+	}
+	astro_ctx := astro_check.Astro_Preprocess_Context{
+		check_astro_directives = false,
+		check_unused_css       = false,
+		scratch_alloc          = alloc,
+	}
+
+	extra_exts_buf: [4]string
+	extra_exts_len := 0
+	base_ambient_buf: [4]program.Memory_File
+	base_ambient_len := 0
+	hooks_buf: [4]program.Preprocess_Hook
+	hooks_len := 0
+
+	if has_svelte {
+		extra_exts_buf[extra_exts_len] = ".svelte"
+		extra_exts_len += 1
+		hooks_buf[hooks_len] = svelte_check.svelte_preprocess_hook(&svelte_ctx)
+		hooks_len += 1
+		base_ambient_buf[base_ambient_len] = program.Memory_File{
+			path    = svelte_check.SVELTE5_PRELUDE_PATH,
+			content = svelte_check.SVELTE5_PRELUDE_DTS,
+		}
+		base_ambient_len += 1
+	}
+	if has_astro {
+		extra_exts_buf[extra_exts_len] = ".astro"
+		extra_exts_len += 1
+		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)
+		hooks_len += 1
+	}
+
+	abs_map_local := abs_to_target
+	overlay_fs := _TA_Overlay_FS{
+		base          = resolver.os_fs_hooks(),
+		files         = files,
+		abs_to_target = &abs_map_local,
+	}
+
+	base_load_cfg := program.Load_Config{
+		base_dir                     = opts.project_root,
+		fs                           = resolver.FS_Hooks{
+			user_data   = &overlay_fs,
+			file_exists = _ta_overlay_file_exists,
+			dir_exists  = _ta_overlay_dir_exists,
+			read_file   = _ta_overlay_read_file,
+			realpath    = _ta_overlay_realpath,
+		},
+		use_builtin_prelude          = false,
+		emit_unresolved_module_diags = false,
+		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
+		extra_ambient_sources        = base_ambient_buf[:base_ambient_len],
+		preprocessors                = hooks_buf[:hooks_len],
+	}
+
+	// Per-file cycle detection and single-flush tracking across multi-pass `ts/*` fixes and groups.
+	fix_states: []_TA_File_Fix_State
+	if opts.fix_mode != .None && len(files) > 0 {
+		if fs, fs_err := make([]_TA_File_Fix_State, len(files), alloc); fs_err == .None {
+			fix_states = fs
+		}
+	}
+	defer if fix_states != nil {
+		delete(fix_states, alloc)
+	}
+	// Flush every modified file to disk ONCE after multi-pass convergence (on all exit paths).
+	defer if opts.write_fixes && fix_states != nil {
+		for &st, tidx in fix_states {
+			if !st.dirty || files[tidx].has_io_error {
+				continue
+			}
+			if w_err := _lint_atomic_write_file(opts.targets[tidx].abs_path, files[tidx].source_text, alloc); w_err != nil {
+				files[tidx].has_io_error = true
+				files[tidx].write_err, _ = strings.clone(os.error_string(w_err), alloc)
+			}
+		}
+	}
+
+	// Share parsed TS stdlib AST caches across tsconfig groups and multi-pass `--fix` iterations.
+	lib_pool: _TA_Lib_Cache_Pool
+	lib_pool_ptr: ^_TA_Lib_Cache_Pool = nil
+	if _ta_lib_cache_pool_init(&lib_pool, alloc) {
+		lib_pool_ptr = &lib_pool
+	}
+	defer _ta_lib_cache_pool_destroy(lib_pool_ptr)
+
+	// Explicit single-tsconfig mode (`opts.tsconfig_path != ""`): preserve exact single-tsconfig
+	// behavior while using `detect_node_modules_lib_dir` + `use_embedded_libs` fallback.
+	if len(opts.tsconfig_path) > 0 {
+		ts_arena: arena.Arena
+		ts_arena_inited := false
+		defer if ts_arena_inited {
+			arena.destroy(&ts_arena)
+		}
+
+		extra_ambient_owned: [dynamic]string
+		defer delete(extra_ambient_owned)
+
+		load_cfg := base_load_cfg
+		loaded_ts := false
+		if os.is_file(opts.tsconfig_path) {
+			if arena.init(&ts_arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 256 * mem.Kilobyte,
+			}) == nil {
+				ts_arena_inited = true
+				ts_res := tsconfig.load_tsconfig(&ts_arena, opts.tsconfig_path)
+				load_cfg.options = ts_res.config.options
+				if len(ts_res.config.config_dir) > 0 {
+					load_cfg.base_dir = ts_res.config.config_dir
+				}
+				// Solution-style tsconfig (e.g. `create-vite` `{ "files": [], "references": [...] }`
+				// with no root compilerOptions): inherit compilerOptions from the first referenced config.
+				if ts_res.config.has_files && len(ts_res.config.files) == 0 && len(ts_res.config.references) > 0 && ts_res.config.options.present == {} {
+					cfg_dir := ts_res.config.config_dir if len(ts_res.config.config_dir) > 0 else opts.project_root
+					for ref in ts_res.config.references {
+						if ref_path, ok := _resolve_tsconfig_ref_path(&ts_arena, cfg_dir, ref); ok {
+							ref_res := tsconfig.load_tsconfig(&ts_arena, ref_path)
+							if ref_res.config.options.present != {} {
+								load_cfg.options = ref_res.config.options
+								if len(ref_res.config.config_dir) > 0 {
+									load_cfg.base_dir = ref_res.config.config_dir
+								}
+								break
+							}
+						}
+					}
+				}
+				abs_ts_path, abs_ts_err := os.get_absolute_path(opts.tsconfig_path, alloc)
+				if abs_ts_err == nil {
+					load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+						&ts_arena,
+						abs_ts_path,
+						{},
+						alloc,
+					)
+					delete(abs_ts_path, alloc)
+				} else {
+					load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+						&ts_arena,
+						opts.tsconfig_path,
+						{},
+						alloc,
+					)
+				}
+				loaded_ts = true
+			}
+		}
+		if !loaded_ts {
+			load_cfg.options = tsconfig.default_compiler_options()
+			if len(opts.project_root) > 0 && os.is_directory(opts.project_root) {
+				if !ts_arena_inited && arena.init(&ts_arena, arena.Arena_Options{
+					mode         = .Growing_VM,
+					reserve_size = 256 * mem.Kilobyte,
+				}) == nil {
+					ts_arena_inited = true
+				}
+			}
+			ts_arena_ptr := &ts_arena if ts_arena_inited else nil
+			load_cfg.extra_ambient_paths = _ta_collect_fallback_ambient_dts(opts, files, ts_arena_ptr, &extra_ambient_owned, alloc)
+		}
+
+		if has_jsx && .Jsx not_in load_cfg.options.present {
+			load_cfg.options.jsx = .Preserve
+			load_cfg.options.present += {.Jsx}
+		}
+		load_cfg.options.skip_lib_check = opts.skip_lib_check
+		load_cfg.options.present += {.Skip_Lib_Check}
+
+		group_dir := load_cfg.base_dir if len(load_cfg.base_dir) > 0 else opts.project_root
+		eff_lib_dir, eff_lib_owned := _ta_resolve_group_lib_dir(opts.lib_dir, group_dir, opts.project_root, alloc)
+		defer if eff_lib_owned {
+			delete(eff_lib_dir, alloc)
+		}
+		load_cfg.lib_dir = eff_lib_dir
+		load_cfg.use_embedded_libs = len(eff_lib_dir) == 0
+		if cache_ptr := _ta_lib_cache_pool_get(lib_pool_ptr, eff_lib_dir, load_cfg.use_embedded_libs); cache_ptr != nil {
+			load_cfg.lib_cache = cache_ptr
+		}
+
+		group_ambient_buf: [4]program.Memory_File
+		load_cfg.extra_ambient_sources = _ta_prepare_group_astro_ambient(
+			has_astro,
+			group_dir,
+			opts.project_root,
+			root_files[:],
+			base_ambient_buf[:base_ambient_len],
+			&group_ambient_buf,
+			alloc,
+		)
+
+		_run_type_aware_group(root_files[:], load_cfg, &union_rules, opts, files, abs_to_target, fix_states, scratch, alloc)
+		return
+	}
+
+	// Auto-discovery mode (`opts.tsconfig_path == ""`): partition eligible target files by
+	// their owning ancestor `tsconfig.json` (bounded to `opts.project_root`), handling root
+	// tsconfigs, solution-style references, single-frontend polyglot sub-packages, and
+	// multi-tsconfig monorepos cleanly.
+	disc_cache: tsconfig.Tsconfig_Discovery_Cache
+	if tsconfig.tsconfig_discovery_cache_init(&disc_cache, opts.project_root, alloc, extra_exts_buf[:extra_exts_len]) {
+		defer tsconfig.tsconfig_discovery_cache_destroy(&disc_cache)
+
+		if groups, grp_ok := tsconfig.partition_files_by_tsconfig_cached(&disc_cache, root_files[:], alloc); grp_ok {
+			defer tsconfig.tsconfig_file_groups_destroy(groups, alloc)
+
+			for &group in groups {
+				if len(group.files) == 0 {
+					continue
+				}
+
+				group_load_cfg := base_load_cfg
+				group_dir := opts.project_root
+				extra_ambient_owned: [dynamic]string
+				defer delete(extra_ambient_owned)
+
+				if len(group.tsconfig_path) > 0 {
+					if ts_cfg := tsconfig.tsconfig_discovery_cache_get(&disc_cache, group.tsconfig_path); ts_cfg != nil {
+						group_load_cfg.options = ts_cfg.options
+						if len(ts_cfg.config_dir) > 0 {
+							group_load_cfg.base_dir = ts_cfg.config_dir
+							group_dir = ts_cfg.config_dir
+						}
+						group_load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+							&disc_cache.ts_arena,
+							group.tsconfig_path,
+							{},
+							alloc,
+						)
+					} else {
+						group_load_cfg.options = tsconfig.default_compiler_options()
+					}
+				} else {
+					group_load_cfg.options = tsconfig.default_compiler_options()
+					group_load_cfg.extra_ambient_paths = _ta_collect_fallback_ambient_dts(opts, files, &disc_cache.ts_arena, &extra_ambient_owned, alloc)
+				}
+
+				if (opts.use_jsx || _ta_files_have_jsx(group.files[:])) && .Jsx not_in group_load_cfg.options.present {
+					group_load_cfg.options.jsx = .Preserve
+					group_load_cfg.options.present += {.Jsx}
+				}
+				group_load_cfg.options.skip_lib_check = opts.skip_lib_check
+				group_load_cfg.options.present += {.Skip_Lib_Check}
+
+				eff_lib_dir, eff_lib_owned := _ta_resolve_group_lib_dir(opts.lib_dir, group_dir, opts.project_root, alloc)
+				defer if eff_lib_owned {
+					delete(eff_lib_dir, alloc)
+				}
+				group_load_cfg.lib_dir = eff_lib_dir
+				group_load_cfg.use_embedded_libs = len(eff_lib_dir) == 0
+				if cache_ptr := _ta_lib_cache_pool_get(lib_pool_ptr, eff_lib_dir, group_load_cfg.use_embedded_libs); cache_ptr != nil {
+					group_load_cfg.lib_cache = cache_ptr
+				}
+
+				group_ambient_buf: [4]program.Memory_File
+				group_load_cfg.extra_ambient_sources = _ta_prepare_group_astro_ambient(
+					has_astro,
+					group_dir,
+					opts.project_root,
+					group.files[:],
+					base_ambient_buf[:base_ambient_len],
+					&group_ambient_buf,
+					alloc,
+				)
+
+				_run_type_aware_group(group.files[:], group_load_cfg, &union_rules, opts, files, abs_to_target, fix_states, scratch, alloc)
+			}
+			return
+		}
+	}
+
+	// Fallback when `opts.project_root` is empty or discovery cache init fails: single ungrouped pass.
+	fallback_cfg := base_load_cfg
+	fallback_cfg.options = tsconfig.default_compiler_options()
+	extra_ambient_owned: [dynamic]string
+	defer delete(extra_ambient_owned)
+	fallback_cfg.extra_ambient_paths = _ta_collect_fallback_ambient_dts(opts, files, nil, &extra_ambient_owned, alloc)
+	if has_jsx && .Jsx not_in fallback_cfg.options.present {
+		fallback_cfg.options.jsx = .Preserve
+		fallback_cfg.options.present += {.Jsx}
+	}
+	fallback_cfg.options.skip_lib_check = opts.skip_lib_check
+	fallback_cfg.options.present += {.Skip_Lib_Check}
+
+	eff_lib_dir, eff_lib_owned := _ta_resolve_group_lib_dir(opts.lib_dir, opts.project_root, opts.project_root, alloc)
+	defer if eff_lib_owned {
+		delete(eff_lib_dir, alloc)
+	}
+	fallback_cfg.lib_dir = eff_lib_dir
+	fallback_cfg.use_embedded_libs = len(eff_lib_dir) == 0
+	if cache_ptr := _ta_lib_cache_pool_get(lib_pool_ptr, eff_lib_dir, fallback_cfg.use_embedded_libs); cache_ptr != nil {
+		fallback_cfg.lib_cache = cache_ptr
+	}
+
+	group_ambient_buf: [4]program.Memory_File
+	fallback_cfg.extra_ambient_sources = _ta_prepare_group_astro_ambient(
+		has_astro,
+		opts.project_root,
+		opts.project_root,
+		root_files[:],
+		base_ambient_buf[:base_ambient_len],
+		&group_ambient_buf,
+		alloc,
+	)
+
+	_run_type_aware_group(root_files[:], fallback_cfg, &union_rules, opts, files, abs_to_target, fix_states, scratch, alloc)
 }
 
 @(private = "file", require_results)

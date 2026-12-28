@@ -147,6 +147,7 @@ Runner_Spec :: struct {
 	argv:              []string,
 	display_name:      string,
 	project_root:      string,
+	working_dir:       string,
 	vitest_bin_path:   string,
 	coverage_provider: Coverage_Provider_Kind,
 	hint:              string,
@@ -169,6 +170,8 @@ runner_spec_destroy :: proc(spec: ^Runner_Spec) {
 // Self-contained test run options (zero circular dependency on `packages/config`).
 Run_Options :: struct {
 	project_root:       string,
+	working_dir:        string, // Optional execution & runner-discovery directory (defaults to `project_root`)
+	boundary_root:      string, // Optional upper-bound directory stopping upward discovery walks (defaults to `project_root` when `working_dir` is set)
 	cache_dir:          string,
 	runner_kind:        Runner_Kind,
 	runner_cmd:         []string,

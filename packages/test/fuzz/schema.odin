@@ -7,6 +7,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "mimir:arena"
@@ -18,6 +19,7 @@ import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
 import checker "mimir_check:checker"
+import libs "mimir_check:libs"
 import program "mimir_check:program"
 import resolver "mimir_check:resolver"
 import tsconfig "mimir_check:tsconfig"
@@ -203,12 +205,19 @@ _DISCOVER_IGNORE_GLOBS := [4]string{
 }
 
 // Discover Mode B property test files matching `patterns` under `project_root`.
+// Honors `[workspace].include`, `[workspace].ignore`, and `respect_gitignore` via
+// `workspace.walk_workspace` so non-JS trees (e.g. Rust `crates/`, Android `android/`)
+// are pruned and never walked.
 @(require_results)
 discover_fuzz_files :: proc(
 	project_root: string,
 	patterns: []string,
 	allocator: mem.Allocator,
 	cache_dir: string = "",
+	workspace_include: []string = nil,
+	workspace_ignore: []string = nil,
+	respect_gitignore: bool = true,
+	walk_project_root: string = "",
 ) -> (
 	files: [dynamic]string,
 	ok: bool,
@@ -221,14 +230,30 @@ discover_fuzz_files :: proc(
 		return out, true
 	}
 
+	eff_ignore, ig_err := make([dynamic]string, 0, len(_DISCOVER_IGNORE_GLOBS) + len(workspace_ignore), allocator)
+	if ig_err != .None {
+		return out, false
+	}
+	defer delete(eff_ignore)
+	for g in _DISCOVER_IGNORE_GLOBS {
+		_, _ = append(&eff_ignore, g)
+	}
+	for wi in workspace_ignore {
+		if len(wi) > 0 {
+			_, _ = append(&eff_ignore, wi)
+		}
+	}
+
+	eff_proj_root := walk_project_root if len(walk_project_root) > 0 else project_root
 	skip_buf := [5]string{".mimir", "node_modules", ".git", "dist", cache_dir}
 	skip_dirs := skip_buf[:5] if len(cache_dir) > 0 else skip_buf[:4]
 	wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 		root_dir          = project_root,
-		project_root      = project_root,
-		ignore            = _DISCOVER_IGNORE_GLOBS[:],
+		project_root      = eff_proj_root,
+		include           = workspace_include,
+		ignore            = eff_ignore[:],
 		skip_rel_dirs     = skip_dirs,
-		respect_gitignore = true,
+		respect_gitignore = respect_gitignore,
 	}, allocator)
 	if werr != .None {
 		return out, false
@@ -259,6 +284,9 @@ discover_fuzz_files :: proc(
 			delete(cloned, allocator)
 		}
 	}
+	if len(out) > 1 {
+		slice.sort(out[:])
+	}
 	return out, true
 }
 
@@ -280,7 +308,8 @@ _path_dirname :: proc "contextless" (p: string) -> string {
 	return "."
 }
 
-// Auto-probe nearest tsconfig.json starting at target_file's dir up to project_root.
+// Auto-probe owning `tsconfig.json` (including solution-style `references` such as
+// React+Vite's `tsconfig.json` -> `tsconfig.app.json`) bounded strictly by `project_root`.
 @(private = "file", require_results)
 _probe_tsconfig :: proc(
 	explicit_tsconfig: string,
@@ -293,52 +322,46 @@ _probe_tsconfig :: proc(
 		return s
 	}
 
-	cur := _path_dirname(target_file)
-
-	for len(cur) > 0 {
-		cand, jerr := os.join_path({cur, "tsconfig.json"}, allocator)
-		if jerr == .None {
-			if os.is_file(cand) {
-				return cand
-			}
-			delete(cand, allocator)
-		}
-		if len(project_root) > 0 && cur == project_root {
-			break
-		}
-		parent := _path_dirname(cur)
-		if parent == cur || len(parent) == 0 || parent == "." {
-			break
-		}
-		cur = parent
+	bound_root := project_root if len(project_root) > 0 else _path_dirname(target_file)
+	if len(bound_root) == 0 {
+		return ""
 	}
 
-	if len(project_root) > 0 {
-		cand, jerr := os.join_path({project_root, "tsconfig.json"}, allocator)
-		if jerr == .None {
-			if os.is_file(cand) {
-				return cand
-			}
-			delete(cand, allocator)
+	cache: tsconfig.Tsconfig_Discovery_Cache
+	if !tsconfig.tsconfig_discovery_cache_init(&cache, bound_root, allocator) {
+		return ""
+	}
+	defer tsconfig.tsconfig_discovery_cache_destroy(&cache)
+
+	if ts_path, found := tsconfig.find_owning_tsconfig(&cache, target_file); found && len(ts_path) > 0 {
+		if s, err := strings.clone(ts_path, allocator); err == .None {
+			return s
 		}
 	}
 	return ""
 }
 
-// Auto-probe TypeScript stdlib directory (`node_modules/typescript/lib`).
+// Auto-probe TypeScript stdlib directory via `libs.detect_node_modules_lib_dir`,
+// probing `tsconfig_dir` first, then `project_root` (falling back to embedded libs when empty).
 @(private = "file", require_results)
-_probe_lib_dir :: proc(explicit_lib_dir: string, project_root: string, allocator: mem.Allocator) -> string {
+_probe_lib_dir :: proc(
+	explicit_lib_dir: string,
+	tsconfig_dir: string,
+	project_root: string,
+	allocator: mem.Allocator,
+) -> string {
 	if len(explicit_lib_dir) > 0 && os.is_directory(explicit_lib_dir) {
 		s, _ := strings.clone(explicit_lib_dir, allocator)
 		return s
 	}
-	if len(project_root) > 0 {
-		cand, jerr := os.join_path({project_root, "node_modules", "typescript", "lib"}, allocator)
-		if jerr == .None {
-			if os.is_directory(cand) {
-				return cand
-			}
-			delete(cand, allocator)
+	if len(tsconfig_dir) > 0 {
+		if detected, ok := libs.detect_node_modules_lib_dir(tsconfig_dir, allocator); ok {
+			return detected
+		}
+	}
+	if len(project_root) > 0 && project_root != tsconfig_dir {
+		if detected, ok := libs.detect_node_modules_lib_dir(project_root, allocator); ok {
+			return detected
 		}
 	}
 	return ""
@@ -386,7 +409,8 @@ load_target_specs :: proc(
 		delete(ts_path, allocator)
 	}
 
-	lib_dir := _probe_lib_dir(explicit_lib_dir, eff_root, allocator)
+	tsconfig_dir := _path_dirname(ts_path) if len(ts_path) > 0 else ""
+	lib_dir := _probe_lib_dir(explicit_lib_dir, tsconfig_dir, eff_root, allocator)
 	defer if len(lib_dir) > 0 {
 		delete(lib_dir, allocator)
 	}
@@ -397,12 +421,7 @@ load_target_specs :: proc(
 		arena.destroy(&ts_arena)
 	}
 
-	FUZZ_EXTRA_AMBIENT_DTS :: `interface Uint8Array {
-	readonly length: number;
-	readonly byteLength: number;
-	[index: number]: number;
-}
-interface Buffer extends Uint8Array {}
+	FUZZ_EXTRA_AMBIENT_DTS :: `interface Buffer extends Uint8Array {}
 `
 
 	ambient_buf := [1]program.Memory_File{{
@@ -413,7 +432,8 @@ interface Buffer extends Uint8Array {}
 	load_cfg := program.Load_Config{
 		base_dir                     = eff_root,
 		lib_dir                      = lib_dir,
-		use_builtin_prelude          = len(lib_dir) == 0,
+		use_embedded_libs            = len(lib_dir) == 0,
+		use_builtin_prelude          = false,
 		extra_ambient_sources        = ambient_buf[:] if len(lib_dir) == 0 else nil,
 		emit_unresolved_module_diags = false,
 		options                      = tsconfig.default_compiler_options(),
