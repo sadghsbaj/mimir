@@ -1414,3 +1414,171 @@ test_fc1_tuple_cap_intersection_cap_unique_sym_dedup_and_boolean_unit_reduction 
 		s.union_complexity_exceeded = false
 	}
 }
+
+@(test)
+test_printer_lazy_callable_unions_and_recursive_callables :: proc(t: ^testing.T) {
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
+	defer store_destroy(&s)
+
+	check_str :: proc(t: ^testing.T, s: ^Type_Store, it: ^str.Interner, id: Type_Id, expected: string, max_depth: int = 8) {
+		got := type_to_string(s, it, id, context.allocator, max_depth)
+		defer delete(got, context.allocator)
+		testing.expect_value(t, got, expected)
+	}
+
+	atom_S, _ := str.interner_intern_slice(&it, "S")
+	atom_A, _ := str.interner_intern_slice(&it, "A")
+	atom_P, _ := str.interner_intern_slice(&it, "P")
+	atom_T, _ := str.interner_intern_slice(&it, "T")
+	atom_User, _ := str.interner_intern_slice(&it, "User")
+	atom_prevState, _ := str.interner_intern_slice(&it, "prevState")
+	atom_value, _ := str.interner_intern_slice(&it, "value")
+	atom_props, _ := str.interner_intern_slice(&it, "props")
+	atom_ReactNode, _ := str.interner_intern_slice(&it, "ReactNode")
+	atom_ReactElement, _ := str.interner_intern_slice(&it, "ReactElement")
+	atom_Component, _ := str.interner_intern_slice(&it, "Component")
+	atom_Array, _ := str.interner_intern_slice(&it, "Array")
+	atom_x, _ := str.interner_intern_slice(&it, "x")
+
+	tp_S, _ := make_type_param(&s, binder.Symbol_Id(500), atom_S)
+	tp_A, _ := make_type_param(&s, binder.Symbol_Id(501), atom_A)
+	tp_P, _ := make_type_param(&s, binder.Symbol_Id(502), atom_P)
+	tp_T, _ := make_type_param(&s, binder.Symbol_Id(503), atom_T)
+
+	// 1. Dispatch<SetStateAction<User | null>> with unresolved lazy `.Instantiated` anonymous shells.
+	_ = store_register_symbol_name(&s, binder.Symbol_Id(510), atom_User)
+	user_t, _ := make_object_type(&s, {.Interface, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(510), atom_User)
+	user_or_null, _ := make_union2(&s, user_t, TYPE_NULL)
+
+	// Template: `(prevState: S) => S`
+	set_state_fn_tpl, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	set_state_sig, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_prevState, type_id = tp_S}},
+		return_type = tp_S,
+	})
+	_ = object_add_call_sig(&s, set_state_fn_tpl, set_state_sig)
+
+	// Lazy instantiated shell for `(prevState: User | null) => User | null` (NOT `.Members_Resolved`).
+	m_s_user, _ := make_simple_mapper(&s, tp_S, user_or_null)
+	set_state_fn_lazy, _ := make_object_type(&s, {.Anonymous, .Instantiated, .Base_Types_Resolved})
+	store_object(&s, set_state_fn_lazy).target = set_state_fn_tpl
+	store_object(&s, set_state_fn_lazy).mapper = m_s_user
+
+	set_state_action, _ := make_union(&s, []Type_Id{user_t, TYPE_NULL, set_state_fn_lazy})
+
+	// Template: `(value: A) => void`, lazily instantiated with `[A -> SetStateAction<User | null>]`.
+	dispatch_tpl, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	dispatch_sig, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_value, type_id = tp_A}},
+		return_type = TYPE_VOID,
+	})
+	_ = object_add_call_sig(&s, dispatch_tpl, dispatch_sig)
+
+	m_a_ssa, _ := make_simple_mapper(&s, tp_A, set_state_action)
+	dispatch_lazy, _ := make_object_type(&s, {.Anonymous, .Instantiated, .Base_Types_Resolved})
+	store_object(&s, dispatch_lazy).target = dispatch_tpl
+	store_object(&s, dispatch_lazy).mapper = m_a_ssa
+
+	check_str(t, &s, &it, dispatch_lazy, "(value: User | ((prevState: User | null) => User | null) | null) => void")
+
+	// 2. ReactElement<unknown, string | JSXElementConstructor<any>> with lazy callable & constructable shells.
+	_ = store_register_symbol_name(&s, binder.Symbol_Id(511), atom_ReactNode)
+	_ = store_register_symbol_name(&s, binder.Symbol_Id(512), atom_ReactElement)
+	_ = store_register_symbol_name(&s, binder.Symbol_Id(513), atom_Component)
+	react_node_t, _ := make_object_type(&s, {.Interface, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(511), atom_ReactNode)
+	react_elem_iface, _ := make_object_type(&s, {.Interface, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(512), atom_ReactElement)
+	comp_iface, _ := make_object_type(&s, {.Class, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(513), atom_Component)
+	comp_p_any, _ := make_type_reference(&s, comp_iface, []Type_Id{tp_P, TYPE_ANY})
+
+	jsx_fn_tpl, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	jsx_fn_sig, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_props, type_id = tp_P}},
+		return_type = react_node_t,
+	})
+	_ = object_add_call_sig(&s, jsx_fn_tpl, jsx_fn_sig)
+
+	jsx_ctor_tpl, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	jsx_ctor_sig, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_props, type_id = tp_P}},
+		return_type = comp_p_any,
+	})
+	_ = object_add_construct_sig(&s, jsx_ctor_tpl, jsx_ctor_sig)
+
+	m_p_any, _ := make_simple_mapper(&s, tp_P, TYPE_ANY)
+	jsx_fn_lazy, _ := make_object_type(&s, {.Anonymous, .Instantiated, .Base_Types_Resolved})
+	store_object(&s, jsx_fn_lazy).target = jsx_fn_tpl
+	store_object(&s, jsx_fn_lazy).mapper = m_p_any
+
+	jsx_ctor_lazy, _ := make_object_type(&s, {.Anonymous, .Instantiated, .Base_Types_Resolved})
+	store_object(&s, jsx_ctor_lazy).target = jsx_ctor_tpl
+	store_object(&s, jsx_ctor_lazy).mapper = m_p_any
+
+	tag_union, _ := make_union(&s, []Type_Id{TYPE_STRING, jsx_fn_lazy, jsx_ctor_lazy})
+	react_elem_ref, _ := make_type_reference(&s, react_elem_iface, []Type_Id{TYPE_UNKNOWN, tag_union})
+
+	check_str(
+		t,
+		&s,
+		&it,
+		react_elem_ref,
+		"ReactElement<unknown, string | ((props: any) => ReactNode) | (new (props: any) => Component<any, any>)>",
+	)
+
+	// Depth-capped fallback on nested callable/constructable union members must emit
+	// `((...) => ...)` / `(new (...) => ...)` instead of `{}` or bare `...`.
+	check_str(
+		t,
+		&s,
+		&it,
+		react_elem_ref,
+		"ReactElement<unknown, string | ((...) => ...) | (new (...) => ...)>",
+		max_depth = 2,
+	)
+
+	// 3. Composite mapper + generic signature type parameter shadowing + mapped Array<T> parenthesization.
+	arr_iface, _ := make_object_type(&s, {.Interface, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(514), atom_Array)
+	arr_of_t, _ := make_type_reference(&s, arr_iface, []Type_Id{tp_T})
+	// Template: `<T>(x: T) => T[]` with outer mapper `[T -> string | number]` (shadowed by `<T>`!)
+	// vs `(x: P) => P[]` with composite mapper `[P -> T] o [T -> string | number]` -> `(x: string | number) => (string | number)[]`
+	shadow_tpl, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	shadow_sig, _ := store_add_signature(&s, Signature{
+		type_params = []Type_Id{tp_T},
+		params      = []Param_Info{{name = atom_x, type_id = tp_T}},
+		return_type = arr_of_t,
+	})
+	_ = object_add_call_sig(&s, shadow_tpl, shadow_sig)
+	u_sn, _ := make_union2(&s, TYPE_STRING, TYPE_NUMBER)
+	m_t_sn, _ := make_simple_mapper(&s, tp_T, u_sn)
+	shadow_lazy, _ := make_object_type(&s, {.Anonymous, .Instantiated, .Base_Types_Resolved})
+	store_object(&s, shadow_lazy).target = shadow_tpl
+	store_object(&s, shadow_lazy).mapper = m_t_sn
+	check_str(t, &s, &it, shadow_lazy, "<T>(x: T) => T[]")
+
+	arr_of_p, _ := make_type_reference(&s, arr_iface, []Type_Id{tp_P})
+	comp_fn_tpl, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	comp_fn_sig, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_x, type_id = tp_P}},
+		return_type = arr_of_p,
+	})
+	_ = object_add_call_sig(&s, comp_fn_tpl, comp_fn_sig)
+	m_p_t, _ := make_simple_mapper(&s, tp_P, tp_T)
+	m_comp, _ := combine_mappers(&s, m_p_t, m_t_sn)
+	comp_fn_lazy, _ := make_object_type(&s, {.Anonymous, .Instantiated, .Base_Types_Resolved})
+	store_object(&s, comp_fn_lazy).target = comp_fn_tpl
+	store_object(&s, comp_fn_lazy).mapper = m_comp
+	check_str(t, &s, &it, comp_fn_lazy, "(x: string | number) => (string | number)[]")
+
+	// 4. Recursive anonymous callable `Rec = (x: Rec) => Rec` must terminate cleanly with bounded output.
+	rec_fn, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	rec_sig, _ := store_add_signature(&s, Signature{
+		params      = []Param_Info{{name = atom_x, type_id = rec_fn}},
+		return_type = rec_fn,
+	})
+	_ = object_add_call_sig(&s, rec_fn, rec_sig)
+	check_str(t, &s, &it, rec_fn, "(x: (...) => ...) => (...) => ...")
+}

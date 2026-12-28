@@ -1282,6 +1282,9 @@ _extract_var_decl_symbols :: proc(
 		if bi, ok := d.binding.(^ast.Binding_Ident); ok && bi != nil {
 			sym_idx := _emit_var_binding_symbol(ctx, bi, vd.span, d.span, d.init, is_const, is_callable, is_exported, export_is_type, is_svelte_prop, doc)
 			_extract_callable_init_body(ctx, sym_idx, bi.name, d.init)
+			if ctx.func_depth == 0 && !is_svelte_prop && d.init != nil {
+				_extract_compound_object_members(ctx, sym_idx, bi.name, d.init)
+			}
 		} else {
 			_emit_pattern_binding_symbols(ctx, d.binding, vd.span, d.span, is_const, is_exported, export_is_type, is_svelte_prop, doc)
 		}
@@ -1440,6 +1443,214 @@ _extract_callable_init_body :: proc(ctx: ^_JS_Prog_Ctx, sym_idx: u32, name: stri
 			ctx.func_depth -= 1
 			_pop_enclosing(ctx)
 		}
+	}
+}
+
+@(private = "file", require_results)
+_is_pascal_case_ident :: proc "contextless" (name: string) -> bool {
+	if len(name) < 2 || name[0] < 'A' || name[0] > 'Z' {
+		return false
+	}
+	for i in 1 ..< len(name) {
+		if name[i] >= 'a' && name[i] <= 'z' {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_object_assign_call :: proc "contextless" (expr: ast.Expr) -> (^ast.Call_Expr, bool) {
+	u := _unwrap_ts_expr(expr)
+	call, is_call := u.(^ast.Call_Expr)
+	if !is_call || call == nil || len(call.arguments) < 2 {
+		return nil, false
+	}
+	callee := _unwrap_ts_expr(call.callee)
+	mem, is_mem := callee.(^ast.Static_Member_Expr)
+	if !is_mem || mem == nil || mem.property.name != "assign" {
+		return nil, false
+	}
+	obj_id, is_id := _unwrap_ts_expr(mem.object).(^ast.Ident_Ref)
+	if !is_id || obj_id == nil || obj_id.name != "Object" {
+		return nil, false
+	}
+	return call, true
+}
+
+@(private = "file", require_results)
+_expr_is_compound_member_value :: proc "contextless" (expr: ast.Expr, depth: int = 0) -> bool {
+	if expr == nil || depth > 4 {
+		return false
+	}
+	u := _unwrap_ts_expr(expr)
+	#partial switch e in u {
+	case ^ast.Ident_Ref,
+	     ^ast.Arrow_Function_Expr,
+	     ^ast.Function_Node,
+	     ^ast.Class_Node,
+	     ^ast.Call_Expr,
+	     ^ast.Static_Member_Expr:
+		return true
+	case ^ast.Object_Expr:
+		if e != nil {
+			for item in e.properties {
+				#partial switch p in item {
+				case ^ast.Object_Method_Property:
+					if p != nil && !(.Computed in p.flags) {
+						return true
+					}
+				case ^ast.Object_Property:
+					if p != nil && !(.Computed in p.flags) && _expr_is_compound_member_value(p.value, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_emit_compound_object_props :: proc(
+	ctx: ^_JS_Prog_Ctx,
+	parent_idx: u32,
+	parent_chain: string,
+	obj: ^ast.Object_Expr,
+) {
+	if obj == nil || len(obj.properties) == 0 {
+		return
+	}
+	for item in obj.properties {
+		#partial switch prop in item {
+		case ^ast.Object_Property:
+			if prop == nil || (.Computed in prop.flags) {
+				continue
+			}
+			key_id, is_id := ast.object_property_key(prop).(^ast.Ident_Name)
+			if !is_id || key_id == nil || len(key_id.name) == 0 {
+				continue
+			}
+			pname := key_id.name
+			pqual := _make_qualname(ctx, pname)
+			psl, psc, pel, pec := _span_to_1based(ctx.st.sf, prop.span)
+			psig := _extract_signature(ctx.st.scratch, ctx.st.sf, prop.span, false)
+			pdoc := _extract_leading_doc(ctx, rawptr(prop), prop.span.start)
+			_ = _emit_symbol(ctx.st, ctx.region, "prop", parent_chain, pname, pqual, Extracted_Symbol{
+				name       = pname,
+				qualname   = pqual,
+				kind       = .Property,
+				visibility = .Internal,
+				ns         = .Value,
+				parent_idx = parent_idx,
+				start_line = psl,
+				start_col  = psc,
+				end_line   = pel,
+				end_col    = pec,
+				byte_start = prop.span.start,
+				byte_end   = prop.span.end,
+				signature  = psig,
+				doc        = pdoc,
+			})
+		case ^ast.Object_Method_Property:
+			if prop == nil || (.Computed in prop.flags) {
+				continue
+			}
+			key_id, is_id := prop.key.(^ast.Ident_Name)
+			if !is_id || key_id == nil || len(key_id.name) == 0 {
+				continue
+			}
+			mname := key_id.name
+			mkind := Symbol_Kind.Method
+			ns_tag := "method"
+			#partial switch prop.kind {
+			case .Get:
+				mkind = .Getter
+				ns_tag = "get"
+			case .Set:
+				mkind = .Setter
+				ns_tag = "set"
+			}
+			mqual := _make_qualname(ctx, mname)
+			msl, msc, mel, mec := _span_to_1based(ctx.st.sf, prop.span)
+			msig := _extract_signature(ctx.st.scratch, ctx.st.sf, prop.span, true)
+			mdoc := _extract_leading_doc(ctx, rawptr(prop), prop.span.start)
+			m_async := prop.value != nil && (.Async in prop.value.flags)
+			_ = _emit_symbol(ctx.st, ctx.region, ns_tag, parent_chain, mname, mqual, Extracted_Symbol{
+				name       = mname,
+				qualname   = mqual,
+				kind       = mkind,
+				visibility = .Internal,
+				ns         = .Value,
+				parent_idx = parent_idx,
+				is_async   = m_async,
+				start_line = msl,
+				start_col  = msc,
+				end_line   = mel,
+				end_col    = mec,
+				byte_start = prop.span.start,
+				byte_end   = prop.span.end,
+				signature  = msig,
+				doc        = mdoc,
+			})
+		}
+	}
+}
+
+// Extract sub-members for compound React components and PascalCase namespace objects:
+// - `export const Tabs = Object.assign(TabsRoot, { Trigger: TabsTrigger })` -> `Tabs.Trigger`
+// - `export const Card = { Root: CardRoot, Header: CardHeader }` -> `Card.Root`, `Card.Header`
+@(private = "file")
+_extract_compound_object_members :: proc(
+	ctx: ^_JS_Prog_Ctx,
+	sym_idx: u32,
+	name: string,
+	init: ast.Expr,
+) {
+	if init == nil {
+		return
+	}
+	if call, is_assign := _is_object_assign_call(init); is_assign {
+		_push_enclosing(ctx, sym_idx, name)
+		parent_chain := _current_parent_chain(ctx)
+		for arg in call.arguments[1:] {
+			if arg_expr, ok := ast.argument_as_expr(arg); ok {
+				if obj, is_obj := _unwrap_ts_expr(arg_expr).(^ast.Object_Expr); is_obj && obj != nil {
+					_emit_compound_object_props(ctx, sym_idx, parent_chain, obj)
+				}
+			}
+		}
+		_pop_enclosing(ctx)
+		return
+	}
+
+	if obj, is_obj := _unwrap_ts_expr(init).(^ast.Object_Expr); is_obj && obj != nil && len(obj.properties) > 0 {
+		if !_is_pascal_case_ident(name) {
+			return
+		}
+		has_compound_val := false
+		for item in obj.properties {
+			#partial switch p in item {
+			case ^ast.Object_Method_Property:
+				if p != nil && !(.Computed in p.flags) {
+					has_compound_val = true
+				}
+			case ^ast.Object_Property:
+				if p != nil && !(.Computed in p.flags) && _expr_is_compound_member_value(p.value) {
+					has_compound_val = true
+				}
+			}
+			if has_compound_val {
+				break
+			}
+		}
+		if !has_compound_val {
+			return
+		}
+		_push_enclosing(ctx, sym_idx, name)
+		parent_chain := _current_parent_chain(ctx)
+		_emit_compound_object_props(ctx, sym_idx, parent_chain, obj)
+		_pop_enclosing(ctx)
 	}
 }
 

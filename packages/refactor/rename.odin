@@ -782,6 +782,9 @@ _rename_collect_affected_files :: proc(
 		canonical.parent_kind == "class"
 	is_iface_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
 		canonical.parent_kind == "iface"
+	is_object_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
+		(canonical.parent_kind == "const" || canonical.parent_kind == "var") &&
+		len(canonical.parent_name) > 0
 	is_private_member := is_class_member && len(canonical.name) > 0 && canonical.name[0] == '#'
 
 	BFS_Item :: struct {
@@ -800,6 +803,43 @@ _rename_collect_affected_files :: proc(
 			export_name     = canonical.parent_name,
 			is_container_ns = true,
 		})
+	} else if is_object_member {
+		// Compound object / React compound component members (`Tabs.Trigger`, `Card.Header`):
+		// propagate the parent container (`Tabs` / `Card`) through named, aliased, default, barrel, and namespace imports.
+		_, _ = append(&queue, BFS_Item{
+			file_id         = canonical.file_id,
+			export_name     = canonical.parent_name,
+			is_container_ns = true,
+		})
+		if canonical.parent_is_default {
+			_, _ = append(&queue, BFS_Item{
+				file_id         = canonical.file_id,
+				export_name     = "default",
+				is_container_ns = true,
+			})
+		}
+		if canonical.parent_id > 0 {
+			astmt, _, arc := sqlite.prepare(
+				db,
+				`SELECT DISTINCT export_name FROM symbols
+				WHERE file_id = ? AND canonical_symbol_id = ? AND export_name IS NOT NULL AND export_name != '';`,
+			)
+			if arc == .OK {
+				defer _ = sqlite.finalize(&astmt)
+				_ = sqlite.bind_int64(&astmt, 1, canonical.file_id)
+				_ = sqlite.bind_int64(&astmt, 2, canonical.parent_id)
+				for sqlite.step(&astmt) == .ROW {
+					en := _rename_arena_clone(out_arena, sqlite.column_text(&astmt, 0))
+					if len(en) > 0 {
+						_, _ = append(&queue, BFS_Item{
+							file_id         = canonical.file_id,
+							export_name     = en,
+							is_container_ns = true,
+						})
+					}
+				}
+			}
+		}
 	} else if ((is_class_member && !is_private_member) || is_iface_member) && len(canonical.parent_name) > 0 {
 		// BUG-4A-1 & BUG-4A-6: Propagate enclosing class / interface (and transitive subclasses,
 		// sub-interfaces, and implementing classes) through the import/re-export BFS!
@@ -816,6 +856,27 @@ _rename_collect_affected_files :: proc(
 			})
 		}
 		if canonical.parent_id > 0 {
+			astmt, _, arc := sqlite.prepare(
+				db,
+				`SELECT DISTINCT export_name FROM symbols
+				WHERE file_id = ? AND canonical_symbol_id = ? AND export_name IS NOT NULL AND export_name != '';`,
+			)
+			if arc == .OK {
+				defer _ = sqlite.finalize(&astmt)
+				_ = sqlite.bind_int64(&astmt, 1, canonical.file_id)
+				_ = sqlite.bind_int64(&astmt, 2, canonical.parent_id)
+				for sqlite.step(&astmt) == .ROW {
+					en := _rename_arena_clone(out_arena, sqlite.column_text(&astmt, 0))
+					if len(en) > 0 {
+						_, _ = append(&queue, BFS_Item{
+							file_id         = canonical.file_id,
+							export_name     = en,
+							is_container_ns = true,
+						})
+					}
+				}
+			}
+
 			sub_q := make([dynamic]i64, 0, 8, salloc)
 			sub_seen := make(map[i64]struct{}, 16, salloc)
 			_, _ = append(&sub_q, canonical.parent_id)
@@ -871,7 +932,7 @@ _rename_collect_affected_files :: proc(
 				}
 			}
 		}
-	} else if !is_class_member && !is_iface_member && canonical.kind != "cssvar" {
+	} else if !is_class_member && !is_iface_member && !is_object_member && canonical.kind != "cssvar" {
 		// B7b: Check BOTH direct named export AND same-file `export { foo }` alias even when `is_default` is true
 		// (e.g. `export default function foo() {} export { foo };`)!
 		if len(canonical.export_name) > 0 && canonical.export_name == canonical.name && canonical.export_name != "default" {
@@ -933,12 +994,14 @@ _rename_collect_affected_files :: proc(
 
 				switch ekind {
 				case "import", "import_type", "dynamic_import":
-					if iname == cur.export_name || (!cur.is_container_ns && iname == "*") {
+					allow_ns_container := cur.is_container_ns && (is_iface_member || is_object_member)
+					if iname == cur.export_name || (!cur.is_container_ns && iname == "*") || (allow_ns_container && iname == "*") {
+						eff_imported := cur.export_name if (allow_ns_container && iname == "*") else iname
 						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 						if tok {
 							_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
 								specifier       = spec,
-								imported_name   = iname,
+								imported_name   = eff_imported,
 								line            = eline,
 								is_namespace    = iname == "*",
 								is_container_ns = cur.is_container_ns,
@@ -950,7 +1013,7 @@ _rename_collect_affected_files :: proc(
 				case "reexport_named":
 					if iname == cur.export_name {
 						if cur.is_container_ns {
-							// Parent enum/namespace re-exported: propagate under `ename` as container without editing barrel!
+							// Parent enum/namespace/container re-exported: propagate under `ename` as container without editing barrel!
 							_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = ename, is_container_ns = true})
 							continue
 						}
@@ -987,8 +1050,133 @@ _rename_collect_affected_files :: proc(
 					}
 
 				case "reexport_all":
-					// `export * from "./a"` needs no textual edit itself, but transparently re-exports `cur.export_name`!
-					_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = cur.export_name, is_container_ns = cur.is_container_ns})
+					// `export * from "./a"` needs no textual edit itself, but transparently re-exports non-default `cur.export_name`!
+					if cur.export_name != "default" {
+						_, _ = append(&queue, BFS_Item{file_id = src_fid, export_name = cur.export_name, is_container_ns = cur.is_container_ns})
+					}
+				}
+			}
+		}
+	}
+
+	// 3b. For interface member renames, discover React components taking this props interface
+	//     (or a sub-interface) across all files referencing the interface, and propagate those
+	//     components through the import/re-export graph so JSX call sites (`<Comp prop=... />`)
+	//     in files that only import the component are also rewritten!
+	if is_iface_member {
+		Comp_BFS_Item :: struct {
+			file_id:     i64,
+			export_name: string,
+		}
+		comp_queue := make([dynamic]Comp_BFS_Item, 0, 8, salloc)
+		comp_visited := make(map[string]struct{}, 16, salloc)
+
+		initial_task_count := len(task_list)
+		for i in 0 ..< initial_task_count {
+			t := &task_list[i]
+			if !_rename_is_js_ts_kind(t.file_kind) {
+				continue
+			}
+			if src_bytes, r_err := os.read_entire_file(t.abs_path, alloc); r_err == nil {
+				comp_exports := _rename_discover_react_props_components(out_arena, scratch, t, canonical, string(src_bytes))
+				delete(src_bytes, alloc)
+				for cname in comp_exports {
+					_, _ = append(&comp_queue, Comp_BFS_Item{
+						file_id     = t.file_id,
+						export_name = cname,
+					})
+				}
+			}
+		}
+
+		if len(comp_queue) > 0 {
+			cstmt, _, crc := sqlite.prepare(
+				db,
+				`SELECT src_file_id, kind, specifier, imported_name, exported_name, line
+				FROM edges
+				WHERE dst_file_id = ? AND kind IN ('import', 'reexport_named', 'reexport_all');`,
+			)
+			if crc == .OK {
+				defer _ = sqlite.finalize(&cstmt)
+
+				has_imp_stmt, _, hirc := sqlite.prepare(
+					db,
+					`SELECT 1 FROM edges WHERE dst_file_id = ? AND kind IN ('import', 'reexport_named', 'reexport_all') LIMIT 1;`,
+				)
+				defer if hirc == .OK {
+					_ = sqlite.finalize(&has_imp_stmt)
+				}
+
+				chead := 0
+				for chead < len(comp_queue) && chead < 4096 {
+					cur := comp_queue[chead]
+					chead += 1
+
+					ckey := _rename_arena_fmt(scratch, "%d:%s", cur.file_id, cur.export_name)
+					if _, seen := comp_visited[ckey]; seen {
+						continue
+					}
+					comp_visited[ckey] = {}
+
+					_ = sqlite.reset(&cstmt)
+					_ = sqlite.clear_bindings(&cstmt)
+					_ = sqlite.bind_int64(&cstmt, 1, cur.file_id)
+
+					for sqlite.step(&cstmt) == .ROW {
+						src_fid := sqlite.column_int64(&cstmt, 0)
+						ekind := sqlite.column_text(&cstmt, 1)
+						spec := _rename_arena_clone(out_arena, sqlite.column_text(&cstmt, 2))
+						iname := _rename_arena_clone(out_arena, sqlite.column_text(&cstmt, 3))
+						ename := _rename_arena_clone(out_arena, sqlite.column_text(&cstmt, 4))
+						eline := u32(max(sqlite.column_int64(&cstmt, 5), 1))
+
+						switch ekind {
+						case "import":
+							if iname == cur.export_name || iname == "*" {
+								tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
+								if tok {
+									eff_imported := cur.export_name if iname == "*" else iname
+									_append_unique_import_site(&task_list[tidx].import_sites, _Rename_Import_Site{
+										specifier          = spec,
+										imported_name      = eff_imported,
+										line               = eline,
+										is_namespace       = iname == "*",
+										is_react_component = true,
+									})
+									// If this consumer file is itself imported by other files, check if it
+									// re-exports a wrapped/aliased component (e.g. `export const MemoTable = memo(DataTable)`
+									// or `export default DataTable`).
+									if hirc == .OK && _rename_is_js_ts_kind(task_list[tidx].file_kind) {
+										_ = sqlite.reset(&has_imp_stmt)
+										_ = sqlite.clear_bindings(&has_imp_stmt)
+										_ = sqlite.bind_int64(&has_imp_stmt, 1, src_fid)
+										if sqlite.step(&has_imp_stmt) == .ROW {
+											if src_bytes, r_err := os.read_entire_file(task_list[tidx].abs_path, alloc); r_err == nil {
+												re_exps := _rename_discover_reexported_react_components(out_arena, scratch, &task_list[tidx], string(src_bytes))
+												delete(src_bytes, alloc)
+												for re_name in re_exps {
+													_, _ = append(&comp_queue, Comp_BFS_Item{
+														file_id     = src_fid,
+														export_name = re_name,
+													})
+												}
+											}
+										}
+									}
+								}
+							}
+
+						case "reexport_named":
+							if iname == cur.export_name {
+								_, _ = append(&comp_queue, Comp_BFS_Item{file_id = src_fid, export_name = ename})
+							}
+
+						case "reexport_all":
+							if cur.export_name != "default" {
+								_, _ = append(&comp_queue, Comp_BFS_Item{file_id = src_fid, export_name = cur.export_name})
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1009,6 +1197,7 @@ _append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _R
 		   ex.imported_name == site.imported_name &&
 		   ex.is_namespace == site.is_namespace &&
 		   ex.is_container_ns == site.is_container_ns &&
+		   ex.is_react_component == site.is_react_component &&
 		   ex.is_dynamic == site.is_dynamic {
 			return
 		}

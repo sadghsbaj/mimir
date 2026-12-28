@@ -31,6 +31,14 @@ MAX_LITERAL_PRINT_BYTES :: 128
 MAX_ENUM_COLLAPSE_UNION_LEN :: 64
 
 @(private = "file")
+_Mapper_Env :: struct {
+	mapper:        Mapper_Id,
+	shadow_params: []Type_Id,
+	shadow_single: Type_Id,
+	parent:        ^_Mapper_Env,
+}
+
+@(private = "file")
 _Printer :: struct {
 	store:          ^Type_Store,
 	interner:       ^str.Interner,
@@ -41,6 +49,7 @@ _Printer :: struct {
 	max_bytes:      int,
 	truncated:      bool,
 	visited:        [dynamic; 32]Type_Id,
+	env:            ^_Mapper_Env,
 }
 
 @(private = "file", require_results)
@@ -228,6 +237,13 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		return
 
 	case .Type_Parameter:
+		if mapped, outer_env, found := _lookup_active_mapper(p, id); found {
+			saved_env := p.env
+			p.env = outer_env
+			_print_type(p, mapped, depth)
+			p.env = saved_env
+			return
+		}
 		_print_type_param(p, id)
 		return
 
@@ -237,6 +253,15 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		if _is_visited(p, id) || depth >= p.max_depth {
 			if name, ok := _resolve_type_display_name(p, id); ok {
 				strings.write_string(&p.b, name)
+			} else if h.kind == .Object {
+				switch _callable_shorthand_kind(p.store, id) {
+				case .Function:
+					strings.write_string(&p.b, "(...) => ...")
+				case .Construct:
+					strings.write_string(&p.b, "new (...) => ...")
+				case .None:
+					strings.write_string(&p.b, "...")
+				}
 			} else {
 				strings.write_string(&p.b, "...")
 			}
@@ -261,10 +286,10 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	case .Index:
 		idx_t := paged_pool_get(&p.store.index_types, int(h.payload_idx))
 		strings.write_string(&p.b, "keyof ")
-		_print_maybe_paren(p, idx_t.target, depth + 1, _needs_parens_in_prefix_or_access(p.store, idx_t.target))
+		_print_maybe_paren(p, idx_t.target, depth + 1, _needs_parens_in_prefix_or_access(p, idx_t.target))
 	case .Indexed_Access:
 		ia := paged_pool_get(&p.store.indexed_accesses, int(h.payload_idx))
-		_print_maybe_paren(p, ia.object_type, depth + 1, _needs_parens_in_prefix_or_access(p.store, ia.object_type))
+		_print_maybe_paren(p, ia.object_type, depth + 1, _needs_parens_in_prefix_or_access(p, ia.object_type))
 		if _printer_check_budget(p) {
 			return
 		}
@@ -463,14 +488,14 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 			if (.Reference in h.object_flags) && len(targs) == 1 {
 				if name == "Array" {
 					elem := targs[0]
-					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
+					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p, elem))
 					strings.write_string(&p.b, "[]")
 					return
 				}
 				if name == "ReadonlyArray" {
 					elem := targs[0]
 					strings.write_string(&p.b, "readonly ")
-					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
+					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p, elem))
 					strings.write_string(&p.b, "[]")
 					return
 				}
@@ -483,10 +508,42 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 	}
 
-	props := object_props(p.store, obj)
-	call_sigs := object_call_sigs(p.store, obj)
-	construct_sigs := object_construct_sigs(p.store, obj)
-	index_infos := object_index_infos(p.store, obj)
+	// Unwrap lazy `.Instantiated` anonymous shells (e.g. callable/constructable union members
+	// inside nested generics like `ReactElement<unknown, string | JSXElementConstructor<any>>`
+	// or `Dispatch<SetStateAction<User | null>>`) read-only via their target + mapper chain so
+	// they format their real signatures/properties instead of collapsing to `{}`.
+	env_nodes: [16]_Mapper_Env
+	env_count := 0
+	saved_env := p.env
+	defer p.env = saved_env
+
+	eff_id := id
+	eff_h := h
+	eff_obj := obj
+	for _ in 0 ..< 8 {
+		if !_is_unresolved_lazy_instantiated(eff_h, eff_obj) {
+			break
+		}
+		if eff_obj.mapper != MAPPER_ID_NONE {
+			_push_mapper_env(p, eff_obj.mapper, env_nodes[:], &env_count, 0)
+		}
+		next_id := eff_obj.target
+		if next_id == eff_id || next_id == TYPE_NONE {
+			break
+		}
+		next_h := store_header(p.store, next_id)
+		if next_h == nil || next_h.kind != .Object {
+			break
+		}
+		eff_id = next_id
+		eff_h = next_h
+		eff_obj = paged_pool_get(&p.store.objects, int(eff_h.payload_idx))
+	}
+
+	props := object_props(p.store, eff_obj)
+	call_sigs := object_call_sigs(p.store, eff_obj)
+	construct_sigs := object_construct_sigs(p.store, eff_obj)
+	index_infos := object_index_infos(p.store, eff_obj)
 
 	// Single-signature function or constructor shorthand.
 	if len(props) == 0 && len(index_infos) == 0 {
@@ -608,8 +665,35 @@ _print_signature :: proc(
 	if is_construct {
 		strings.write_string(&p.b, "new ")
 	}
+	shadow_env: _Mapper_Env
+	saved_env := p.env
+	defer p.env = saved_env
 	if len(sig.type_params) > 0 {
-		_print_type_args(p, sig.type_params, depth)
+		// Print declared signature type parameters verbatim and shadow outer mappers for them.
+		strings.write_byte(&p.b, '<')
+		for tp, i in sig.type_params {
+			if _printer_check_budget(p) {
+				return
+			}
+			if i > 0 {
+				strings.write_string(&p.b, ", ")
+			}
+			if th := store_header(p.store, tp); th != nil && th.kind == .Type_Parameter {
+				_print_type_param(p, tp)
+			} else {
+				_print_type(p, tp, depth)
+			}
+		}
+		if !p.truncated {
+			strings.write_byte(&p.b, '>')
+		}
+		if p.env != nil {
+			shadow_env = _Mapper_Env{
+				shadow_params = sig.type_params,
+				parent        = p.env,
+			}
+			p.env = &shadow_env
+		}
 	}
 	strings.write_byte(&p.b, '(')
 	need_comma := false
@@ -719,7 +803,7 @@ _print_tuple :: proc(p: ^_Printer, tup: ^Tuple_Data, depth: int) {
 		}
 		elem := tup.elem_types[i]
 		if !has_label && is_opt {
-			_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
+			_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p, elem))
 			if !p.truncated {
 				strings.write_byte(&p.b, '?')
 			}
@@ -765,7 +849,7 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 					strings.write_string(&p.b, " | ")
 				}
 				m := u.types[i]
-				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p, m))
 			}
 			if p.truncated {
 				return
@@ -797,7 +881,7 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 				if printed > 0 {
 					strings.write_string(&p.b, " | ")
 				}
-				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p, m))
 				printed += 1
 			}
 		}
@@ -870,7 +954,7 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 					continue
 				}
 			}
-			_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+			_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p, m))
 			printed += 1
 		}
 	}
@@ -895,7 +979,7 @@ _print_intersection :: proc(p: ^_Printer, inter: ^Intersection_Data, depth: int)
 			strings.write_string(&p.b, " & ")
 		}
 		m := inter.types[i]
-		_print_maybe_paren(p, m, depth + 1, _needs_parens_in_intersection(p.store, m))
+		_print_maybe_paren(p, m, depth + 1, _needs_parens_in_intersection(p, m))
 	}
 	if p.truncated {
 		return
@@ -918,7 +1002,11 @@ _print_mapped :: proc(p: ^_Printer, m: ^Mapped_Data, depth: int) {
 		strings.write_string(&p.b, "-readonly ")
 	}
 	strings.write_byte(&p.b, '[')
-	_print_type(p, m.type_param, depth + 1)
+	if th := store_header(p.store, m.type_param); th != nil && th.kind == .Type_Parameter {
+		_print_type_param(p, m.type_param)
+	} else {
+		_print_type(p, m.type_param, depth + 1)
+	}
 	if _printer_check_budget(p) {
 		return
 	}
@@ -926,6 +1014,16 @@ _print_mapped :: proc(p: ^_Printer, m: ^Mapped_Data, depth: int) {
 	_print_type(p, m.constraint_type, depth + 1)
 	if _printer_check_budget(p) {
 		return
+	}
+	shadow_env: _Mapper_Env
+	saved_env := p.env
+	defer p.env = saved_env
+	if p.env != nil && m.type_param != TYPE_NONE {
+		shadow_env = _Mapper_Env{
+			shadow_single = m.type_param,
+			parent        = p.env,
+		}
+		p.env = &shadow_env
 	}
 	if m.name_type != TYPE_NONE {
 		strings.write_string(&p.b, " as ")
@@ -1013,31 +1111,179 @@ _print_maybe_paren :: proc(p: ^_Printer, id: Type_Id, depth: int, need_parens: b
 	}
 }
 
-@(private = "file", require_results)
-_is_function_like_object :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
-	h := store_header(s, id)
-	if h == nil || h.kind != .Object {
-		return false
-	}
-	if h.alias_symbol != binder.SYMBOL_ID_NONE {
-		return false
-	}
-	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
-		return false
-	}
-	obj := paged_pool_get(&s.objects, int(h.payload_idx))
-	if len(object_props(s, obj)) != 0 || len(object_index_infos(s, obj)) != 0 {
-		return false
-	}
-	calls := object_call_sigs(s, obj)
-	ctors := object_construct_sigs(s, obj)
-	return (len(calls) == 1 && len(ctors) == 0) ||
-		(len(ctors) == 1 && len(calls) == 0)
+@(private = "file")
+_Callable_Kind :: enum u8 {
+	None      = 0,
+	Function  = 1,
+	Construct = 2,
 }
 
 @(private = "file", require_results)
-_needs_parens_in_array :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+_is_unresolved_lazy_instantiated :: #force_inline proc "contextless" (h: ^Type_Header, obj: ^Object_Type_Data) -> bool {
+	return (.Instantiated in h.object_flags) &&
+		(.Reference not_in h.object_flags) &&
+		(.Members_Resolved not_in h.object_flags) &&
+		obj.target != TYPE_NONE
+}
+
+@(private = "file")
+_push_mapper_env :: proc "contextless" (
+	p: ^_Printer,
+	mapper_id: Mapper_Id,
+	nodes: []_Mapper_Env,
+	count: ^int,
+	unpack_depth: int,
+) {
+	if mapper_id == MAPPER_ID_NONE || count^ >= len(nodes) {
+		return
+	}
+	if unpack_depth < 8 {
+		if m := store_mapper(p.store, mapper_id); m != nil && m.kind == .Composite {
+			// Composite(m1, m2) applies m1 first, then m2 to the result.
+			// Push m2 (outer) first, then m1 (inner, on top).
+			_push_mapper_env(p, Mapper_Id(m.b), nodes, count, unpack_depth + 1)
+			_push_mapper_env(p, Mapper_Id(m.a), nodes, count, unpack_depth + 1)
+			return
+		}
+	}
+	if count^ < len(nodes) {
+		idx := count^
+		count^ = idx + 1
+		nodes[idx] = _Mapper_Env{
+			mapper = mapper_id,
+			parent = p.env,
+		}
+		p.env = &nodes[idx]
+	}
+}
+
+@(private = "file", require_results)
+_lookup_active_mapper :: proc "contextless" (p: ^_Printer, tp_id: Type_Id) -> (mapped: Type_Id, outer_env: ^_Mapper_Env, found: bool) {
+	for cur := p.env; cur != nil; cur = cur.parent {
+		if cur.shadow_single == tp_id {
+			return TYPE_NONE, nil, false
+		}
+		for sp in cur.shadow_params {
+			if sp == tp_id {
+				return TYPE_NONE, nil, false
+			}
+		}
+		if cur.mapper != MAPPER_ID_NONE {
+			if t, ok := mapper_lookup(p.store, cur.mapper, tp_id); ok {
+				return t, cur.parent, true
+			}
+		}
+	}
+	return TYPE_NONE, nil, false
+}
+
+@(private = "file", require_results)
+_resolve_mapped_for_inspect :: proc "contextless" (p: ^_Printer, id: Type_Id) -> Type_Id {
+	if p.env == nil {
+		return id
+	}
+	cur_id := id
+	cur_env := p.env
+	for _ in 0 ..< 8 {
+		if cur_env == nil {
+			break
+		}
+		h := store_header(p.store, cur_id)
+		if h == nil || h.kind != .Type_Parameter {
+			break
+		}
+		found := false
+		for e := cur_env; e != nil; e = e.parent {
+			if e.shadow_single == cur_id {
+				return cur_id
+			}
+			for sp in e.shadow_params {
+				if sp == cur_id {
+					return cur_id
+				}
+			}
+			if e.mapper != MAPPER_ID_NONE {
+				if t, ok := mapper_lookup(p.store, e.mapper, cur_id); ok {
+					cur_id = t
+					cur_env = e.parent
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			break
+		}
+	}
+	return cur_id
+}
+
+@(private = "file", require_results)
+_unwrap_lazy_object_target :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> (Type_Id, ^Type_Header, ^Object_Type_Data) {
+	cur_id := id
+	cur_h := store_header(s, cur_id)
+	if cur_h == nil || cur_h.kind != .Object {
+		return cur_id, cur_h, nil
+	}
+	cur_obj := paged_pool_get(&s.objects, int(cur_h.payload_idx))
+	for _ in 0 ..< 8 {
+		if !_is_unresolved_lazy_instantiated(cur_h, cur_obj) {
+			break
+		}
+		next_id := cur_obj.target
+		if next_id == cur_id || next_id == TYPE_NONE {
+			break
+		}
+		next_h := store_header(s, next_id)
+		if next_h == nil || next_h.kind != .Object {
+			break
+		}
+		cur_id = next_id
+		cur_h = next_h
+		cur_obj = paged_pool_get(&s.objects, int(cur_h.payload_idx))
+	}
+	return cur_id, cur_h, cur_obj
+}
+
+@(private = "file", require_results)
+_callable_shorthand_kind :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> _Callable_Kind {
 	h := store_header(s, id)
+	if h == nil || h.kind != .Object {
+		return .None
+	}
+	if h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return .None
+	}
+	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
+		return .None
+	}
+	_, eff_h, eff_obj := _unwrap_lazy_object_target(s, id)
+	if eff_h == nil || eff_obj == nil {
+		return .None
+	}
+	if len(object_props(s, eff_obj)) != 0 || len(object_index_infos(s, eff_obj)) != 0 {
+		return .None
+	}
+	calls := object_call_sigs(s, eff_obj)
+	ctors := object_construct_sigs(s, eff_obj)
+	if len(calls) == 1 && len(ctors) == 0 {
+		return .Function
+	}
+	if len(ctors) == 1 && len(calls) == 0 {
+		return .Construct
+	}
+	return .None
+}
+
+@(private = "file", require_results)
+_is_function_like_object :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	return _callable_shorthand_kind(s, id) != .None
+}
+
+@(private = "file", require_results)
+_needs_parens_in_array :: proc "contextless" (p: ^_Printer, id: Type_Id) -> bool {
+	eff := _resolve_mapped_for_inspect(p, id)
+	h := store_header(p.store, eff)
 	if h == nil || h.alias_symbol != binder.SYMBOL_ID_NONE {
 		return false
 	}
@@ -1045,14 +1291,15 @@ _needs_parens_in_array :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bo
 	case .Union, .Intersection, .Conditional, .Index:
 		return true
 	case .Object:
-		return _is_function_like_object(s, id)
+		return _is_function_like_object(p.store, eff)
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_needs_parens_in_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
-	h := store_header(s, id)
+_needs_parens_in_union :: proc "contextless" (p: ^_Printer, id: Type_Id) -> bool {
+	eff := _resolve_mapped_for_inspect(p, id)
+	h := store_header(p.store, eff)
 	if h == nil || h.alias_symbol != binder.SYMBOL_ID_NONE {
 		return false
 	}
@@ -1060,14 +1307,15 @@ _needs_parens_in_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bo
 	case .Conditional:
 		return true
 	case .Object:
-		return _is_function_like_object(s, id)
+		return _is_function_like_object(p.store, eff)
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_needs_parens_in_intersection :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
-	h := store_header(s, id)
+_needs_parens_in_intersection :: proc "contextless" (p: ^_Printer, id: Type_Id) -> bool {
+	eff := _resolve_mapped_for_inspect(p, id)
+	h := store_header(p.store, eff)
 	if h == nil || h.alias_symbol != binder.SYMBOL_ID_NONE {
 		return false
 	}
@@ -1075,14 +1323,14 @@ _needs_parens_in_intersection :: proc "contextless" (s: ^Type_Store, id: Type_Id
 	case .Union, .Conditional:
 		return true
 	case .Object:
-		return _is_function_like_object(s, id)
+		return _is_function_like_object(p.store, eff)
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_needs_parens_in_prefix_or_access :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
-	return _needs_parens_in_array(s, id)
+_needs_parens_in_prefix_or_access :: proc "contextless" (p: ^_Printer, id: Type_Id) -> bool {
+	return _needs_parens_in_array(p, id)
 }
 
 @(private = "file", require_results)

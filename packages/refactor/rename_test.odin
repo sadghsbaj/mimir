@@ -1873,3 +1873,374 @@ test_rename_css_var_imported_via_es_import_in_astro_and_svelte :: proc(t: ^testi
 		testing.expect_value(t, res.skipped_heuristic[0].rel_path, "src/unrelated.css")
 	}
 }
+
+// =============================================================================
+// Fix-React-R1 Bug 1: React Props Interface Property Rename Across JSX Call Sites
+// =============================================================================
+
+@(test)
+test_rename_react_props_interface_rewrites_jsx_attributes_and_hoc_patterns :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "react-props-jsx")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/DataTable.tsx",
+		"import React, { forwardRef, memo, type FC, type PropsWithChildren } from \"react\";\n" +
+		"export interface DataTableProps<T = unknown> {\n" +
+		"\temptyMessage?: string;\n" +
+		"\tdisabled?: boolean;\n" +
+		"\trows?: T[];\n" +
+		"}\n" +
+		"export function DataTable<T>({ emptyMessage = \"None\", disabled }: DataTableProps<T>) {\n" +
+		"\treturn <div data-disabled={disabled}>{emptyMessage}</div>;\n" +
+		"}\n" +
+		"export const FcTable: FC<DataTableProps> = ({ emptyMessage }) => <p>{emptyMessage}</p>;\n" +
+		"export const WithChildrenTable = (props: PropsWithChildren<DataTableProps>) => <div>{props.emptyMessage}</div>;\n" +
+		"export const IntersectTable = (props: DataTableProps & { id?: string }) => <div>{props.emptyMessage}</div>;\n" +
+		"export const RefTable = forwardRef<HTMLDivElement, DataTableProps>((props, _ref) => <div>{props.emptyMessage}</div>);\n" +
+		"export const MemoTable = memo(DataTable);\n" +
+		"export class ClassTable extends React.Component<DataTableProps, {}> {\n" +
+		"\trender() {\n" +
+		"\t\tconst { emptyMessage } = this.props;\n" +
+		"\t\treturn <span>{this.props.emptyMessage ?? emptyMessage}</span>;\n" +
+		"\t}\n" +
+		"}\n" +
+		"export function OtherComp({ emptyMessage }: { emptyMessage?: string }) {\n" +
+		"\treturn <em>{emptyMessage}</em>;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/DefaultTable.tsx",
+		"import type { DataTableProps } from \"./DataTable\";\n" +
+		"export default function DefaultTable({ emptyMessage }: DataTableProps) {\n" +
+		"\treturn <div>{emptyMessage}</div>;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/barrel.ts",
+		"export * from \"./DataTable\";\n" +
+		"export { DataTable as GridTable } from \"./DataTable\";\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/App.tsx",
+		"import { DataTable, DataTable as DT, FcTable, WithChildrenTable, IntersectTable, RefTable, MemoTable, ClassTable, OtherComp } from \"./DataTable\";\n" +
+		"import { GridTable } from \"./barrel\";\n" +
+		"import * as UI from \"./DataTable\";\n" +
+		"import DefTable from \"./DefaultTable\";\n" +
+		"interface User { name: string; }\n" +
+		"export function App(spreadProps: Record<string, unknown>) {\n" +
+		"\treturn (\n" +
+		"\t\t<div>\n" +
+		"\t\t\t<DataTable emptyMessage=\"No rows.\" disabled />\n" +
+		"\t\t\t<DataTable<User> emptyMessage=\"No users.\" {...spreadProps} />\n" +
+		"\t\t\t<DT emptyMessage=\"Aliased\" />\n" +
+		"\t\t\t<GridTable emptyMessage=\"Barrel\" />\n" +
+		"\t\t\t<UI.DataTable emptyMessage=\"Namespace\" />\n" +
+		"\t\t\t<UI.OtherComp emptyMessage=\"KeepNS\" />\n" +
+		"\t\t\t<FcTable emptyMessage=\"FC\" />\n" +
+		"\t\t\t<WithChildrenTable emptyMessage=\"Children\" />\n" +
+		"\t\t\t<IntersectTable emptyMessage=\"Intersect\" />\n" +
+		"\t\t\t<RefTable emptyMessage=\"Ref\" />\n" +
+		"\t\t\t<MemoTable emptyMessage=\"Memo\" />\n" +
+		"\t\t\t<ClassTable emptyMessage=\"Class\" />\n" +
+		"\t\t\t<DefTable emptyMessage=\"Default\" />\n" +
+		"\t\t\t<OtherComp emptyMessage=\"KeepOther\" />\n" +
+		"\t\t\t<section emptyMessage=\"KeepIntrinsic\" />\n" +
+		"\t\t</div>\n" +
+		"\t);\n" +
+		"}\n",
+	)
+
+	// 1. Rename `DataTableProps.emptyMessage` -> `emptyText`!
+	res1, err1 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/DataTable.tsx#DataTableProps.emptyMessage",
+		new_name     = "emptyText",
+	}, context.allocator)
+	defer rename_result_destroy(&res1)
+	testing.expect_value(t, err1, Rename_Error.None)
+	testing.expect_value(t, res1.verified, true)
+
+	got_dt := _read_ws_file(t, root, "src/DataTable.tsx")
+	defer delete(got_dt, context.allocator)
+	testing.expectf(t, strings.contains(got_dt, "emptyText?: string;"), "interface prop not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "{ emptyText: emptyMessage = \"None\", disabled }: DataTableProps<T>"), "destructured prop not expanded:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "FcTable: FC<DataTableProps> = ({ emptyText: emptyMessage }) =>"), "FC destructured prop not expanded:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "{props.emptyText}"), "PropsWithChildren/Intersect/Ref body prop not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "const { emptyText: emptyMessage } = this.props;"), "ClassTable destructuring not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "this.props.emptyText ?? emptyMessage"), "ClassTable this.props not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "OtherComp({ emptyMessage }: { emptyMessage?: string })"), "unrelated OtherComp must stay untouched:\n%s", got_dt)
+
+	got_app := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app, context.allocator)
+	testing.expectf(t, strings.contains(got_app, `<DataTable emptyText="No rows." disabled />`), "direct JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<DataTable<User> emptyText="No users." {...spreadProps} />`), "generic JSX attr / spread preservation failed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<DT emptyText="Aliased" />`), "aliased component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<GridTable emptyText="Barrel" />`), "barrel re-exported component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<UI.DataTable emptyText="Namespace" />`), "namespace component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<UI.OtherComp emptyMessage="KeepNS" />`), "unrelated namespace component must stay untouched:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<FcTable emptyText="FC" />`), "FC component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<WithChildrenTable emptyText="Children" />`), "PropsWithChildren JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<IntersectTable emptyText="Intersect" />`), "intersection component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<RefTable emptyText="Ref" />`), "forwardRef component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<MemoTable emptyText="Memo" />`), "memo component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<ClassTable emptyText="Class" />`), "class component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<DefTable emptyText="Default" />`), "default exported component JSX attr missing:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<OtherComp emptyMessage="KeepOther" />`), "unrelated OtherComp JSX attr must stay untouched:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `<section emptyMessage="KeepIntrinsic" />`), "intrinsic element attr must stay untouched:\n%s", got_app)
+
+	// 2. Rename boolean shorthand prop `DataTableProps.disabled` -> `isDisabled`!
+	res2, err2 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/DataTable.tsx#DataTableProps.disabled",
+		new_name     = "isDisabled",
+	}, context.allocator)
+	defer rename_result_destroy(&res2)
+	testing.expect_value(t, err2, Rename_Error.None)
+	testing.expect_value(t, res2.verified, true)
+
+	got_app2 := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app2, context.allocator)
+	testing.expectf(t, strings.contains(got_app2, `<DataTable emptyText="No rows." isDisabled />`), "boolean shorthand JSX prop not renamed:\n%s", got_app2)
+}
+
+// =============================================================================
+// Fix-React-R1 Bug 2: Typed Array-of-Interface Literals, Callbacks, `for..of`, Indexed Reads
+// =============================================================================
+
+@(test)
+test_rename_interface_prop_in_typed_arrays_callbacks_for_of_and_indexed_reads :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "iface-typed-arrays")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/DataTable.tsx",
+		"export interface Column<T> {\n" +
+		"\tkey: keyof T & string;\n" +
+		"\theader: string;\n" +
+		"}\n" +
+		"export interface TableProps<T> {\n" +
+		"\tcolumns: readonly Column<T>[];\n" +
+		"}\n" +
+		"export function DataTable<T>({ columns }: { columns: readonly Column<T>[] }) {\n" +
+		"\tconst first = columns[0];\n" +
+		"\tconst firstHdr = first.header + columns[0].header + (columns[0]?.header ?? \"\");\n" +
+		"\tconst filtered = columns.filter((c) => c.header.length > 0);\n" +
+		"\tconst destructured = columns.map(({ header }) => header);\n" +
+		"\tconst joined = columns.reduce((acc, col) => acc + col.header, \"\");\n" +
+		"\tlet loopOut = \"\";\n" +
+		"\tfor (const col of columns) {\n" +
+		"\t\tloopOut += col.header;\n" +
+		"\t}\n" +
+		"\tfor (const { header } of filtered) {\n" +
+		"\t\tloopOut += header;\n" +
+		"\t}\n" +
+		"\tvoid firstHdr;\n" +
+		"\tvoid destructured;\n" +
+		"\tvoid joined;\n" +
+		"\tvoid loopOut;\n" +
+		"\treturn <tr>{columns.map((column) => <th key={column.key}>{column.header}</th>)}</tr>;\n" +
+		"}\n" +
+		"export function TableByInterface<T>(props: TableProps<T>) {\n" +
+		"\treturn <tr>{props.columns.map((c) => <th>{c.header}</th>)}</tr>;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/App.tsx",
+		"import { DataTable, type Column } from \"./DataTable\";\n" +
+		"interface User { name: string; }\n" +
+		"const header = \"Full Name\";\n" +
+		"const cols: readonly Column<User>[] = [{ key: \"name\", header: \"Name\" }];\n" +
+		"const arrCols: Array<Column<User>> = [{ key: \"name\", header }];\n" +
+		"const roCols: ReadonlyArray<Column<User>> = [{ key: \"name\", header: \"RO\" }];\n" +
+		"function acceptCols(cs: readonly Column<User>[]) { return cs.some((c) => c.header === \"Name\"); }\n" +
+		"const callOk = acceptCols([{ key: \"name\", header: \"Inline\" }]);\n" +
+		"// Unrelated untyped array MUST NEVER be modified!\n" +
+		"const unrelated = [{ header: \"KeepMe\" }];\n" +
+		"const keepList = unrelated.map((item) => item.header);\n" +
+		"export function App() {\n" +
+		"\tvoid arrCols;\n" +
+		"\tvoid roCols;\n" +
+		"\tvoid callOk;\n" +
+		"\tvoid keepList;\n" +
+		"\treturn <DataTable columns={cols} />;\n" +
+		"}\n",
+	)
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/DataTable.tsx#Column.header",
+		new_name     = "title",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+	testing.expect_value(t, res.verified, true)
+
+	got_dt := _read_ws_file(t, root, "src/DataTable.tsx")
+	defer delete(got_dt, context.allocator)
+	testing.expectf(t, strings.contains(got_dt, "title: string;"), "Column.header not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "first.title + columns[0].title + (columns[0]?.title ?? \"\")"), "indexed reads not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "columns.filter((c) => c.title.length > 0)"), ".filter callback not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "columns.map(({ title: header }) => header)"), "destructured .map callback not expanded:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "columns.reduce((acc, col) => acc + col.title, \"\")"), ".reduce callback param 1 not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "loopOut += col.title;"), "for..of binding member not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "for (const { title: header } of filtered)"), "for..of destructuring not expanded:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "{columns.map((column) => <th key={column.key}>{column.title}</th>)}"), "JSX .map callback not renamed:\n%s", got_dt)
+	testing.expectf(t, strings.contains(got_dt, "props.columns.map((c) => <th>{c.title}</th>)"), "interface-typed props.columns.map not renamed:\n%s", got_dt)
+
+	got_app := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app, context.allocator)
+	testing.expectf(t, strings.contains(got_app, `const cols: readonly Column<User>[] = [{ key: "name", title: "Name" }];`), "readonly array literal not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `const arrCols: Array<Column<User>> = [{ key: "name", title: header }];`), "Array<T> shorthand literal not expanded:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `const roCols: ReadonlyArray<Column<User>> = [{ key: "name", title: "RO" }];`), "ReadonlyArray<T> literal not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `cs.some((c) => c.title === "Name")`), ".some callback not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `acceptCols([{ key: "name", title: "Inline" }])`), "typed call-arg array literal not renamed:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `const unrelated = [{ header: "KeepMe" }];`), "unrelated array literal must stay untouched:\n%s", got_app)
+	testing.expectf(t, strings.contains(got_app, `unrelated.map((item) => item.header)`), "unrelated .map must stay untouched:\n%s", got_app)
+
+	// ONLY the single unedited `item.header` in `App.tsx` should remain in `skipped_heuristic`!
+	testing.expect_value(t, len(res.skipped_heuristic), 1)
+	if len(res.skipped_heuristic) == 1 {
+		testing.expect_value(t, res.skipped_heuristic[0].rel_path, "src/App.tsx")
+	}
+}
+
+// =============================================================================
+// Fix-React-R1 Bug 3: Compound React Component Sub-Members & JSX Member Tags
+// =============================================================================
+
+@(test)
+test_rename_compound_react_component_members_and_jsx_member_tags :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "compound-react-rename")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/Tabs.tsx",
+		"function TabsRoot({ children }: { children?: any }) { return <div>{children}</div>; }\n" +
+		"function TabsTrigger({ children }: { children?: any }) { return <button>{children}</button>; }\n" +
+		"function TabsContent({ children }: { children?: any }) { return <section>{children}</section>; }\n" +
+		"export const Tabs = Object.assign(TabsRoot, { Trigger: TabsTrigger, Content: TabsContent });\n" +
+		"function CardRoot({ children }: { children?: any }) { return <article>{children}</article>; }\n" +
+		"function CardHeader({ children }: { children?: any }) { return <header>{children}</header>; }\n" +
+		"export const Card = { Root: CardRoot, Header: CardHeader };\n" +
+		"function PanelRoot({ children }: { children?: any }) { return <div>{children}</div>; }\n" +
+		"function PanelHeader({ children }: { children?: any }) { return <h2>{children}</h2>; }\n" +
+		"export const Panel = Object.assign(PanelRoot, { PanelHeader });\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/barrel.ts",
+		"export * from \"./Tabs\";\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/App.tsx",
+		"import { Tabs, Tabs as T, Card, Panel } from \"./barrel\";\n" +
+		"import * as UI from \"./Tabs\";\n" +
+		"const Other = { Trigger: () => <span /> };\n" +
+		"export function App() {\n" +
+		"\tconst DirectRef = Tabs.Trigger;\n" +
+		"\tconst { Trigger } = Tabs;\n" +
+		"\tvoid DirectRef;\n" +
+		"\tvoid Trigger;\n" +
+		"\treturn (\n" +
+		"\t\t<div>\n" +
+		"\t\t\t<Tabs.Trigger>Open</Tabs.Trigger>\n" +
+		"\t\t\t<Tabs.Trigger />\n" +
+		"\t\t\t<T.Trigger>Aliased</T.Trigger>\n" +
+		"\t\t\t<UI.Tabs.Trigger>Namespace</UI.Tabs.Trigger>\n" +
+		"\t\t\t<Card.Header>Title</Card.Header>\n" +
+		"\t\t\t<UI.Card.Header>NS Title</UI.Card.Header>\n" +
+		"\t\t\t<Panel.PanelHeader>Shorthand</Panel.PanelHeader>\n" +
+		"\t\t\t<Other.Trigger>Keep</Other.Trigger>\n" +
+		"\t\t</div>\n" +
+		"\t);\n" +
+		"}\n",
+	)
+
+	// 1. Rename `Tabs.Trigger` -> `TabButton` via `#qualname`!
+	res1, err1 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/Tabs.tsx#Tabs.Trigger",
+		new_name     = "TabButton",
+	}, context.allocator)
+	defer rename_result_destroy(&res1)
+	testing.expect_value(t, err1, Rename_Error.None)
+	testing.expect_value(t, res1.verified, true)
+
+	got_tabs1 := _read_ws_file(t, root, "src/Tabs.tsx")
+	defer delete(got_tabs1, context.allocator)
+	testing.expectf(t, strings.contains(got_tabs1, "export const Tabs = Object.assign(TabsRoot, { TabButton: TabsTrigger, Content: TabsContent });"), "Object.assign key not renamed:\n%s", got_tabs1)
+
+	got_app1 := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app1, context.allocator)
+	testing.expectf(t, strings.contains(got_app1, "const DirectRef = Tabs.TabButton;"), "member access not renamed:\n%s", got_app1)
+	testing.expectf(t, strings.contains(got_app1, "const { TabButton: Trigger } = Tabs;"), "destructuring not expanded:\n%s", got_app1)
+	testing.expectf(t, strings.contains(got_app1, "<Tabs.TabButton>Open</Tabs.TabButton>"), "JSX member open/close tags not renamed:\n%s", got_app1)
+	testing.expectf(t, strings.contains(got_app1, "<Tabs.TabButton />"), "self-closing JSX member tag not renamed:\n%s", got_app1)
+	testing.expectf(t, strings.contains(got_app1, "<T.TabButton>Aliased</T.TabButton>"), "aliased JSX member open/close tags not renamed:\n%s", got_app1)
+	testing.expectf(t, strings.contains(got_app1, "<UI.Tabs.TabButton>Namespace</UI.Tabs.TabButton>"), "namespace JSX member open/close tags not renamed:\n%s", got_app1)
+	testing.expectf(t, strings.contains(got_app1, "<Other.Trigger>Keep</Other.Trigger>"), "unrelated Other.Trigger must stay untouched:\n%s", got_app1)
+
+	// 2. Rename `Card.Header` -> `CardTitle` via `file:line:col` (line 7, col 39 = `Header` in `export const Card = { Root: CardRoot, Header: CardHeader };`)!
+	res2, err2 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/Tabs.tsx:7:39",
+		new_name     = "CardTitle",
+	}, context.allocator)
+	defer rename_result_destroy(&res2)
+	testing.expect_value(t, err2, Rename_Error.None)
+	testing.expect_value(t, res2.verified, true)
+
+	got_tabs2 := _read_ws_file(t, root, "src/Tabs.tsx")
+	defer delete(got_tabs2, context.allocator)
+	testing.expectf(t, strings.contains(got_tabs2, "export const Card = { Root: CardRoot, CardTitle: CardHeader };"), "Card.Header key not renamed via file:line:col:\n%s", got_tabs2)
+
+	got_app2 := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app2, context.allocator)
+	testing.expectf(t, strings.contains(got_app2, "<Card.CardTitle>Title</Card.CardTitle>"), "Card.Header JSX tag not renamed:\n%s", got_app2)
+	testing.expectf(t, strings.contains(got_app2, "<UI.Card.CardTitle>NS Title</UI.Card.CardTitle>"), "UI.Card.Header JSX tag not renamed:\n%s", got_app2)
+
+	// 3. Rename shorthand compound property `Panel.PanelHeader` -> `Header` (expands `{ PanelHeader }` -> `{ Header: PanelHeader }`)!
+	res3, err3 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/Tabs.tsx#Panel.PanelHeader",
+		new_name     = "Header",
+	}, context.allocator)
+	defer rename_result_destroy(&res3)
+	testing.expect_value(t, err3, Rename_Error.None)
+	testing.expect_value(t, res3.verified, true)
+
+	got_tabs3 := _read_ws_file(t, root, "src/Tabs.tsx")
+	defer delete(got_tabs3, context.allocator)
+	testing.expectf(t, strings.contains(got_tabs3, "export const Panel = Object.assign(PanelRoot, { Header: PanelHeader });"), "shorthand compound key not expanded:\n%s", got_tabs3)
+
+	got_app3 := _read_ws_file(t, root, "src/App.tsx")
+	defer delete(got_app3, context.allocator)
+	testing.expectf(t, strings.contains(got_app3, "<Panel.Header>Shorthand</Panel.Header>"), "shorthand compound JSX member tag not renamed:\n%s", got_app3)
+
+	// 4. Collision check: renaming `Tabs.TabButton` to existing `Content` must refuse cleanly!
+	res4, err4 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/Tabs.tsx#Tabs.TabButton",
+		new_name     = "Content",
+	}, context.allocator)
+	defer rename_result_destroy(&res4)
+	testing.expect_value(t, err4, Rename_Error.Scope_Collision)
+}

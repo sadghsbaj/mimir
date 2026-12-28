@@ -4687,6 +4687,88 @@ export function renderHeader(name: string): string {
 	)
 }
 
+// =============================================================================
+// Compound React Component Sub-Members (`Object.assign` & PascalCase Object)
+// =============================================================================
+
+@(test)
+test_map_outline_compound_react_components :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-compound-react-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(
+		t,
+		root,
+		"src/Tabs.tsx",
+		"function TabsRoot({ children }: { children?: any }) { return <div>{children}</div>; }\n" +
+		"function TabsTrigger() { return <button />; }\n" +
+		"function TabsContent() { return <section />; }\n" +
+		"export const Tabs = Object.assign(TabsRoot, { Trigger: TabsTrigger, Content: TabsContent });\n" +
+		"function CardRoot() { return <article />; }\n" +
+		"function CardHeader() { return <header />; }\n" +
+		"export const Card = { Root: CardRoot, Header: CardHeader };\n" +
+		"const config = { retries: 3, timeout: 100 };\n" +
+		"const PlainData = { count: 1, label: \"x\" };\n" +
+		"export const unused = config.retries + PlainData.count;\n",
+	)
+
+	opts := Map_Options{project_root = root}
+	_, serr := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, serr, Map_Error.None)
+
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+
+	oerr := run_outline(strings.to_writer(&b), opts, Outline_Options{
+		target = "src/Tabs.tsx",
+		format = .Compact,
+	}, context.allocator)
+	testing.expect_value(t, oerr, Map_Error.None)
+	out := strings.to_string(b)
+
+	testing.expectf(t, strings.contains(out, "[internal prop] Tabs.Trigger"), "expected Tabs.Trigger in outline:\n%s", out)
+	testing.expectf(t, strings.contains(out, "[internal prop] Tabs.Content"), "expected Tabs.Content in outline:\n%s", out)
+	testing.expectf(t, strings.contains(out, "[internal prop] Card.Root"), "expected Card.Root in outline:\n%s", out)
+	testing.expectf(t, strings.contains(out, "[internal prop] Card.Header"), "expected Card.Header in outline:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "[internal prop] config.retries"), "plain lowercase config object must not pollute outline:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "[internal prop] PlainData.count"), "primitive-only PascalCase data object must not pollute outline:\n%s", out)
+
+	// Verify DB parent_id links `Tabs.Trigger` -> `Tabs` and `Card.Header` -> `Card`,
+	// and plain data objects emit ZERO child property symbols.
+	db := _open_test_db_ro(t, root)
+	defer _ = sqlite.close(&db)
+
+	plain_props, ok_pp := _query_single_i64(
+		t,
+		&db,
+		`SELECT COUNT(*) FROM symbols WHERE qualname IN ('config.retries', 'config.timeout', 'PlainData.count', 'PlainData.label');`,
+	)
+	testing.expect(t, ok_pp)
+	testing.expect_value(t, plain_props, i64(0))
+
+	trig_parent, ok_tp := _query_single_i64(
+		t,
+		&db,
+		`SELECT COUNT(*) FROM symbols c JOIN symbols p ON p.id = c.parent_id
+		 WHERE c.qualname = 'Tabs.Trigger' AND c.kind = 'prop' AND p.name = 'Tabs' AND p.kind = 'const';`,
+	)
+	testing.expect(t, ok_tp)
+	testing.expect_value(t, trig_parent, i64(1))
+
+	hdr_parent, ok_hp := _query_single_i64(
+		t,
+		&db,
+		`SELECT COUNT(*) FROM symbols c JOIN symbols p ON p.id = c.parent_id
+		 WHERE c.qualname = 'Card.Header' AND c.kind = 'prop' AND p.name = 'Card' AND p.kind = 'const';`,
+	)
+	testing.expect(t, ok_hp)
+	testing.expect_value(t, hdr_parent, i64(1))
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

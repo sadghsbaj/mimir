@@ -64,12 +64,13 @@ _Rename_Loc_Hit :: struct {
 
 @(private = "package")
 _Rename_Import_Site :: struct {
-	specifier:       string,
-	imported_name:   string,
-	line:            u32,
-	is_namespace:    bool,
-	is_container_ns: bool, // true when importing parent enum/namespace/class/interface whose member is being renamed
-	is_dynamic:      bool, // true for `dynamic_import` (`import("./spec")`) edges
+	specifier:          string,
+	imported_name:      string,
+	line:               u32,
+	is_namespace:       bool,
+	is_container_ns:    bool, // true when importing parent enum/namespace/class/interface/object whose member is being renamed
+	is_react_component: bool, // true when importing a React component whose props interface member is being renamed
+	is_dynamic:         bool, // true for `dynamic_import` (`import("./spec")`) edges
 }
 
 @(private = "package")
@@ -589,6 +590,19 @@ _rename_plan_file_edits :: proc(
 		canonical.parent_kind == "iface"
 	if is_iface_member {
 		old_errs = _rename_plan_interface_member_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
+		return _Rename_File_Plan_Outcome{
+			edits          = edits[:],
+			collisions     = collisions[:],
+			old_parse_errs = old_errs,
+		}
+	}
+
+	// Mode 2c: Compound object / React compound component member (`Tabs.Trigger`, `Card.Header`).
+	is_object_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
+		(canonical.parent_kind == "const" || canonical.parent_kind == "var") &&
+		len(canonical.parent_name) > 0
+	if is_object_member {
+		old_errs = _rename_plan_object_member_file(out_arena, scratch, task, canonical, new_name, src_text, &edits, &collisions)
 		return _Rename_File_Plan_Outcome{
 			edits          = edits[:],
 			collisions     = collisions[:],
@@ -1262,8 +1276,21 @@ _rename_plan_class_member_file :: proc(
 			_rename_static_member_accesses_on_sym_set(prog, &sf, sem, &class_syms, old_name, new_name, edits, salloc)
 		} else {
 			instance_syms := make(map[syntax.Symbol_Id]struct{}, 16, salloc)
-			_collect_typed_bindings_for_types(prog, sem, &class_syms, &class_syms, &instance_syms, salloc)
-			_rename_typed_instance_uses(out_arena, prog, &sf, sem, &class_syms, &class_syms, &instance_syms, old_name, new_name, false, edits, salloc)
+			array_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+			container_props := make([dynamic]_Typed_Prop_Entry, 0, 8, salloc)
+			binding_container_type := make(map[syntax.Symbol_Id]ast.Ts_Type, 8, salloc)
+			tctx := _Typed_Binding_Ctx{
+				sem                    = sem,
+				type_syms              = &class_syms,
+				class_syms             = &class_syms,
+				typed_syms             = &instance_syms,
+				array_typed_syms       = &array_syms,
+				binding_container_type = &binding_container_type,
+			}
+			_collect_container_type_props(prog, sem, &class_syms, nil, &container_props, nil, salloc)
+			tctx.container_props = container_props[:]
+			_collect_typed_bindings_for_types(prog, &tctx, salloc)
+			_rename_typed_instance_uses(out_arena, prog, &sf, &tctx, old_name, new_name, false, edits, salloc)
 		}
 	}
 
@@ -1322,6 +1349,7 @@ _rename_plan_interface_member_file :: proc(
 
 		iface_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
 		class_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		container_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
 		processed_ifaces := make(map[rawptr]struct{}, 8, salloc)
 		processed_classes := make(map[rawptr]struct{}, 8, salloc)
 
@@ -1354,7 +1382,7 @@ _rename_plan_interface_member_file :: proc(
 		}
 
 		// 2. Collect local imported bindings of the target interface / sub-interfaces / implementing classes.
-		_collect_imported_container_syms(prog, task.import_sites[:], &iface_syms)
+		_collect_imported_container_syms(prog, task.import_sites[:], &iface_syms, &container_ns_targets)
 		for sid in iface_syms {
 			class_syms[sid] = {}
 		}
@@ -1374,7 +1402,7 @@ _rename_plan_interface_member_file :: proc(
 				extends_target := false
 				if !is_merged {
 					for h in iface.extends {
-						if h != nil && _expr_resolves_to_sym_set(h.expression, sem, &iface_syms) {
+						if h != nil && _expr_resolves_to_sym_set(h.expression, sem, &iface_syms, container_ns_targets[:]) {
 							extends_target = true
 							break
 						}
@@ -1401,7 +1429,7 @@ _rename_plan_interface_member_file :: proc(
 				}
 				matches := false
 				for imp in cls.implements {
-					if imp != nil && _ts_type_name_resolves_to_sym_set(imp.expression, sem, &iface_syms) {
+					if imp != nil && _ts_type_name_resolves_to_sym_set(imp.expression, sem, &iface_syms, container_ns_targets[:]) {
 						matches = true
 						break
 					}
@@ -1431,17 +1459,417 @@ _rename_plan_interface_member_file :: proc(
 			}
 		}
 
-		if len(iface_syms) == 0 {
+		// 3b. Collect React components whose props type is this interface (locally declared OR imported),
+		//     and rewrite matching JSX attribute names (`<Comp oldProp=... />`, `<Comp<T> oldProp />`, `<UI.Comp oldProp=... />`).
+		comp_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		comp_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+		fc_callbacks := make([dynamic]ast.Ast_Node, 0, 4, salloc)
+		class_comps := make([dynamic]^ast.Class_Node, 0, 4, salloc)
+		props_type_syms := make(map[syntax.Symbol_Id]struct{}, len(iface_syms) + 4, salloc)
+		for sid in iface_syms {
+			props_type_syms[sid] = {}
+		}
+		_collect_imported_react_component_syms(prog, task.import_sites[:], &comp_syms, &comp_ns_targets)
+		_collect_react_props_components_in_program(
+			prog, sem, &props_type_syms, container_ns_targets[:],
+			&comp_syms, &comp_ns_targets, &fc_callbacks, &class_comps, salloc,
+		)
+		if len(comp_syms) > 0 || len(comp_ns_targets) > 0 {
+			_rename_jsx_component_props_in_program(prog, &sf, sem, &comp_syms, comp_ns_targets[:], old_name, new_name, edits, salloc)
+		}
+
+		if len(props_type_syms) == 0 && len(container_ns_targets) == 0 {
 			continue
 		}
 
-		// 4. Track locally typed bindings and rewrite typed member accesses, object literals, and destructuring!
+		// 4. Track locally typed bindings (direct, array-of-interface, container props, FC/forwardRef/memo callbacks,
+		//    and class component `this.props`) and rewrite member accesses, object/array literals, and destructuring!
 		typed_syms := make(map[syntax.Symbol_Id]struct{}, 16, salloc)
-		_collect_typed_bindings_for_types(prog, sem, &iface_syms, &class_syms, &typed_syms, salloc)
-		_rename_typed_instance_uses(out_arena, prog, &sf, sem, &iface_syms, &class_syms, &typed_syms, old_name, new_name, true, edits, salloc)
+		array_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		container_props := make([dynamic]_Typed_Prop_Entry, 0, 8, salloc)
+		binding_container_type := make(map[syntax.Symbol_Id]ast.Ts_Type, 8, salloc)
+
+		// Implicitly typed props param 0 on `React.FC<Props>`, `forwardRef<Ref, Props>`, `memo<Props>` callbacks.
+		for cb_node in fc_callbacks {
+			params: ^ast.Formal_Parameters
+			#partial switch cb in cb_node {
+			case ^ast.Arrow_Function_Expr:
+				if cb != nil {
+					params = cb.params
+				}
+			case ^ast.Function_Node:
+				if cb != nil {
+					params = cb.params
+				}
+			}
+			if params != nil && len(params.items) >= 1 {
+				p0 := &params.items[0]
+				if bi := _param_binding_ident(p0.pattern); bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+					typed_syms[bi.symbol_id] = {}
+				} else {
+					_rename_object_pattern_prop(out_arena, &sf, p0.pattern, old_name, new_name, edits)
+				}
+			}
+		}
+
+		// Implicitly typed `this.props` inside `class Comp extends React.Component<Props>` bodies.
+		for cls in class_comps {
+			_rename_class_component_props_uses(out_arena, cls, &sf, sem, old_name, new_name, &typed_syms, edits, salloc)
+		}
+
+		tctx := _Typed_Binding_Ctx{
+			sem                    = sem,
+			type_syms              = &props_type_syms,
+			class_syms             = &class_syms,
+			ns_targets             = container_ns_targets[:],
+			typed_syms             = &typed_syms,
+			array_typed_syms       = &array_syms,
+			binding_container_type = &binding_container_type,
+		}
+		fn_params := make([dynamic]_Typed_Fn_Param, 0, 8, salloc)
+		_collect_container_type_props(prog, sem, &props_type_syms, container_ns_targets[:], &container_props, &fn_params, salloc)
+		tctx.container_props = container_props[:]
+		tctx.fn_params = fn_params[:]
+		_collect_typed_bindings_for_types(prog, &tctx, salloc)
+		_rename_typed_instance_uses(out_arena, prog, &sf, &tctx, old_name, new_name, true, edits, salloc)
 	}
 
 	return old_errs
+}
+
+// =============================================================================
+// Mode 2c: Compound Object / React Compound Component Member (`Tabs.Trigger`, `Card.Header`)
+// =============================================================================
+
+@(private = "file", require_results)
+_rename_plan_object_member_file :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	new_name: string,
+	src_text: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	collisions: ^[dynamic]Rename_Collision,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	progs := make([dynamic]^ast.Program, 0, 2, salloc)
+	sf: source.Source_File
+	old_errs := _parse_js_programs_for_file(scratch, task, src_text, &sf, &progs)
+	if len(progs) == 0 {
+		return old_errs
+	}
+
+	old_name := canonical.name
+
+	for prog in progs {
+		sem_res := semantic.analyze(scratch, prog, nil, semantic.Semantic_Options{skip_syntax_checks = true})
+		sem := &sem_res.semantic
+
+		container_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		module_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+
+		// 1. In definition file, locate the enclosing declarator & object literal, check collision, and rename property key!
+		if task.is_def_file {
+			target_vd := _find_enclosing_var_declarator(prog, canonical.byte_start, canonical.byte_end, salloc)
+			if target_vd != nil {
+				if bi, ok := target_vd.binding.(^ast.Binding_Ident); ok && bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+					container_syms[bi.symbol_id] = {}
+				}
+				objs := make([dynamic]^ast.Object_Expr, 0, 4, salloc)
+				_collect_declarator_compound_objects(target_vd.init, &objs)
+				// Collision check across all compound source objects of this declarator.
+				for obj in objs {
+					for item in obj.properties {
+						if kname, kspan, _, ok := _object_item_key_info(item); ok && kname == new_name {
+							ln, col := _span_start_line_col(&sf, kspan)
+							_, _ = append(collisions, Rename_Collision{
+								rel_path = task.rel_path,
+								line     = ln,
+								col      = col,
+								reason   = "object property already declared on compound component",
+							})
+							return old_errs
+						}
+					}
+				}
+				// Rename the target property key (expanding shorthand `{ TabsTrigger }` -> `{ TabButton: TabsTrigger }`!).
+				for obj in objs {
+					for item in obj.properties {
+						if kname, kspan, is_shorthand, ok := _object_item_key_info(item); ok && kname == old_name {
+							if is_shorthand {
+								if expanded, err := _alloc_colon_shorthand_expand(out_arena, new_name, old_name); err == nil {
+									_emit_span_edit(edits, &sf, kspan, expanded)
+								}
+							} else {
+								_emit_span_edit(edits, &sf, kspan, new_name)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Collect imported bindings of the parent container (named, aliased, default, and `import * as UI`).
+		_collect_imported_container_syms(prog, task.import_sites[:], &container_syms, &module_ns_targets)
+
+		if len(container_syms) == 0 && len(module_ns_targets) == 0 {
+			continue
+		}
+
+		// 3. Propagate local aliases (`const T = Tabs;` or `const T = UI.Tabs;`).
+		Alias_Ctx :: struct {
+			sem:               ^semantic.Semantic,
+			container_syms:    ^map[syntax.Symbol_Id]struct{},
+			module_ns_targets: []_Rename_NS_Target,
+			changed:           bool,
+		}
+		actx := Alias_Ctx{
+			sem               = sem,
+			container_syms    = &container_syms,
+			module_ns_targets = module_ns_targets[:],
+		}
+		awctx: ast.Walk_Ctx
+		ast.walk_ctx_init(&awctx, salloc, &actx)
+		av := ast.Visitor{
+			kind_filter = {.Variable_Declarator},
+			enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+				s := (^Alias_Ctx)(ctx.user_data)
+				vd, ok := node.(^ast.Variable_Declarator)
+				if !ok || vd == nil || vd.init == nil {
+					return .Continue
+				}
+				bi, is_bi := vd.binding.(^ast.Binding_Ident)
+				if !is_bi || bi == nil || syntax.symbol_id_is_none(bi.symbol_id) {
+					return .Continue
+				}
+				if _, exists := s.container_syms[bi.symbol_id]; exists {
+					return .Continue
+				}
+				if _expr_resolves_to_sym_set(vd.init, s.sem, s.container_syms, s.module_ns_targets) {
+					s.container_syms[bi.symbol_id] = {}
+					s.changed = true
+				}
+				return .Continue
+			},
+		}
+		for _ in 0 ..< 3 {
+			actx.changed = false
+			ast.walk_program(prog, &av, &awctx)
+			if !actx.changed {
+				break
+			}
+		}
+		ast.walk_ctx_destroy(&awctx)
+
+		// 4. Rewrite member accesses (`Tabs.Trigger`, `T.Trigger`, `UI.Tabs.Trigger`),
+		//    destructuring (`const { Trigger } = Tabs`), and JSX member tags (BOTH opening AND closing!).
+		Use_Ctx :: struct {
+			out_arena:         ^arena.Arena,
+			sf:                ^source.Source_File,
+			sem:               ^semantic.Semantic,
+			container_syms:    ^map[syntax.Symbol_Id]struct{},
+			module_ns_targets: []_Rename_NS_Target,
+			old_name:          string,
+			new_name:          string,
+			edits:             ^[dynamic]_Rename_Raw_Edit,
+		}
+		uctx := Use_Ctx{
+			out_arena         = out_arena,
+			sf                = &sf,
+			sem               = sem,
+			container_syms    = &container_syms,
+			module_ns_targets = module_ns_targets[:],
+			old_name          = old_name,
+			new_name          = new_name,
+			edits             = edits,
+		}
+		uwctx: ast.Walk_Ctx
+		ast.walk_ctx_init(&uwctx, salloc, &uctx)
+		uv := ast.Visitor{
+			kind_filter = {.Static_Member_Expr, .Variable_Declarator, .Jsx_Member_Expression},
+			enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+				s := (^Use_Ctx)(ctx.user_data)
+				#partial switch n in node {
+				case ^ast.Static_Member_Expr:
+					if n != nil && n.property.name == s.old_name {
+						if _expr_resolves_to_sym_set(n.object, s.sem, s.container_syms, s.module_ns_targets) {
+							_emit_span_edit(s.edits, s.sf, n.property.span, s.new_name)
+						}
+					}
+				case ^ast.Variable_Declarator:
+					if n != nil && n.init != nil {
+						if _expr_resolves_to_sym_set(n.init, s.sem, s.container_syms, s.module_ns_targets) {
+							_rename_object_pattern_prop(s.out_arena, s.sf, n.binding, s.old_name, s.new_name, s.edits)
+						}
+					}
+				case ^ast.Jsx_Member_Expression:
+					// `ast.walk_program` visits BOTH opening AND closing `Jsx_Member_Expression` nodes
+					// with semantic `reference_id` resolved on both!
+					if n != nil && n.property.name == s.old_name {
+						matched := false
+						#partial switch obj in n.object {
+						case ^ast.Ident_Ref:
+							matched = _ident_ref_resolves_to_sym_set(obj, s.sem, s.container_syms)
+						case ^ast.Jsx_Member_Expression:
+							if obj != nil {
+								if ns_id, ok := obj.object.(^ast.Ident_Ref); ok && ns_id != nil {
+									matched = _ident_matches_ns_list(ns_id, obj.property.name, s.sem, s.module_ns_targets)
+								}
+							}
+						}
+						if matched {
+							_emit_span_edit(s.edits, s.sf, n.property.span, s.new_name)
+						}
+					}
+				}
+				return .Continue
+			},
+		}
+		ast.walk_program(prog, &uv, &uwctx)
+		ast.walk_ctx_destroy(&uwctx)
+	}
+
+	return old_errs
+}
+
+@(private = "file", require_results)
+_object_item_key_info :: proc "contextless" (
+	item: ast.Object_Property_Kind,
+) -> (
+	name: string,
+	span: sp.Span,
+	is_shorthand: bool,
+	ok: bool,
+) {
+	#partial switch prop in item {
+	case ^ast.Object_Property:
+		if prop == nil || (.Computed in prop.flags) {
+			return "", sp.SPAN_NONE, false, false
+		}
+		if id, is_id := ast.object_property_key(prop).(^ast.Ident_Name); is_id && id != nil && len(id.name) > 0 {
+			return id.name, id.span, .Shorthand in prop.flags, true
+		}
+	case ^ast.Object_Method_Property:
+		if prop == nil || (.Computed in prop.flags) {
+			return "", sp.SPAN_NONE, false, false
+		}
+		if id, is_id := prop.key.(^ast.Ident_Name); is_id && id != nil && len(id.name) > 0 {
+			return id.name, id.span, false, true
+		}
+	}
+	return "", sp.SPAN_NONE, false, false
+}
+
+@(private = "file", require_results)
+_find_enclosing_var_declarator :: proc(
+	prog: ^ast.Program,
+	target_start: u32,
+	target_end: u32,
+	alloc: mem.Allocator,
+) -> ^ast.Variable_Declarator {
+	Ctx :: struct {
+		target_start: u32,
+		target_end:   u32,
+		best:         ^ast.Variable_Declarator,
+		best_sz:      u32,
+	}
+	c := Ctx{target_start = target_start, target_end = target_end, best_sz = max(u32)}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &c)
+	defer ast.walk_ctx_destroy(&wctx)
+	v := ast.Visitor{
+		kind_filter = {.Variable_Declarator},
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Ctx)(ctx.user_data)
+			if vd, ok := node.(^ast.Variable_Declarator); ok && vd != nil {
+				if vd.span.start <= s.target_start && s.target_end <= vd.span.end {
+					sz := vd.span.end - vd.span.start
+					if sz < s.best_sz {
+						s.best_sz = sz
+						s.best = vd
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_program(prog, &v, &wctx)
+	return c.best
+}
+
+@(private = "file")
+_collect_declarator_compound_objects :: proc(init: ast.Expr, out: ^[dynamic]^ast.Object_Expr) {
+	u := _unwrap_expr_with_ts_casts(init)
+	#partial switch e in u {
+	case ^ast.Object_Expr:
+		if e != nil {
+			_, _ = append(out, e)
+		}
+	case ^ast.Call_Expr:
+		if e != nil && len(e.arguments) >= 2 && _is_object_assign_callee(e.callee) {
+			for arg in e.arguments[1:] {
+				if arg_expr, ok := ast.argument_as_expr(arg); ok {
+					if obj, is_obj := _unwrap_expr_with_ts_casts(arg_expr).(^ast.Object_Expr); is_obj && obj != nil {
+						_, _ = append(out, obj)
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_unwrap_expr_with_ts_casts :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
+	cur := expr
+	for _ in 0 ..< 16 {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			if e == nil {
+				return nil
+			}
+			cur = e.expression
+		case ^ast.Ts_Non_Null_Expr:
+			if e == nil {
+				return nil
+			}
+			cur = e.expression
+		case ^ast.Ts_As_Expr:
+			if e == nil {
+				return nil
+			}
+			cur = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil {
+				return nil
+			}
+			cur = e.expression
+		case ^ast.Ts_Type_Assertion:
+			if e == nil {
+				return nil
+			}
+			cur = e.expression
+		case ^ast.Ts_Instantiation_Expr:
+			if e == nil {
+				return nil
+			}
+			cur = e.expression
+		case:
+			return cur
+		}
+	}
+	return cur
+}
+
+@(private = "file", require_results)
+_is_object_assign_callee :: proc "contextless" (callee: ast.Expr) -> bool {
+	u := _unwrap_expr_with_ts_casts(callee)
+	mem, ok := u.(^ast.Static_Member_Expr)
+	if !ok || mem == nil || mem.property.name != "assign" {
+		return false
+	}
+	id, is_id := _unwrap_expr_with_ts_casts(mem.object).(^ast.Ident_Ref)
+	return is_id && id != nil && id.name == "Object"
 }
 
 @(private = "file", require_results)
@@ -1487,6 +1915,7 @@ _collect_imported_container_syms :: proc(
 	prog: ^ast.Program,
 	import_sites: []_Rename_Import_Site,
 	out_syms: ^map[syntax.Symbol_Id]struct{},
+	out_ns: ^[dynamic]_Rename_NS_Target = nil,
 ) {
 	if prog == nil || len(import_sites) == 0 {
 		return
@@ -1507,21 +1936,833 @@ _collect_imported_container_syms :: proc(
 			for spec_item in imp.specifiers {
 				#partial switch spc in spec_item {
 				case ^ast.Import_Specifier:
-					if spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+					if !site.is_namespace && spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
 						if _module_export_name_str(spc.imported) == site.imported_name {
 							out_syms[spc.local.symbol_id] = {}
 						}
 					}
 				case ^ast.Import_Default_Specifier:
-					if spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+					if !site.is_namespace && spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
 						if site.imported_name == "default" {
 							out_syms[spc.local.symbol_id] = {}
 						}
+					}
+				case ^ast.Import_Namespace_Specifier:
+					if site.is_namespace && out_ns != nil && spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+						_, _ = append(out_ns, _Rename_NS_Target{
+							sym_id      = spc.local.symbol_id,
+							member_name = site.imported_name,
+						})
 					}
 				}
 			}
 		}
 	}
+}
+
+@(private = "file")
+_collect_imported_react_component_syms :: proc(
+	prog: ^ast.Program,
+	import_sites: []_Rename_Import_Site,
+	out_syms: ^map[syntax.Symbol_Id]struct{},
+	out_ns: ^[dynamic]_Rename_NS_Target,
+) {
+	if prog == nil || len(import_sites) == 0 {
+		return
+	}
+	for stmt in prog.body {
+		imp, is_imp := stmt.(^ast.Import_Declaration)
+		if !is_imp || imp == nil || imp.source == nil {
+			continue
+		}
+		src_spec, s_ok := str.js_str_as_utf8(imp.source.value)
+		if !s_ok {
+			continue
+		}
+		for site in import_sites {
+			if !site.is_react_component || site.specifier != src_spec {
+				continue
+			}
+			for spec_item in imp.specifiers {
+				#partial switch spc in spec_item {
+				case ^ast.Import_Specifier:
+					if !site.is_namespace && spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+						if _module_export_name_str(spc.imported) == site.imported_name {
+							out_syms[spc.local.symbol_id] = {}
+						}
+					}
+				case ^ast.Import_Default_Specifier:
+					if !site.is_namespace && spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+						if site.imported_name == "default" {
+							out_syms[spc.local.symbol_id] = {}
+						}
+					}
+				case ^ast.Import_Namespace_Specifier:
+					if site.is_namespace && out_ns != nil && spc != nil && spc.local != nil && !syntax.symbol_id_is_none(spc.local.symbol_id) {
+						_, _ = append(out_ns, _Rename_NS_Target{
+							sym_id      = spc.local.symbol_id,
+							member_name = site.imported_name,
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// Discover exported React components in `task` whose props type matches the target interface
+// (or a sub-interface / local type alias of it). Called from `rename.odin` during BFS discovery.
+@(private = "package", require_results)
+_rename_discover_react_props_components :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	canonical: ^_Rename_Canonical_Sym,
+	src_text: string,
+) -> []string {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+	salloc := arena.allocator(scratch)
+	out_alloc := arena.allocator(out_arena)
+
+	progs := make([dynamic]^ast.Program, 0, 2, salloc)
+	sf: source.Source_File
+	_ = _parse_js_programs_for_file(scratch, task, src_text, &sf, &progs)
+	if len(progs) == 0 {
+		return nil
+	}
+
+	result := make([dynamic]string, 0, 4, out_alloc)
+	for prog in progs {
+		sem_res := semantic.analyze(scratch, prog, nil, semantic.Semantic_Options{skip_syntax_checks = true})
+		sem := &sem_res.semantic
+
+		iface_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		container_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+		all_ifaces := make([dynamic]^ast.Ts_Interface_Declaration, 0, 8, salloc)
+		all_classes := make([dynamic]^ast.Class_Node, 0, 8, salloc)
+		_collect_all_ifaces_and_classes_in_program(prog, &all_ifaces, &all_classes, salloc)
+
+		if task.is_def_file {
+			target_iface: ^ast.Ts_Interface_Declaration
+			best_sz := max(u32)
+			for iface in all_ifaces {
+				if iface != nil && iface.span.start <= canonical.byte_start && canonical.byte_end <= iface.span.end {
+					sz := iface.span.end - iface.span.start
+					if sz < best_sz {
+						best_sz = sz
+						target_iface = iface
+					}
+				}
+			}
+			if target_iface != nil && target_iface.name != nil && !syntax.symbol_id_is_none(target_iface.name.symbol_id) {
+				iface_syms[target_iface.name.symbol_id] = {}
+			}
+		}
+
+		_collect_imported_container_syms(prog, task.import_sites[:], &iface_syms, &container_ns_targets)
+
+		// Expand merged & sub-interfaces (`extends`).
+		changed := true
+		for changed {
+			changed = false
+			for iface in all_ifaces {
+				if iface == nil || iface.name == nil || syntax.symbol_id_is_none(iface.name.symbol_id) {
+					continue
+				}
+				if _, exists := iface_syms[iface.name.symbol_id]; exists {
+					continue
+				}
+				for h in iface.extends {
+					if h != nil && _expr_resolves_to_sym_set(h.expression, sem, &iface_syms, container_ns_targets[:]) {
+						iface_syms[iface.name.symbol_id] = {}
+						changed = true
+						break
+					}
+				}
+			}
+		}
+
+		if len(iface_syms) == 0 && len(container_ns_targets) == 0 {
+			continue
+		}
+
+		comp_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		comp_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+		_collect_react_props_components_in_program(
+			prog, sem, &iface_syms, container_ns_targets[:],
+			&comp_syms, &comp_ns_targets, nil, nil, salloc,
+		)
+		_collect_exported_react_comp_names(
+			out_arena, prog, sem, &iface_syms, container_ns_targets[:],
+			&comp_syms, comp_ns_targets[:], &result,
+		)
+	}
+	return result[:]
+}
+
+// Discover components re-exported (e.g. `export const MemoTable = memo(DataTable)` or `export default DataTable`)
+// from a consumer file that imports an already-discovered React component.
+@(private = "package", require_results)
+_rename_discover_reexported_react_components :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	task: ^_Rename_File_Task,
+	src_text: string,
+) -> []string {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+	salloc := arena.allocator(scratch)
+	out_alloc := arena.allocator(out_arena)
+
+	progs := make([dynamic]^ast.Program, 0, 2, salloc)
+	sf: source.Source_File
+	_ = _parse_js_programs_for_file(scratch, task, src_text, &sf, &progs)
+	if len(progs) == 0 {
+		return nil
+	}
+
+	result := make([dynamic]string, 0, 4, out_alloc)
+	for prog in progs {
+		sem_res := semantic.analyze(scratch, prog, nil, semantic.Semantic_Options{skip_syntax_checks = true})
+		sem := &sem_res.semantic
+
+		comp_syms := make(map[syntax.Symbol_Id]struct{}, 8, salloc)
+		comp_ns_targets := make([dynamic]_Rename_NS_Target, 0, 4, salloc)
+		_collect_imported_react_component_syms(prog, task.import_sites[:], &comp_syms, &comp_ns_targets)
+		if len(comp_syms) == 0 && len(comp_ns_targets) == 0 {
+			continue
+		}
+
+		empty_props := make(map[syntax.Symbol_Id]struct{}, 2, salloc)
+		_collect_react_props_components_in_program(
+			prog, sem, &empty_props, nil,
+			&comp_syms, &comp_ns_targets, nil, nil, salloc,
+		)
+		_collect_exported_react_comp_names(
+			out_arena, prog, sem, &empty_props, nil,
+			&comp_syms, comp_ns_targets[:], &result,
+		)
+	}
+	return result[:]
+}
+
+@(private = "file")
+_collect_react_props_components_in_program :: proc(
+	prog: ^ast.Program,
+	sem: ^semantic.Semantic,
+	props_type_syms: ^map[syntax.Symbol_Id]struct{},
+	props_ns_targets: []_Rename_NS_Target,
+	out_comp_syms: ^map[syntax.Symbol_Id]struct{},
+	comp_ns_targets: ^[dynamic]_Rename_NS_Target,
+	out_fc_callbacks: ^[dynamic]ast.Ast_Node,
+	out_class_comps: ^[dynamic]^ast.Class_Node,
+	alloc: mem.Allocator,
+) {
+	if prog == nil || sem == nil {
+		return
+	}
+
+	// Step 1: Expand `props_type_syms` with local `type Alias = DataTableProps & ...` aliases.
+	if len(props_type_syms) > 0 || len(props_ns_targets) > 0 {
+		Alias_Ctx :: struct {
+			sem:              ^semantic.Semantic,
+			props_type_syms:  ^map[syntax.Symbol_Id]struct{},
+			props_ns_targets: []_Rename_NS_Target,
+			changed:          bool,
+		}
+		actx := Alias_Ctx{
+			sem              = sem,
+			props_type_syms  = props_type_syms,
+			props_ns_targets = props_ns_targets,
+		}
+		awctx: ast.Walk_Ctx
+		ast.walk_ctx_init(&awctx, alloc, &actx)
+		av := ast.Visitor{
+			kind_filter = {.Ts_Type_Alias_Declaration},
+			enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+				s := (^Alias_Ctx)(ctx.user_data)
+				ta, ok := node.(^ast.Ts_Type_Alias_Declaration)
+				if !ok || ta == nil || ta.name == nil || syntax.symbol_id_is_none(ta.name.symbol_id) {
+					return .Continue
+				}
+				if _, exists := s.props_type_syms[ta.name.symbol_id]; exists {
+					return .Continue
+				}
+				if _ts_type_matches_sym_set(ta.type_annotation, s.sem, s.props_type_syms, s.props_ns_targets) {
+					s.props_type_syms[ta.name.symbol_id] = {}
+					s.changed = true
+				}
+				return .Continue
+			},
+		}
+		for _ in 0 ..< 4 {
+			actx.changed = false
+			ast.walk_program(prog, &av, &awctx)
+			if !actx.changed {
+				break
+			}
+		}
+		ast.walk_ctx_destroy(&awctx)
+	}
+
+	// Step 2: Fixed-point discovery of function, arrow, React.FC, forwardRef, memo, Object.assign, alias,
+	// and class (`extends React.Component<Props>`) components!
+	Comp_Ctx :: struct {
+		sem:              ^semantic.Semantic,
+		props_type_syms:  ^map[syntax.Symbol_Id]struct{},
+		props_ns_targets: []_Rename_NS_Target,
+		comp_syms:        ^map[syntax.Symbol_Id]struct{},
+		comp_ns_targets:  []_Rename_NS_Target,
+		fc_callbacks:     ^[dynamic]ast.Ast_Node,
+		class_comps:      ^[dynamic]^ast.Class_Node,
+		seen_fc:          map[rawptr]struct{},
+		seen_cls:         map[rawptr]struct{},
+		changed:          bool,
+	}
+	cctx := Comp_Ctx{
+		sem              = sem,
+		props_type_syms  = props_type_syms,
+		props_ns_targets = props_ns_targets,
+		comp_syms        = out_comp_syms,
+		comp_ns_targets  = comp_ns_targets[:] if comp_ns_targets != nil else nil,
+		fc_callbacks     = out_fc_callbacks,
+		class_comps      = out_class_comps,
+		seen_fc          = make(map[rawptr]struct{}, 8, alloc),
+		seen_cls         = make(map[rawptr]struct{}, 4, alloc),
+	}
+	cwctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&cwctx, alloc, &cctx)
+	defer ast.walk_ctx_destroy(&cwctx)
+
+	cv := ast.Visitor{
+		kind_filter = {.Function_Node, .Class_Node, .Variable_Declarator},
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Comp_Ctx)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Function_Node:
+				if n == nil || n.name == nil || syntax.symbol_id_is_none(n.name.symbol_id) {
+					return .Continue
+				}
+				if _, exists := s.comp_syms[n.name.symbol_id]; exists {
+					return .Continue
+				}
+				if _fn_params_match_props(n.params, s.sem, s.props_type_syms, s.props_ns_targets) {
+					s.comp_syms[n.name.symbol_id] = {}
+					s.changed = true
+				}
+			case ^ast.Class_Node:
+				if n == nil || n.super_class == nil || n.super_type_arguments == nil || len(n.super_type_arguments.params) == 0 {
+					return .Continue
+				}
+				if !_is_react_component_super(n.super_class) {
+					return .Continue
+				}
+				if !_ts_type_matches_sym_set(n.super_type_arguments.params[0], s.sem, s.props_type_syms, s.props_ns_targets) {
+					return .Continue
+				}
+				if s.class_comps != nil {
+					if _, seen := s.seen_cls[rawptr(n)]; !seen {
+						s.seen_cls[rawptr(n)] = {}
+						_, _ = append(s.class_comps, n)
+					}
+				}
+				if n.name != nil && !syntax.symbol_id_is_none(n.name.symbol_id) {
+					if _, exists := s.comp_syms[n.name.symbol_id]; !exists {
+						s.comp_syms[n.name.symbol_id] = {}
+						s.changed = true
+					}
+				}
+			case ^ast.Variable_Declarator:
+				if n == nil {
+					return .Continue
+				}
+				bi, is_bi := n.binding.(^ast.Binding_Ident)
+				if !is_bi || bi == nil || syntax.symbol_id_is_none(bi.symbol_id) {
+					return .Continue
+				}
+				if _, exists := s.comp_syms[bi.symbol_id]; exists {
+					return .Continue
+				}
+				if _ts_fc_type_matches_props(n.type_annotation, s.sem, s.props_type_syms, s.props_ns_targets) {
+					s.comp_syms[bi.symbol_id] = {}
+					s.changed = true
+					_record_fc_callback_expr(n.init, s.fc_callbacks, &s.seen_fc)
+					return .Continue
+				}
+				if _expr_is_react_comp_for_props(
+					n.init, s.sem, s.props_type_syms, s.props_ns_targets,
+					s.comp_syms, s.comp_ns_targets, s.fc_callbacks, &s.seen_fc,
+				) {
+					s.comp_syms[bi.symbol_id] = {}
+					s.changed = true
+				}
+			}
+			return .Continue
+		},
+	}
+
+	for _ in 0 ..< 4 {
+		cctx.changed = false
+		ast.walk_program(prog, &cv, &cwctx)
+		if !cctx.changed {
+			break
+		}
+	}
+}
+
+@(private = "file")
+_record_fc_callback_expr :: proc(
+	expr: ast.Expr,
+	fc_callbacks: ^[dynamic]ast.Ast_Node,
+	seen: ^map[rawptr]struct{},
+) {
+	if fc_callbacks == nil || expr == nil {
+		return
+	}
+	u := _unwrap_expr_with_ts_casts(expr)
+	#partial switch e in u {
+	case ^ast.Arrow_Function_Expr:
+		if e != nil {
+			if _, ok := seen[rawptr(e)]; !ok {
+				seen[rawptr(e)] = {}
+				_, _ = append(fc_callbacks, e)
+			}
+		}
+	case ^ast.Function_Node:
+		if e != nil {
+			if _, ok := seen[rawptr(e)]; !ok {
+				seen[rawptr(e)] = {}
+				_, _ = append(fc_callbacks, e)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_fn_params_match_props :: proc "contextless" (
+	params: ^ast.Formal_Parameters,
+	sem: ^semantic.Semantic,
+	props_type_syms: ^map[syntax.Symbol_Id]struct{},
+	props_ns_targets: []_Rename_NS_Target,
+) -> bool {
+	if params == nil || len(params.items) == 0 {
+		return false
+	}
+	return _ts_type_matches_sym_set(params.items[0].type_annotation, sem, props_type_syms, props_ns_targets)
+}
+
+@(private = "file", require_results)
+_is_react_component_super :: proc "contextless" (expr: ast.Expr) -> bool {
+	u := _unwrap_expr_with_ts_casts(expr)
+	#partial switch e in u {
+	case ^ast.Ident_Ref:
+		return e != nil && (e.name == "Component" || e.name == "PureComponent")
+	case ^ast.Static_Member_Expr:
+		return e != nil && (e.property.name == "Component" || e.property.name == "PureComponent")
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ts_type_ref_wrapper_name :: proc "contextless" (tt: ^ast.Ts_Type_Reference) -> string {
+	if tt == nil {
+		return ""
+	}
+	if tt.qualified != nil {
+		if tt.qualified.right != nil {
+			return tt.qualified.right.name
+		}
+		return ""
+	}
+	return tt.ident.name
+}
+
+@(private = "file", require_results)
+_ts_fc_type_matches_props :: proc "contextless" (
+	t: ast.Ts_Type,
+	sem: ^semantic.Semantic,
+	props_type_syms: ^map[syntax.Symbol_Id]struct{},
+	props_ns_targets: []_Rename_NS_Target,
+	depth: int = 0,
+) -> bool {
+	if t == nil || depth > 6 {
+		return false
+	}
+	#partial switch tt in t {
+	case ^ast.Ts_Parenthesized_Type:
+		return tt != nil && _ts_fc_type_matches_props(tt.type_annotation, sem, props_type_syms, props_ns_targets, depth + 1)
+	case ^ast.Ts_Type_Reference:
+		if tt == nil || tt.type_arguments == nil || len(tt.type_arguments.params) == 0 {
+			return false
+		}
+		wname := _ts_type_ref_wrapper_name(tt)
+		switch wname {
+		case "FC", "FunctionComponent", "VFC", "VoidFunctionComponent", "ComponentType",
+		     "ExoticComponent", "NamedExoticComponent", "ForwardRefExoticComponent":
+			return _ts_type_matches_sym_set(tt.type_arguments.params[0], sem, props_type_syms, props_ns_targets)
+		case "MemoExoticComponent":
+			return _ts_fc_type_matches_props(tt.type_arguments.params[0], sem, props_type_syms, props_ns_targets, depth + 1)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_react_hoc_callee_name :: proc "contextless" (callee: ast.Expr) -> string {
+	u := _unwrap_expr_with_ts_casts(callee)
+	#partial switch e in u {
+	case ^ast.Ident_Ref:
+		return e.name if e != nil else ""
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			return e.property.name
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_expr_is_react_comp_for_props :: proc(
+	expr: ast.Expr,
+	sem: ^semantic.Semantic,
+	props_type_syms: ^map[syntax.Symbol_Id]struct{},
+	props_ns_targets: []_Rename_NS_Target,
+	comp_syms: ^map[syntax.Symbol_Id]struct{},
+	comp_ns_targets: []_Rename_NS_Target,
+	fc_callbacks: ^[dynamic]ast.Ast_Node,
+	seen_fc: ^map[rawptr]struct{},
+	depth: int = 0,
+) -> bool {
+	if expr == nil || depth > 8 {
+		return false
+	}
+	u := _unwrap_simple_expr(expr)
+	#partial switch e in u {
+	case ^ast.Ts_As_Expr:
+		if e == nil {
+			return false
+		}
+		if _ts_fc_type_matches_props(e.type_annotation, sem, props_type_syms, props_ns_targets) {
+			_record_fc_callback_expr(e.expression, fc_callbacks, seen_fc)
+			return true
+		}
+		return _expr_is_react_comp_for_props(e.expression, sem, props_type_syms, props_ns_targets, comp_syms, comp_ns_targets, fc_callbacks, seen_fc, depth + 1)
+	case ^ast.Ts_Satisfies_Expr:
+		if e == nil {
+			return false
+		}
+		if _ts_fc_type_matches_props(e.type_annotation, sem, props_type_syms, props_ns_targets) {
+			_record_fc_callback_expr(e.expression, fc_callbacks, seen_fc)
+			return true
+		}
+		return _expr_is_react_comp_for_props(e.expression, sem, props_type_syms, props_ns_targets, comp_syms, comp_ns_targets, fc_callbacks, seen_fc, depth + 1)
+	case ^ast.Ts_Type_Assertion:
+		if e == nil {
+			return false
+		}
+		if _ts_fc_type_matches_props(e.type_annotation, sem, props_type_syms, props_ns_targets) {
+			_record_fc_callback_expr(e.expression, fc_callbacks, seen_fc)
+			return true
+		}
+		return _expr_is_react_comp_for_props(e.expression, sem, props_type_syms, props_ns_targets, comp_syms, comp_ns_targets, fc_callbacks, seen_fc, depth + 1)
+	case ^ast.Ident_Ref:
+		return _ident_ref_resolves_to_sym_set(e, sem, comp_syms)
+	case ^ast.Static_Member_Expr:
+		if e != nil && len(comp_ns_targets) > 0 {
+			if obj_id, ok := _unwrap_simple_expr(e.object).(^ast.Ident_Ref); ok && obj_id != nil {
+				return _ident_matches_ns_list(obj_id, e.property.name, sem, comp_ns_targets)
+			}
+		}
+	case ^ast.Function_Node:
+		return e != nil && _fn_params_match_props(e.params, sem, props_type_syms, props_ns_targets)
+	case ^ast.Arrow_Function_Expr:
+		return e != nil && _fn_params_match_props(e.params, sem, props_type_syms, props_ns_targets)
+	case ^ast.Call_Expr:
+		if e == nil || len(e.arguments) == 0 {
+			return false
+		}
+		if _is_object_assign_callee(e.callee) {
+			if arg0, ok := ast.argument_as_expr(e.arguments[0]); ok {
+				return _expr_is_react_comp_for_props(arg0, sem, props_type_syms, props_ns_targets, comp_syms, comp_ns_targets, fc_callbacks, seen_fc, depth + 1)
+			}
+			return false
+		}
+		hoc := _react_hoc_callee_name(e.callee)
+		switch hoc {
+		case "memo":
+			if e.type_arguments != nil && len(e.type_arguments.params) >= 1 &&
+			   _ts_type_matches_sym_set(e.type_arguments.params[0], sem, props_type_syms, props_ns_targets) {
+				if arg0, ok := ast.argument_as_expr(e.arguments[0]); ok {
+					_record_fc_callback_expr(arg0, fc_callbacks, seen_fc)
+				}
+				return true
+			}
+			if arg0, ok := ast.argument_as_expr(e.arguments[0]); ok {
+				return _expr_is_react_comp_for_props(arg0, sem, props_type_syms, props_ns_targets, comp_syms, comp_ns_targets, fc_callbacks, seen_fc, depth + 1)
+			}
+		case "forwardRef":
+			if e.type_arguments != nil && len(e.type_arguments.params) >= 2 &&
+			   _ts_type_matches_sym_set(e.type_arguments.params[1], sem, props_type_syms, props_ns_targets) {
+				if arg0, ok := ast.argument_as_expr(e.arguments[0]); ok {
+					_record_fc_callback_expr(arg0, fc_callbacks, seen_fc)
+				}
+				return true
+			}
+			if arg0, ok := ast.argument_as_expr(e.arguments[0]); ok {
+				return _expr_is_react_comp_for_props(arg0, sem, props_type_syms, props_ns_targets, comp_syms, comp_ns_targets, fc_callbacks, seen_fc, depth + 1)
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_append_unique_export_name :: proc(out_arena: ^arena.Arena, list: ^[dynamic]string, name: string) {
+	if len(name) == 0 {
+		return
+	}
+	for ex in list {
+		if ex == name {
+			return
+		}
+	}
+	if cloned, err := arena.alloc_string(out_arena, name); err == nil {
+		_, _ = append(list, cloned)
+	}
+}
+
+@(private = "file")
+_collect_exported_react_comp_names :: proc(
+	out_arena: ^arena.Arena,
+	prog: ^ast.Program,
+	sem: ^semantic.Semantic,
+	props_type_syms: ^map[syntax.Symbol_Id]struct{},
+	props_ns_targets: []_Rename_NS_Target,
+	comp_syms: ^map[syntax.Symbol_Id]struct{},
+	comp_ns_targets: []_Rename_NS_Target,
+	out_names: ^[dynamic]string,
+) {
+	if prog == nil {
+		return
+	}
+	for stmt in prog.body {
+		#partial switch s in stmt {
+		case ^ast.Export_Declaration:
+			if s == nil {
+				continue
+			}
+			#partial switch d in s.declaration {
+			case ^ast.Function_Node:
+				if d != nil && d.name != nil && !syntax.symbol_id_is_none(d.name.symbol_id) {
+					if _, ok := comp_syms[d.name.symbol_id]; ok {
+						_append_unique_export_name(out_arena, out_names, d.name.name)
+					}
+				}
+			case ^ast.Class_Node:
+				if d != nil && d.name != nil && !syntax.symbol_id_is_none(d.name.symbol_id) {
+					if _, ok := comp_syms[d.name.symbol_id]; ok {
+						_append_unique_export_name(out_arena, out_names, d.name.name)
+					}
+				}
+			case ^ast.Variable_Declaration:
+				if d != nil {
+					for &vd in d.declarations {
+						if bi, ok := vd.binding.(^ast.Binding_Ident); ok && bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+							if _, found := comp_syms[bi.symbol_id]; found {
+								_append_unique_export_name(out_arena, out_names, bi.name)
+							}
+						}
+					}
+				}
+			}
+		case ^ast.Export_Default_Declaration:
+			if s == nil {
+				continue
+			}
+			is_def_comp := false
+			#partial switch d in s.declaration {
+			case ^ast.Function_Node:
+				if d != nil {
+					if d.name != nil && !syntax.symbol_id_is_none(d.name.symbol_id) {
+						_, is_def_comp = comp_syms[d.name.symbol_id]
+					}
+					if !is_def_comp {
+						is_def_comp = _fn_params_match_props(d.params, sem, props_type_syms, props_ns_targets)
+					}
+				}
+			case ^ast.Class_Node:
+				if d != nil {
+					if d.name != nil && !syntax.symbol_id_is_none(d.name.symbol_id) {
+						_, is_def_comp = comp_syms[d.name.symbol_id]
+					}
+					if !is_def_comp && d.super_class != nil && d.super_type_arguments != nil && len(d.super_type_arguments.params) > 0 {
+						is_def_comp = _is_react_component_super(d.super_class) &&
+							_ts_type_matches_sym_set(d.super_type_arguments.params[0], sem, props_type_syms, props_ns_targets)
+					}
+				}
+			case ast.Expr:
+				is_def_comp = _expr_is_react_comp_for_props(
+					d, sem, props_type_syms, props_ns_targets,
+					comp_syms, comp_ns_targets, nil, nil,
+				)
+			}
+			if is_def_comp {
+				_append_unique_export_name(out_arena, out_names, "default")
+			}
+		case ^ast.Export_Named_Declaration:
+			if s == nil {
+				continue
+			}
+			for spc in s.specifiers {
+				if spc == nil {
+					continue
+				}
+				if id, ok := spc.local.(^ast.Ident_Ref); ok && id != nil {
+					if _ident_ref_resolves_to_sym_set(id, sem, comp_syms) {
+						_append_unique_export_name(out_arena, out_names, _module_export_name_str(spc.exported))
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_rename_jsx_component_props_in_program :: proc(
+	prog: ^ast.Program,
+	sf: ^source.Source_File,
+	sem: ^semantic.Semantic,
+	comp_syms: ^map[syntax.Symbol_Id]struct{},
+	comp_ns_targets: []_Rename_NS_Target,
+	old_name: string,
+	new_name: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	alloc: mem.Allocator,
+) {
+	Ctx :: struct {
+		sf:              ^source.Source_File,
+		sem:             ^semantic.Semantic,
+		comp_syms:       ^map[syntax.Symbol_Id]struct{},
+		comp_ns_targets: []_Rename_NS_Target,
+		old_name:        string,
+		new_name:        string,
+		edits:           ^[dynamic]_Rename_Raw_Edit,
+	}
+	c := Ctx{
+		sf              = sf,
+		sem             = sem,
+		comp_syms       = comp_syms,
+		comp_ns_targets = comp_ns_targets,
+		old_name        = old_name,
+		new_name        = new_name,
+		edits           = edits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &c)
+	defer ast.walk_ctx_destroy(&wctx)
+	v := ast.Visitor{
+		kind_filter = {.Jsx_Element},
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Ctx)(ctx.user_data)
+			el, ok := node.(^ast.Jsx_Element)
+			if !ok || el == nil || len(el.opening_element.attributes) == 0 {
+				return .Continue
+			}
+			matched := false
+			#partial switch tag in el.opening_element.name {
+			case ^ast.Ident_Ref:
+				matched = _ident_ref_resolves_to_sym_set(tag, s.sem, s.comp_syms)
+			case ^ast.Jsx_Member_Expression:
+				if tag != nil && len(s.comp_ns_targets) > 0 {
+					if obj_id, is_id := tag.object.(^ast.Ident_Ref); is_id && obj_id != nil {
+						matched = _ident_matches_ns_list(obj_id, tag.property.name, s.sem, s.comp_ns_targets)
+					}
+				}
+			}
+			if !matched {
+				return .Continue
+			}
+			for &attr in el.opening_element.attributes {
+				if attr.kind == .Spread || attr.is_namespaced {
+					continue
+				}
+				if attr.name.ident == s.old_name {
+					_emit_span_edit(s.edits, s.sf, ast.jsx_attribute_name_span(attr), s.new_name)
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_program(prog, &v, &wctx)
+}
+
+@(private = "file")
+_rename_class_component_props_uses :: proc(
+	out_arena: ^arena.Arena,
+	cls: ^ast.Class_Node,
+	sf: ^source.Source_File,
+	sem: ^semantic.Semantic,
+	old_name: string,
+	new_name: string,
+	typed_syms: ^map[syntax.Symbol_Id]struct{},
+	edits: ^[dynamic]_Rename_Raw_Edit,
+	alloc: mem.Allocator,
+) {
+	if cls == nil || cls.body == nil {
+		return
+	}
+	is_this_props :: proc "contextless" (expr: ast.Expr) -> bool {
+		u := _unwrap_simple_expr(expr)
+		if mem, ok := u.(^ast.Static_Member_Expr); ok && mem != nil && mem.property.name == "props" {
+			return _expr_is_this(mem.object)
+		}
+		return false
+	}
+	Ctx :: struct {
+		out_arena:  ^arena.Arena,
+		sf:         ^source.Source_File,
+		sem:        ^semantic.Semantic,
+		old_name:   string,
+		new_name:   string,
+		typed_syms: ^map[syntax.Symbol_Id]struct{},
+		edits:      ^[dynamic]_Rename_Raw_Edit,
+	}
+	c := Ctx{
+		out_arena  = out_arena,
+		sf         = sf,
+		sem        = sem,
+		old_name   = old_name,
+		new_name   = new_name,
+		typed_syms = typed_syms,
+		edits      = edits,
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &c)
+	defer ast.walk_ctx_destroy(&wctx)
+	v := ast.Visitor{
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Ctx)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Class_Node:
+				return .Skip_Children
+			case ^ast.Static_Member_Expr:
+				if n != nil && n.property.name == s.old_name && is_this_props(n.object) {
+					_emit_span_edit(s.edits, s.sf, n.property.span, s.new_name)
+				}
+			case ^ast.Variable_Declarator:
+				if n != nil && is_this_props(n.init) {
+					if bi := _param_binding_ident(n.binding); bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+						s.typed_syms[bi.symbol_id] = {}
+					} else {
+						_rename_object_pattern_prop(s.out_arena, s.sf, n.binding, s.old_name, s.new_name, s.edits)
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_node(cls.body, &v, &wctx)
 }
 
 @(private = "file")
@@ -1596,11 +2837,51 @@ _unwrap_simple_expr :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
 				return nil
 			}
 			cur = e.expression
+		case ^ast.Chain_Expr:
+			if e == nil {
+				return nil
+			}
+			switch ce in e.expression {
+			case ^ast.Call_Expr:
+				cur = ce
+			case ^ast.Ts_Non_Null_Expr:
+				cur = ce
+			case ^ast.Computed_Member_Expr:
+				cur = ce
+			case ^ast.Static_Member_Expr:
+				cur = ce
+			case ^ast.Private_Field_Expr:
+				cur = ce
+			case:
+				return cur
+			}
 		case:
 			return cur
 		}
 	}
 	return cur
+}
+
+@(private = "file", require_results)
+_ident_matches_ns_list :: proc "contextless" (
+	id: ^ast.Ident_Ref,
+	member_name: string,
+	sem: ^semantic.Semantic,
+	ns_targets: []_Rename_NS_Target,
+) -> bool {
+	if id == nil || sem == nil || len(ns_targets) == 0 || syntax.reference_id_is_none(id.reference_id) {
+		return false
+	}
+	sid := semantic.scoping_reference_symbol(&sem.scoping, id.reference_id)
+	if syntax.symbol_id_is_none(sid) {
+		return false
+	}
+	for ns in ns_targets {
+		if ns.sym_id == sid && ns.member_name == member_name {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -1625,10 +2906,18 @@ _expr_resolves_to_sym_set :: proc "contextless" (
 	expr: ast.Expr,
 	sem: ^semantic.Semantic,
 	syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target = nil,
 ) -> bool {
 	u := _unwrap_simple_expr(expr)
-	if id, ok := u.(^ast.Ident_Ref); ok {
-		return _ident_ref_resolves_to_sym_set(id, sem, syms)
+	#partial switch e in u {
+	case ^ast.Ident_Ref:
+		return _ident_ref_resolves_to_sym_set(e, sem, syms)
+	case ^ast.Static_Member_Expr:
+		if e != nil && len(ns_targets) > 0 {
+			if obj_id, ok := _unwrap_simple_expr(e.object).(^ast.Ident_Ref); ok && obj_id != nil {
+				return _ident_matches_ns_list(obj_id, e.property.name, sem, ns_targets)
+			}
+		}
 	}
 	return false
 }
@@ -1638,9 +2927,17 @@ _ts_type_name_resolves_to_sym_set :: proc "contextless" (
 	tn: ast.Ts_Type_Name,
 	sem: ^semantic.Semantic,
 	syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target = nil,
 ) -> bool {
-	if id, ok := tn.(^ast.Ident_Ref); ok {
-		return _ident_ref_resolves_to_sym_set(id, sem, syms)
+	#partial switch n in tn {
+	case ^ast.Ident_Ref:
+		return _ident_ref_resolves_to_sym_set(n, sem, syms)
+	case ^ast.Ts_Qualified_Name:
+		if n != nil && n.right != nil && len(ns_targets) > 0 {
+			if left_id, ok := n.left.(^ast.Ident_Ref); ok && left_id != nil {
+				return _ident_matches_ns_list(left_id, n.right.name, sem, ns_targets)
+			}
+		}
 	}
 	return false
 }
@@ -1650,19 +2947,37 @@ _ts_type_matches_sym_set :: proc "contextless" (
 	t: ast.Ts_Type,
 	sem: ^semantic.Semantic,
 	syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target = nil,
 	depth: int = 0,
 ) -> bool {
-	if t == nil || sem == nil || syms == nil || len(syms) == 0 || depth > 8 {
+	if t == nil || sem == nil || ((syms == nil || len(syms) == 0) && len(ns_targets) == 0) || depth > 8 {
 		return false
 	}
 	#partial switch tt in t {
 	case ^ast.Ts_Type_Reference:
 		if tt != nil {
-			return _ts_type_name_resolves_to_sym_set(ast.ts_type_ref_name(tt), sem, syms)
+			if _ts_type_name_resolves_to_sym_set(ast.ts_type_ref_name(tt), sem, syms, ns_targets) {
+				return true
+			}
+			// Transparent props/object utility wrappers (`Readonly<T>`, `Partial<T>`, `Required<T>`, `PropsWithChildren<T>`, `PropsWithoutRef<T>`).
+			if tt.type_arguments != nil && len(tt.type_arguments.params) >= 1 {
+				switch _ts_type_ref_wrapper_name(tt) {
+				case "Readonly", "Partial", "Required", "PropsWithChildren", "PropsWithoutRef":
+					return _ts_type_matches_sym_set(tt.type_arguments.params[0], sem, syms, ns_targets, depth + 1)
+				}
+			}
 		}
 	case ^ast.Ts_Parenthesized_Type:
 		if tt != nil {
-			return _ts_type_matches_sym_set(tt.type_annotation, sem, syms, depth + 1)
+			return _ts_type_matches_sym_set(tt.type_annotation, sem, syms, ns_targets, depth + 1)
+		}
+	case ^ast.Ts_Intersection_Type:
+		if tt != nil {
+			for sub in tt.types {
+				if _ts_type_matches_sym_set(sub, sem, syms, ns_targets, depth + 1) {
+					return true
+				}
+			}
 		}
 	case ^ast.Ts_Union_Type:
 		// Accept nullable unions like `BaseCalc | null | undefined` (ONLY if every non-nullish branch matches!).
@@ -1673,7 +2988,7 @@ _ts_type_matches_sym_set :: proc "contextless" (
 				case ^ast.Ts_Null_Keyword, ^ast.Ts_Undefined_Keyword:
 					continue
 				case:
-					if _ts_type_matches_sym_set(sub, sem, syms, depth + 1) {
+					if _ts_type_matches_sym_set(sub, sem, syms, ns_targets, depth + 1) {
 						has_target = true
 					} else {
 						return false
@@ -1684,6 +2999,289 @@ _ts_type_matches_sym_set :: proc "contextless" (
 		}
 	}
 	return false
+}
+
+@(private = "file", require_results)
+_ts_array_type_matches_sym_set :: proc "contextless" (
+	t: ast.Ts_Type,
+	sem: ^semantic.Semantic,
+	syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target = nil,
+	depth: int = 0,
+) -> bool {
+	if t == nil || sem == nil || ((syms == nil || len(syms) == 0) && len(ns_targets) == 0) || depth > 8 {
+		return false
+	}
+	#partial switch tt in t {
+	case ^ast.Ts_Array_Type:
+		return tt != nil && _ts_type_matches_sym_set(tt.element_type, sem, syms, ns_targets, depth + 1)
+	case ^ast.Ts_Type_Operator:
+		if tt != nil && tt.op == .Readonly {
+			return _ts_array_type_matches_sym_set(tt.type_annotation, sem, syms, ns_targets, depth + 1)
+		}
+	case ^ast.Ts_Type_Reference:
+		if tt != nil && tt.qualified == nil && (tt.ident.name == "Array" || tt.ident.name == "ReadonlyArray") &&
+		   tt.type_arguments != nil && len(tt.type_arguments.params) == 1 {
+			return _ts_type_matches_sym_set(tt.type_arguments.params[0], sem, syms, ns_targets, depth + 1)
+		}
+	case ^ast.Ts_Parenthesized_Type:
+		return tt != nil && _ts_array_type_matches_sym_set(tt.type_annotation, sem, syms, ns_targets, depth + 1)
+	case ^ast.Ts_Union_Type:
+		if tt != nil && len(tt.types) > 0 {
+			has_target := false
+			for sub in tt.types {
+				#partial switch st in sub {
+				case ^ast.Ts_Null_Keyword, ^ast.Ts_Undefined_Keyword:
+					continue
+				case:
+					if _ts_array_type_matches_sym_set(sub, sem, syms, ns_targets, depth + 1) {
+						has_target = true
+					} else {
+						return false
+					}
+				}
+			}
+			return has_target
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_Typed_Prop_Entry :: struct {
+	container_sym: syntax.Symbol_Id,
+	prop_name:     string,
+	is_array:      bool,
+}
+
+@(private = "file")
+_Typed_Fn_Param :: struct {
+	fn_sym:    syntax.Symbol_Id,
+	param_idx: int,
+	is_array:  bool,
+}
+
+@(private = "file")
+_Typed_Binding_Ctx :: struct {
+	sem:                    ^semantic.Semantic,
+	type_syms:              ^map[syntax.Symbol_Id]struct{},
+	class_syms:             ^map[syntax.Symbol_Id]struct{},
+	ns_targets:             []_Rename_NS_Target,
+	typed_syms:             ^map[syntax.Symbol_Id]struct{},
+	array_typed_syms:       ^map[syntax.Symbol_Id]struct{},
+	container_props:        []_Typed_Prop_Entry,
+	fn_params:              []_Typed_Fn_Param,
+	binding_container_type: ^map[syntax.Symbol_Id]ast.Ts_Type,
+}
+
+@(private = "file")
+_collect_type_literal_props_for_container :: proc(
+	container_sym: syntax.Symbol_Id,
+	t: ast.Ts_Type,
+	sem: ^semantic.Semantic,
+	type_syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target,
+	out: ^[dynamic]_Typed_Prop_Entry,
+	depth: int = 0,
+) {
+	if t == nil || depth > 6 {
+		return
+	}
+	#partial switch tt in t {
+	case ^ast.Ts_Type_Literal:
+		if tt == nil {
+			return
+		}
+		for sig in tt.members {
+			if ps, ok := sig.(^ast.Ts_Property_Signature); ok && ps != nil && !ps.computed {
+				if id, is_id := ast.ts_property_signature_key(ps).(^ast.Ident_Name); is_id && id != nil && len(id.name) > 0 {
+					if _ts_type_matches_sym_set(ps.type_annotation, sem, type_syms, ns_targets) {
+						_, _ = append(out, _Typed_Prop_Entry{container_sym = container_sym, prop_name = id.name, is_array = false})
+					} else if _ts_array_type_matches_sym_set(ps.type_annotation, sem, type_syms, ns_targets) {
+						_, _ = append(out, _Typed_Prop_Entry{container_sym = container_sym, prop_name = id.name, is_array = true})
+					}
+				}
+			}
+		}
+	case ^ast.Ts_Parenthesized_Type:
+		if tt != nil {
+			_collect_type_literal_props_for_container(container_sym, tt.type_annotation, sem, type_syms, ns_targets, out, depth + 1)
+		}
+	case ^ast.Ts_Intersection_Type:
+		if tt != nil {
+			for sub in tt.types {
+				_collect_type_literal_props_for_container(container_sym, sub, sem, type_syms, ns_targets, out, depth + 1)
+			}
+		}
+	case ^ast.Ts_Type_Reference:
+		if tt != nil && tt.type_arguments != nil && len(tt.type_arguments.params) >= 1 {
+			switch _ts_type_ref_wrapper_name(tt) {
+			case "Readonly", "Partial", "Required", "PropsWithChildren", "PropsWithoutRef":
+				_collect_type_literal_props_for_container(container_sym, tt.type_arguments.params[0], sem, type_syms, ns_targets, out, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_collect_container_type_props :: proc(
+	prog: ^ast.Program,
+	sem: ^semantic.Semantic,
+	type_syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target,
+	out: ^[dynamic]_Typed_Prop_Entry,
+	out_fn_params: ^[dynamic]_Typed_Fn_Param,
+	alloc: mem.Allocator,
+) {
+	record_fn_params :: proc(
+		fn_sym: syntax.Symbol_Id,
+		params: ^ast.Formal_Parameters,
+		sem: ^semantic.Semantic,
+		type_syms: ^map[syntax.Symbol_Id]struct{},
+		ns_targets: []_Rename_NS_Target,
+		out_fn: ^[dynamic]_Typed_Fn_Param,
+	) {
+		if out_fn == nil || params == nil || syntax.symbol_id_is_none(fn_sym) {
+			return
+		}
+		for &p, idx in params.items {
+			if p.type_annotation == nil {
+				continue
+			}
+			if _ts_type_matches_sym_set(p.type_annotation, sem, type_syms, ns_targets) {
+				_, _ = append(out_fn, _Typed_Fn_Param{fn_sym = fn_sym, param_idx = idx, is_array = false})
+			} else if _ts_array_type_matches_sym_set(p.type_annotation, sem, type_syms, ns_targets) {
+				_, _ = append(out_fn, _Typed_Fn_Param{fn_sym = fn_sym, param_idx = idx, is_array = true})
+			}
+		}
+	}
+
+	Ctx :: struct {
+		sem:        ^semantic.Semantic,
+		type_syms:  ^map[syntax.Symbol_Id]struct{},
+		ns_targets: []_Rename_NS_Target,
+		out:        ^[dynamic]_Typed_Prop_Entry,
+		out_fn:     ^[dynamic]_Typed_Fn_Param,
+	}
+	c := Ctx{sem = sem, type_syms = type_syms, ns_targets = ns_targets, out = out, out_fn = out_fn_params}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, alloc, &c)
+	defer ast.walk_ctx_destroy(&wctx)
+	v := ast.Visitor{
+		kind_filter = {.Ts_Interface_Declaration, .Ts_Type_Alias_Declaration, .Function_Node, .Variable_Declarator},
+		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+			s := (^Ctx)(ctx.user_data)
+			#partial switch n in node {
+			case ^ast.Ts_Interface_Declaration:
+				if n == nil || n.name == nil || syntax.symbol_id_is_none(n.name.symbol_id) || n.body == nil {
+					return .Continue
+				}
+				for sig in n.body.body {
+					if ps, ok := sig.(^ast.Ts_Property_Signature); ok && ps != nil && !ps.computed {
+						if id, is_id := ast.ts_property_signature_key(ps).(^ast.Ident_Name); is_id && id != nil && len(id.name) > 0 {
+							if _ts_type_matches_sym_set(ps.type_annotation, s.sem, s.type_syms, s.ns_targets) {
+								_, _ = append(s.out, _Typed_Prop_Entry{container_sym = n.name.symbol_id, prop_name = id.name, is_array = false})
+							} else if _ts_array_type_matches_sym_set(ps.type_annotation, s.sem, s.type_syms, s.ns_targets) {
+								_, _ = append(s.out, _Typed_Prop_Entry{container_sym = n.name.symbol_id, prop_name = id.name, is_array = true})
+							}
+						}
+					}
+				}
+			case ^ast.Ts_Type_Alias_Declaration:
+				if n == nil || n.name == nil || syntax.symbol_id_is_none(n.name.symbol_id) {
+					return .Continue
+				}
+				_collect_type_literal_props_for_container(n.name.symbol_id, n.type_annotation, s.sem, s.type_syms, s.ns_targets, s.out)
+			case ^ast.Function_Node:
+				if n != nil && n.name != nil && s.out_fn != nil {
+					record_fn_params(n.name.symbol_id, n.params, s.sem, s.type_syms, s.ns_targets, s.out_fn)
+				}
+			case ^ast.Variable_Declarator:
+				if n != nil && n.init != nil && s.out_fn != nil {
+					if bi, ok := n.binding.(^ast.Binding_Ident); ok && bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+						#partial switch fn in _unwrap_expr_with_ts_casts(n.init) {
+						case ^ast.Arrow_Function_Expr:
+							if fn != nil {
+								record_fn_params(bi.symbol_id, fn.params, s.sem, s.type_syms, s.ns_targets, s.out_fn)
+							}
+						case ^ast.Function_Node:
+							if fn != nil {
+								record_fn_params(bi.symbol_id, fn.params, s.sem, s.type_syms, s.ns_targets, s.out_fn)
+							}
+						}
+					}
+				}
+			}
+			return .Continue
+		},
+	}
+	ast.walk_program(prog, &v, &wctx)
+}
+
+@(private = "file", require_results)
+_ts_object_type_prop_kind :: proc "contextless" (
+	t: ast.Ts_Type,
+	prop_name: string,
+	tctx: ^_Typed_Binding_Ctx,
+	depth: int = 0,
+) -> (
+	matched: bool,
+	is_array: bool,
+) {
+	if t == nil || len(prop_name) == 0 || depth > 6 {
+		return false, false
+	}
+	#partial switch tt in t {
+	case ^ast.Ts_Type_Literal:
+		if tt == nil {
+			return false, false
+		}
+		for sig in tt.members {
+			if ps, ok := sig.(^ast.Ts_Property_Signature); ok && ps != nil && !ps.computed {
+				if id, is_id := ast.ts_property_signature_key(ps).(^ast.Ident_Name); is_id && id != nil && id.name == prop_name {
+					if _ts_type_matches_sym_set(ps.type_annotation, tctx.sem, tctx.type_syms, tctx.ns_targets) {
+						return true, false
+					}
+					if _ts_array_type_matches_sym_set(ps.type_annotation, tctx.sem, tctx.type_syms, tctx.ns_targets) {
+						return true, true
+					}
+				}
+			}
+		}
+	case ^ast.Ts_Type_Reference:
+		if tt == nil {
+			return false, false
+		}
+		if tt.type_arguments != nil && len(tt.type_arguments.params) >= 1 {
+			switch _ts_type_ref_wrapper_name(tt) {
+			case "Readonly", "Partial", "Required", "PropsWithChildren", "PropsWithoutRef":
+				return _ts_object_type_prop_kind(tt.type_arguments.params[0], prop_name, tctx, depth + 1)
+			}
+		}
+		if tt.qualified == nil && !syntax.reference_id_is_none(tt.ident.reference_id) {
+			sid := semantic.scoping_reference_symbol(&tctx.sem.scoping, tt.ident.reference_id)
+			if !syntax.symbol_id_is_none(sid) {
+				for entry in tctx.container_props {
+					if entry.container_sym == sid && entry.prop_name == prop_name {
+						return true, entry.is_array
+					}
+				}
+			}
+		}
+	case ^ast.Ts_Parenthesized_Type:
+		if tt != nil {
+			return _ts_object_type_prop_kind(tt.type_annotation, prop_name, tctx, depth + 1)
+		}
+	case ^ast.Ts_Intersection_Type:
+		if tt != nil {
+			for sub in tt.types {
+				if m, arr := _ts_object_type_prop_kind(sub, prop_name, tctx, depth + 1); m {
+					return true, arr
+				}
+			}
+		}
+	}
+	return false, false
 }
 
 @(private = "file", require_results)
@@ -1704,17 +3302,155 @@ _expr_is_typed_as_sym_set :: proc "contextless" (
 	expr: ast.Expr,
 	sem: ^semantic.Semantic,
 	type_syms: ^map[syntax.Symbol_Id]struct{},
+	ns_targets: []_Rename_NS_Target = nil,
 ) -> bool {
 	u := _unwrap_simple_expr(expr)
 	#partial switch e in u {
 	case ^ast.Ts_As_Expr:
-		return e != nil && _ts_type_matches_sym_set(e.type_annotation, sem, type_syms)
+		return e != nil && _ts_type_matches_sym_set(e.type_annotation, sem, type_syms, ns_targets)
 	case ^ast.Ts_Satisfies_Expr:
-		return e != nil && _ts_type_matches_sym_set(e.type_annotation, sem, type_syms)
+		return e != nil && _ts_type_matches_sym_set(e.type_annotation, sem, type_syms, ns_targets)
 	case ^ast.Ts_Type_Assertion:
-		return e != nil && _ts_type_matches_sym_set(e.type_annotation, sem, type_syms)
+		return e != nil && _ts_type_matches_sym_set(e.type_annotation, sem, type_syms, ns_targets)
 	}
 	return false
+}
+
+@(private = "file", require_results)
+_expr_is_array_of_target :: proc "contextless" (
+	expr: ast.Expr,
+	tctx: ^_Typed_Binding_Ctx,
+	depth: int = 0,
+) -> bool {
+	if expr == nil || tctx == nil || depth > 6 {
+		return false
+	}
+	u := _unwrap_simple_expr(expr)
+	#partial switch e in u {
+	case ^ast.Ident_Ref:
+		return _ident_ref_resolves_to_sym_set(e, tctx.sem, tctx.array_typed_syms)
+	case ^ast.Ts_As_Expr:
+		return e != nil && _ts_array_type_matches_sym_set(e.type_annotation, tctx.sem, tctx.type_syms, tctx.ns_targets)
+	case ^ast.Ts_Satisfies_Expr:
+		return e != nil && _ts_array_type_matches_sym_set(e.type_annotation, tctx.sem, tctx.type_syms, tctx.ns_targets)
+	case ^ast.Ts_Type_Assertion:
+		return e != nil && _ts_array_type_matches_sym_set(e.type_annotation, tctx.sem, tctx.type_syms, tctx.ns_targets)
+	case ^ast.Static_Member_Expr:
+		if e != nil && tctx.binding_container_type != nil {
+			if obj_id, ok := _unwrap_simple_expr(e.object).(^ast.Ident_Ref); ok && obj_id != nil && !syntax.reference_id_is_none(obj_id.reference_id) {
+				sid := semantic.scoping_reference_symbol(&tctx.sem.scoping, obj_id.reference_id)
+				if !syntax.symbol_id_is_none(sid) {
+					if ct, has_ct := tctx.binding_container_type[sid]; has_ct {
+						matched, is_arr := _ts_object_type_prop_kind(ct, e.property.name, tctx)
+						return matched && is_arr
+					}
+				}
+			}
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			if mem, ok := _unwrap_simple_expr(e.callee).(^ast.Static_Member_Expr); ok && mem != nil {
+				switch mem.property.name {
+				case "filter", "slice", "concat", "toSorted", "toReversed", "reverse", "sort":
+					return _expr_is_array_of_target(mem.object, tctx, depth + 1)
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_single_target :: proc "contextless" (
+	expr: ast.Expr,
+	tctx: ^_Typed_Binding_Ctx,
+	depth: int = 0,
+) -> bool {
+	if expr == nil || tctx == nil || depth > 6 {
+		return false
+	}
+	u := _unwrap_simple_expr(expr)
+	#partial switch e in u {
+	case ^ast.Ident_Ref:
+		return _ident_ref_resolves_to_sym_set(e, tctx.sem, tctx.typed_syms)
+	case ^ast.New_Expr:
+		return _expr_is_new_of_sym_set(e, tctx.sem, tctx.class_syms)
+	case ^ast.Ts_As_Expr, ^ast.Ts_Satisfies_Expr, ^ast.Ts_Type_Assertion:
+		return _expr_is_typed_as_sym_set(e, tctx.sem, tctx.type_syms, tctx.ns_targets)
+	case ^ast.Computed_Member_Expr:
+		return e != nil && _expr_is_array_of_target(e.object, tctx, depth + 1)
+	case ^ast.Static_Member_Expr:
+		if e != nil && tctx.binding_container_type != nil {
+			if obj_id, ok := _unwrap_simple_expr(e.object).(^ast.Ident_Ref); ok && obj_id != nil && !syntax.reference_id_is_none(obj_id.reference_id) {
+				sid := semantic.scoping_reference_symbol(&tctx.sem.scoping, obj_id.reference_id)
+				if !syntax.symbol_id_is_none(sid) {
+					if ct, has_ct := tctx.binding_container_type[sid]; has_ct {
+						matched, is_arr := _ts_object_type_prop_kind(ct, e.property.name, tctx)
+						return matched && !is_arr
+					}
+				}
+			}
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			if mem, ok := _unwrap_simple_expr(e.callee).(^ast.Static_Member_Expr); ok && mem != nil {
+				switch mem.property.name {
+				case "find", "findLast", "at", "pop", "shift":
+					return _expr_is_array_of_target(mem.object, tctx, depth + 1)
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_array_callback_elem_param :: proc "contextless" (
+	call: ^ast.Call_Expr,
+	tctx: ^_Typed_Binding_Ctx,
+) -> (
+	param: ^ast.Formal_Parameter,
+	ok: bool,
+) {
+	if call == nil || len(call.arguments) == 0 {
+		return nil, false
+	}
+	mem, is_mem := _unwrap_simple_expr(call.callee).(^ast.Static_Member_Expr)
+	if !is_mem || mem == nil {
+		return nil, false
+	}
+	param_idx := -1
+	switch mem.property.name {
+	case "map", "filter", "forEach", "find", "findIndex", "findLast", "findLastIndex", "some", "every", "flatMap":
+		param_idx = 0
+	case "reduce", "reduceRight":
+		param_idx = 1
+	case:
+		return nil, false
+	}
+	if !_expr_is_array_of_target(mem.object, tctx) {
+		return nil, false
+	}
+	arg0, a_ok := ast.argument_as_expr(call.arguments[0])
+	if !a_ok {
+		return nil, false
+	}
+	cb := _unwrap_expr_with_ts_casts(arg0)
+	params: ^ast.Formal_Parameters
+	#partial switch fn in cb {
+	case ^ast.Arrow_Function_Expr:
+		if fn != nil {
+			params = fn.params
+		}
+	case ^ast.Function_Node:
+		if fn != nil {
+			params = fn.params
+		}
+	}
+	if params == nil || param_idx >= len(params.items) {
+		return nil, false
+	}
+	return &params.items[param_idx], true
 }
 
 @(private = "file")
@@ -1756,76 +3492,201 @@ _rename_static_member_accesses_on_sym_set :: proc(
 }
 
 @(private = "file")
+_bind_object_pattern_container_props :: proc(
+	pat: ast.Binding_Pattern,
+	container_type: ast.Ts_Type,
+	tctx: ^_Typed_Binding_Ctx,
+	changed: ^bool,
+) {
+	if container_type == nil {
+		return
+	}
+	cur := pat
+	if ap, is_ap := cur.(^ast.Assignment_Pattern); is_ap && ap != nil {
+		cur = ap.left
+	}
+	obj_pat, is_obj := cur.(^ast.Object_Pattern)
+	if !is_obj || obj_pat == nil {
+		return
+	}
+	for &prop in obj_pat.properties {
+		if prop.computed {
+			continue
+		}
+		key_id, is_id := ast.binding_property_key(&prop).(^ast.Ident_Name)
+		if !is_id || key_id == nil || len(key_id.name) == 0 {
+			continue
+		}
+		pbi := _param_binding_ident(prop.value)
+		if pbi == nil || syntax.symbol_id_is_none(pbi.symbol_id) {
+			continue
+		}
+		matched, is_arr := _ts_object_type_prop_kind(container_type, key_id.name, tctx)
+		if !matched {
+			continue
+		}
+		if is_arr {
+			if _, exists := tctx.array_typed_syms[pbi.symbol_id]; !exists {
+				tctx.array_typed_syms[pbi.symbol_id] = {}
+				changed^ = true
+			}
+		} else {
+			if _, exists := tctx.typed_syms[pbi.symbol_id]; !exists {
+				tctx.typed_syms[pbi.symbol_id] = {}
+				changed^ = true
+			}
+		}
+	}
+}
+
+@(private = "file")
 _collect_typed_bindings_for_types :: proc(
 	prog: ^ast.Program,
-	sem: ^semantic.Semantic,
-	type_syms: ^map[syntax.Symbol_Id]struct{},
-	class_syms: ^map[syntax.Symbol_Id]struct{},
-	out_bindings: ^map[syntax.Symbol_Id]struct{},
+	tctx: ^_Typed_Binding_Ctx,
 	alloc: mem.Allocator,
 ) {
-	// Pass 1: Direct type annotations, `new Cls()`, `as Type`, `satisfies Type`.
 	Ctx :: struct {
-		sem:          ^semantic.Semantic,
-		type_syms:    ^map[syntax.Symbol_Id]struct{},
-		class_syms:   ^map[syntax.Symbol_Id]struct{},
-		out_bindings: ^map[syntax.Symbol_Id]struct{},
-		changed:      bool,
+		tctx:    ^_Typed_Binding_Ctx,
+		changed: bool,
 	}
-	c := Ctx{sem = sem, type_syms = type_syms, class_syms = class_syms, out_bindings = out_bindings}
+	c := Ctx{tctx = tctx}
 	wctx: ast.Walk_Ctx
 	ast.walk_ctx_init(&wctx, alloc, &c)
 	defer ast.walk_ctx_destroy(&wctx)
 
 	v := ast.Visitor{
-		kind_filter = {.Variable_Declarator, .Formal_Parameter},
+		kind_filter = {.Variable_Declarator, .Formal_Parameter, .Call_Expr, .For_Of_Stmt},
 		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
 			s := (^Ctx)(ctx.user_data)
+			tc := s.tctx
 			#partial switch n in node {
 			case ^ast.Variable_Declarator:
 				if n == nil {
 					return .Continue
 				}
-				bi, is_bi := n.binding.(^ast.Binding_Ident)
-				if !is_bi || bi == nil || syntax.symbol_id_is_none(bi.symbol_id) {
-					return .Continue
+				#partial switch b in n.binding {
+				case ^ast.Binding_Ident:
+					if b == nil || syntax.symbol_id_is_none(b.symbol_id) {
+						return .Continue
+					}
+					if n.type_annotation != nil && tc.binding_container_type != nil {
+						if _, has := tc.binding_container_type[b.symbol_id]; !has {
+							tc.binding_container_type[b.symbol_id] = n.type_annotation
+						}
+					}
+					if _, already := tc.typed_syms[b.symbol_id]; !already {
+						if _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) ||
+						   _expr_is_single_target(n.init, tc) {
+							tc.typed_syms[b.symbol_id] = {}
+							s.changed = true
+						}
+					}
+					if _, already := tc.array_typed_syms[b.symbol_id]; !already {
+						if _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) ||
+						   _expr_is_array_of_target(n.init, tc) {
+							tc.array_typed_syms[b.symbol_id] = {}
+							s.changed = true
+						}
+					}
+				case ^ast.Object_Pattern:
+					obj_t := n.type_annotation
+					if obj_t == nil && n.init != nil && tc.binding_container_type != nil {
+						if init_id, ok := _unwrap_simple_expr(n.init).(^ast.Ident_Ref); ok && init_id != nil && !syntax.reference_id_is_none(init_id.reference_id) {
+							sid := semantic.scoping_reference_symbol(&tc.sem.scoping, init_id.reference_id)
+							if !syntax.symbol_id_is_none(sid) {
+								if ct, has := tc.binding_container_type[sid]; has {
+									obj_t = ct
+								}
+							}
+						}
+					}
+					_bind_object_pattern_container_props(b, obj_t, tc, &s.changed)
+				case ^ast.Array_Pattern:
+					if b != nil && (_ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) || _expr_is_array_of_target(n.init, tc)) {
+						for elem in b.elements {
+							if bp, ok := elem.(ast.Binding_Pattern); ok {
+								if ebi := _param_binding_ident(bp); ebi != nil && !syntax.symbol_id_is_none(ebi.symbol_id) {
+									if _, exists := tc.typed_syms[ebi.symbol_id]; !exists {
+										tc.typed_syms[ebi.symbol_id] = {}
+										s.changed = true
+									}
+								}
+							}
+						}
+					}
 				}
-				if _, already := s.out_bindings[bi.symbol_id]; already {
-					return .Continue
-				}
-				matched := _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms) ||
-					_expr_is_new_of_sym_set(n.init, s.sem, s.class_syms) ||
-					_expr_is_typed_as_sym_set(n.init, s.sem, s.type_syms) ||
-					_expr_resolves_to_sym_set(n.init, s.sem, s.out_bindings)
-				if matched {
-					s.out_bindings[bi.symbol_id] = {}
-					s.changed = true
-				}
+
 			case ^ast.Formal_Parameter:
 				if n == nil {
 					return .Continue
 				}
-				bi := _param_binding_ident(n.pattern)
-				if bi == nil || syntax.symbol_id_is_none(bi.symbol_id) {
-					return .Continue
+				if bi := _param_binding_ident(n.pattern); bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+					if n.type_annotation != nil && tc.binding_container_type != nil {
+						if _, has := tc.binding_container_type[bi.symbol_id]; !has {
+							tc.binding_container_type[bi.symbol_id] = n.type_annotation
+						}
+					}
+					if _, already := tc.typed_syms[bi.symbol_id]; !already {
+						if _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) ||
+						   _expr_is_single_target(n.initializer, tc) {
+							tc.typed_syms[bi.symbol_id] = {}
+							s.changed = true
+						}
+					}
+					if _, already := tc.array_typed_syms[bi.symbol_id]; !already {
+						if _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) ||
+						   _expr_is_array_of_target(n.initializer, tc) {
+							tc.array_typed_syms[bi.symbol_id] = {}
+							s.changed = true
+						}
+					}
+				} else if n.type_annotation != nil {
+					_bind_object_pattern_container_props(n.pattern, n.type_annotation, tc, &s.changed)
 				}
-				if _, already := s.out_bindings[bi.symbol_id]; already {
-					return .Continue
+
+			case ^ast.Call_Expr:
+				if param, ok := _array_callback_elem_param(n, tc); ok {
+					if bi := _param_binding_ident(param.pattern); bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+						if _, already := tc.typed_syms[bi.symbol_id]; !already {
+							tc.typed_syms[bi.symbol_id] = {}
+							s.changed = true
+						}
+					}
 				}
-				matched := _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms) ||
-					_expr_is_new_of_sym_set(n.initializer, s.sem, s.class_syms) ||
-					_expr_is_typed_as_sym_set(n.initializer, s.sem, s.type_syms)
-				if matched {
-					s.out_bindings[bi.symbol_id] = {}
-					s.changed = true
+
+			case ^ast.For_Of_Stmt:
+				if n != nil && _expr_is_array_of_target(n.right, tc) {
+					switch left in n.left {
+					case ^ast.Variable_Declaration:
+						if left != nil {
+							for &d in left.declarations {
+								if bi := _param_binding_ident(d.binding); bi != nil && !syntax.symbol_id_is_none(bi.symbol_id) {
+									if _, already := tc.typed_syms[bi.symbol_id]; !already {
+										tc.typed_syms[bi.symbol_id] = {}
+										s.changed = true
+									}
+								}
+							}
+						}
+					case ast.Assign_Target:
+						if id, ok := left.(^ast.Ident_Ref); ok && id != nil && !syntax.reference_id_is_none(id.reference_id) {
+							sid := semantic.scoping_reference_symbol(&tc.sem.scoping, id.reference_id)
+							if !syntax.symbol_id_is_none(sid) {
+								if _, already := tc.typed_syms[sid]; !already {
+									tc.typed_syms[sid] = {}
+									s.changed = true
+								}
+							}
+						}
+					}
 				}
 			}
 			return .Continue
 		},
 	}
 
-	// Iterate up to 3 times to catch alias copies (`const b2 = b`).
-	for _ in 0 ..< 3 {
+	// Iterate to fixed point (handles chained aliases, `arr.filter(...).map(...)`, `for..of`, indexed reads).
+	for _ in 0 ..< 6 {
 		c.changed = false
 		ast.walk_program(prog, &v, &wctx)
 		if !c.changed {
@@ -1879,6 +3740,27 @@ _rename_object_expr_prop :: proc(
 }
 
 @(private = "file")
+_rename_array_expr_elem_props :: proc(
+	out_arena: ^arena.Arena,
+	sf: ^source.Source_File,
+	expr: ast.Expr,
+	old_name: string,
+	new_name: string,
+	edits: ^[dynamic]_Rename_Raw_Edit,
+) {
+	u := _unwrap_expr_with_ts_casts(expr)
+	arr, is_arr := u.(^ast.Array_Expr)
+	if !is_arr || arr == nil {
+		return
+	}
+	for elem in arr.elements {
+		if elem_expr, ok := ast.array_elem_as_expr(elem); ok {
+			_rename_object_expr_prop(out_arena, sf, elem_expr, old_name, new_name, edits)
+		}
+	}
+}
+
+@(private = "file")
 _rename_object_pattern_prop :: proc(
 	out_arena: ^arena.Arena,
 	sf: ^source.Source_File,
@@ -1920,10 +3802,7 @@ _rename_typed_instance_uses :: proc(
 	out_arena: ^arena.Arena,
 	prog: ^ast.Program,
 	sf: ^source.Source_File,
-	sem: ^semantic.Semantic,
-	type_syms: ^map[syntax.Symbol_Id]struct{},
-	class_syms: ^map[syntax.Symbol_Id]struct{},
-	typed_syms: ^map[syntax.Symbol_Id]struct{},
+	tctx: ^_Typed_Binding_Ctx,
 	old_name: string,
 	new_name: string,
 	rewrite_obj_literals: bool,
@@ -1933,10 +3812,7 @@ _rename_typed_instance_uses :: proc(
 	Ctx :: struct {
 		out_arena:            ^arena.Arena,
 		sf:                   ^source.Source_File,
-		sem:                  ^semantic.Semantic,
-		type_syms:            ^map[syntax.Symbol_Id]struct{},
-		class_syms:           ^map[syntax.Symbol_Id]struct{},
-		typed_syms:           ^map[syntax.Symbol_Id]struct{},
+		tctx:                 ^_Typed_Binding_Ctx,
 		old_name:             string,
 		new_name:             string,
 		rewrite_obj_literals: bool,
@@ -1945,10 +3821,7 @@ _rename_typed_instance_uses :: proc(
 	c := Ctx{
 		out_arena            = out_arena,
 		sf                   = sf,
-		sem                  = sem,
-		type_syms            = type_syms,
-		class_syms           = class_syms,
-		typed_syms           = typed_syms,
+		tctx                 = tctx,
 		old_name             = old_name,
 		new_name             = new_name,
 		rewrite_obj_literals = rewrite_obj_literals,
@@ -1961,71 +3834,171 @@ _rename_typed_instance_uses :: proc(
 	v := ast.Visitor{
 		enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
 			s := (^Ctx)(ctx.user_data)
+			tc := s.tctx
 			#partial switch n in node {
 			case ^ast.Static_Member_Expr:
 				if n != nil && n.property.name == s.old_name {
-					if _expr_resolves_to_sym_set(n.object, s.sem, s.typed_syms) ||
-					   _expr_is_new_of_sym_set(n.object, s.sem, s.class_syms) ||
-					   _expr_is_typed_as_sym_set(n.object, s.sem, s.type_syms) {
+					if _expr_is_single_target(n.object, tc) {
 						_emit_span_edit(s.edits, s.sf, n.property.span, s.new_name)
 					}
 				}
 
 			case ^ast.Variable_Declarator:
 				if n != nil {
-					is_typed_decl := _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms)
-					if s.rewrite_obj_literals && is_typed_decl && n.init != nil {
-						_rename_object_expr_prop(s.out_arena, s.sf, n.init, s.old_name, s.new_name, s.edits)
+					is_typed_decl := _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets)
+					is_array_decl := _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets)
+					if s.rewrite_obj_literals && n.init != nil {
+						if is_typed_decl {
+							_rename_object_expr_prop(s.out_arena, s.sf, n.init, s.old_name, s.new_name, s.edits)
+						}
+						if is_array_decl {
+							_rename_array_expr_elem_props(s.out_arena, s.sf, n.init, s.old_name, s.new_name, s.edits)
+						}
 					}
-					if is_typed_decl ||
-					   _expr_resolves_to_sym_set(n.init, s.sem, s.typed_syms) ||
-					   _expr_is_new_of_sym_set(n.init, s.sem, s.class_syms) ||
-					   _expr_is_typed_as_sym_set(n.init, s.sem, s.type_syms) {
+					if is_typed_decl || _expr_is_single_target(n.init, tc) {
 						_rename_object_pattern_prop(s.out_arena, s.sf, n.binding, s.old_name, s.new_name, s.edits)
+					}
+					if is_array_decl || _expr_is_array_of_target(n.init, tc) {
+						if arr_pat, ok := n.binding.(^ast.Array_Pattern); ok && arr_pat != nil {
+							for elem in arr_pat.elements {
+								if bp, is_bp := elem.(ast.Binding_Pattern); is_bp {
+									_rename_object_pattern_prop(s.out_arena, s.sf, bp, s.old_name, s.new_name, s.edits)
+								}
+							}
+						}
 					}
 				}
 
 			case ^ast.Formal_Parameter:
-				if n != nil && _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms) {
-					_rename_object_pattern_prop(s.out_arena, s.sf, n.pattern, s.old_name, s.new_name, s.edits)
+				if n != nil {
+					if _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_object_pattern_prop(s.out_arena, s.sf, n.pattern, s.old_name, s.new_name, s.edits)
+						if s.rewrite_obj_literals && n.initializer != nil {
+							_rename_object_expr_prop(s.out_arena, s.sf, n.initializer, s.old_name, s.new_name, s.edits)
+						}
+					} else if s.rewrite_obj_literals && n.initializer != nil &&
+					          _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_array_expr_elem_props(s.out_arena, s.sf, n.initializer, s.old_name, s.new_name, s.edits)
+					}
+				}
+
+			case ^ast.Assignment_Expr:
+				if s.rewrite_obj_literals && n != nil && n.op == .Assign {
+					if id, ok := n.left.(^ast.Ident_Ref); ok && id != nil {
+						if _ident_ref_resolves_to_sym_set(id, tc.sem, tc.typed_syms) {
+							_rename_object_expr_prop(s.out_arena, s.sf, n.right, s.old_name, s.new_name, s.edits)
+						} else if _ident_ref_resolves_to_sym_set(id, tc.sem, tc.array_typed_syms) {
+							_rename_array_expr_elem_props(s.out_arena, s.sf, n.right, s.old_name, s.new_name, s.edits)
+						}
+					}
 				}
 
 			case ^ast.Ts_As_Expr:
-				if s.rewrite_obj_literals && n != nil && _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms) {
-					_rename_object_expr_prop(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+				if s.rewrite_obj_literals && n != nil {
+					if _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_object_expr_prop(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+					} else if _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_array_expr_elem_props(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+					}
 				}
 
 			case ^ast.Ts_Satisfies_Expr:
-				if s.rewrite_obj_literals && n != nil && _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms) {
-					_rename_object_expr_prop(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+				if s.rewrite_obj_literals && n != nil {
+					if _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_object_expr_prop(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+					} else if _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_array_expr_elem_props(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+					}
 				}
 
 			case ^ast.Ts_Type_Assertion:
-				if s.rewrite_obj_literals && n != nil && _ts_type_matches_sym_set(n.type_annotation, s.sem, s.type_syms) {
-					_rename_object_expr_prop(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+				if s.rewrite_obj_literals && n != nil {
+					if _ts_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_object_expr_prop(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+					} else if _ts_array_type_matches_sym_set(n.type_annotation, tc.sem, tc.type_syms, tc.ns_targets) {
+						_rename_array_expr_elem_props(s.out_arena, s.sf, n.expression, s.old_name, s.new_name, s.edits)
+					}
 				}
 
 			case ^ast.Function_Node:
-				if s.rewrite_obj_literals && n != nil && n.body != nil && _ts_type_matches_sym_set(n.return_type, s.sem, s.type_syms) {
-					for st in n.body.statements {
-						if ret, is_ret := st.(^ast.Return_Stmt); is_ret && ret != nil && ret.argument != nil {
-							_rename_object_expr_prop(s.out_arena, s.sf, ret.argument, s.old_name, s.new_name, s.edits)
+				if s.rewrite_obj_literals && n != nil && n.body != nil {
+					is_ret_single := _ts_type_matches_sym_set(n.return_type, tc.sem, tc.type_syms, tc.ns_targets)
+					is_ret_array := _ts_array_type_matches_sym_set(n.return_type, tc.sem, tc.type_syms, tc.ns_targets)
+					if is_ret_single || is_ret_array {
+						for st in n.body.statements {
+							if ret, is_ret := st.(^ast.Return_Stmt); is_ret && ret != nil && ret.argument != nil {
+								if is_ret_single {
+									_rename_object_expr_prop(s.out_arena, s.sf, ret.argument, s.old_name, s.new_name, s.edits)
+								}
+								if is_ret_array {
+									_rename_array_expr_elem_props(s.out_arena, s.sf, ret.argument, s.old_name, s.new_name, s.edits)
+								}
+							}
 						}
 					}
 				}
 
 			case ^ast.Arrow_Function_Expr:
-				if s.rewrite_obj_literals && n != nil && _ts_type_matches_sym_set(n.return_type, s.sem, s.type_syms) {
-					switch b in n.body {
-					case ast.Expr:
-						_rename_object_expr_prop(s.out_arena, s.sf, b, s.old_name, s.new_name, s.edits)
-					case ^ast.Function_Body:
-						if b != nil {
-							for st in b.statements {
-								if ret, is_ret := st.(^ast.Return_Stmt); is_ret && ret != nil && ret.argument != nil {
-									_rename_object_expr_prop(s.out_arena, s.sf, ret.argument, s.old_name, s.new_name, s.edits)
+				if s.rewrite_obj_literals && n != nil {
+					is_ret_single := _ts_type_matches_sym_set(n.return_type, tc.sem, tc.type_syms, tc.ns_targets)
+					is_ret_array := _ts_array_type_matches_sym_set(n.return_type, tc.sem, tc.type_syms, tc.ns_targets)
+					if is_ret_single || is_ret_array {
+						switch b in n.body {
+						case ast.Expr:
+							if is_ret_single {
+								_rename_object_expr_prop(s.out_arena, s.sf, b, s.old_name, s.new_name, s.edits)
+							}
+							if is_ret_array {
+								_rename_array_expr_elem_props(s.out_arena, s.sf, b, s.old_name, s.new_name, s.edits)
+							}
+						case ^ast.Function_Body:
+							if b != nil {
+								for st in b.statements {
+									if ret, is_ret := st.(^ast.Return_Stmt); is_ret && ret != nil && ret.argument != nil {
+										if is_ret_single {
+											_rename_object_expr_prop(s.out_arena, s.sf, ret.argument, s.old_name, s.new_name, s.edits)
+										}
+										if is_ret_array {
+											_rename_array_expr_elem_props(s.out_arena, s.sf, ret.argument, s.old_name, s.new_name, s.edits)
+										}
+									}
 								}
 							}
+						}
+					}
+				}
+
+			case ^ast.Call_Expr:
+				// Destructured element parameter in array iteration callback: `cols.map(({ header }) => header)`
+				if param, ok := _array_callback_elem_param(n, tc); ok {
+					_rename_object_pattern_prop(s.out_arena, s.sf, param.pattern, s.old_name, s.new_name, s.edits)
+				}
+				// Typed call-argument object/array literals (`renderColumns([{ key: "a", header: "A" }])`)
+				if s.rewrite_obj_literals && n != nil && len(tc.fn_params) > 0 {
+					if callee_id, ok := _unwrap_simple_expr(n.callee).(^ast.Ident_Ref); ok && callee_id != nil && !syntax.reference_id_is_none(callee_id.reference_id) {
+						callee_sid := semantic.scoping_reference_symbol(&tc.sem.scoping, callee_id.reference_id)
+						if !syntax.symbol_id_is_none(callee_sid) {
+							for fp in tc.fn_params {
+								if fp.fn_sym == callee_sid && fp.param_idx < len(n.arguments) {
+									if arg_expr, a_ok := ast.argument_as_expr(n.arguments[fp.param_idx]); a_ok {
+										if fp.is_array {
+											_rename_array_expr_elem_props(s.out_arena, s.sf, arg_expr, s.old_name, s.new_name, s.edits)
+										} else {
+											_rename_object_expr_prop(s.out_arena, s.sf, arg_expr, s.old_name, s.new_name, s.edits)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+
+			case ^ast.For_Of_Stmt:
+				// Destructured element in `for (const { header } of cols)`
+				if n != nil && _expr_is_array_of_target(n.right, tc) {
+					if vd, ok := n.left.(^ast.Variable_Declaration); ok && vd != nil {
+						for &d in vd.declarations {
+							_rename_object_pattern_prop(s.out_arena, s.sf, d.binding, s.old_name, s.new_name, s.edits)
 						}
 					}
 				}
@@ -6039,6 +8012,30 @@ _make_loc_js_visitor :: proc "contextless" () -> ast.Visitor {
 					if id, ok := n.name.(^ast.Ident_Name); ok && id != nil && len(id.name) > 0 {
 						if _loc_span_matches(lc.sf, id.span, lc.has_col, lc.target_off, lc.target_line) {
 							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, id.name, "enummem", id.span, n.span, true)
+						}
+					}
+				}
+
+			case ^ast.Object_Property:
+				if n != nil && !(.Computed in n.flags) {
+					if id, ok := ast.object_property_key(n).(^ast.Ident_Name); ok && id != nil && len(id.name) > 0 {
+						if _loc_span_matches(lc.sf, id.span, lc.has_col, lc.target_off, lc.target_line) {
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, id.name, "prop", id.span, n.span, true)
+						}
+					}
+				}
+
+			case ^ast.Object_Method_Property:
+				if n != nil && !(.Computed in n.flags) {
+					if id, ok := n.key.(^ast.Ident_Name); ok && id != nil && len(id.name) > 0 {
+						if _loc_span_matches(lc.sf, id.span, lc.has_col, lc.target_off, lc.target_line) {
+							mkind := "method"
+							if n.kind == .Get {
+								mkind = "get"
+							} else if n.kind == .Set {
+								mkind = "set"
+							}
+							_loc_emit_hit(lc.out_arena, lc.sf, lc.hits, id.name, mkind, id.span, n.span, true)
 						}
 					}
 				}
