@@ -2196,3 +2196,36 @@ threads = 0
 		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "demo-unused"))
 	}
 }
+
+@(test)
+test_rust_and_tauri_script_binaries_recognized :: proc(t: ^testing.T) {
+	testing.expect(t, is_posix_builtin("cargo"), "cargo must be recognized as an OS/toolchain binary")
+	testing.expect(t, is_posix_builtin("rustc"), "rustc must be recognized as an OS/toolchain binary")
+	testing.expect(t, is_posix_builtin("rustup"), "rustup must be recognized as an OS/toolchain binary")
+
+	dir := _make_temp_project(t, "tauri-rust-bins")
+	defer _cleanup_temp_project(dir)
+
+	_write_project_file(t, dir, "package.json", `{
+		"name": "tauri-react-app",
+		"devDependencies": {
+			"@tauri-apps/cli": "^2.0.0"
+		},
+		"scripts": {
+			"tauri": "tauri",
+			"test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+			"check:rust": "rustc --version && rustup show active-toolchain"
+		}
+	}`)
+	_write_project_file(t, dir, "src/index.ts", `export const app = "ok";`)
+
+	res := analyze_unused(Unused_Options{root_dir = dir})
+	defer unused_result_destroy(&res)
+
+	testing.expect(t, !res.oom_hit)
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_BINARIES, "cargo"))
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_BINARIES, "rustc"))
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_BINARIES, "rustup"))
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_BINARIES, "tauri"))
+	testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@tauri-apps/cli"))
+}
