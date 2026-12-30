@@ -364,17 +364,21 @@ _narrow_by_optionality :: proc(
 		return t
 	}
 	facts := _Type_Facts{.NE_Undefined_Or_Null} if assume_present else _Type_Facts{.EQ_Undefined_Or_Null}
+	cur_t := t
+	if assume_present && _optional_chain_contains_target(c, w.file_id, expr, w.target) {
+		cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+	}
 	et := _extract_flow_target_for_walk(w, expr)
 	if !et.valid {
-		return t
+		return cur_t
 	}
 	if _flow_target_eq(w.target, et) {
-		return _get_adjusted_type_with_facts(c, t, facts)
+		return _get_adjusted_type_with_facts(c, cur_t, facts)
 	}
 	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
-		return _narrow_by_discriminant_facts(c, t, et.prop_chain[w.target.prop_len:disc_len], facts, _declared_type_is_union(c, w.declared_type))
+		return _narrow_by_discriminant_facts(c, cur_t, et.prop_chain[w.target.prop_len:disc_len], facts, _declared_type_is_union(c, w.declared_type))
 	}
-	return t
+	return cur_t
 }
 
 @(private = "file", require_results)
@@ -703,9 +707,10 @@ _narrow_single_by_type_facts_and_implied :: proc(
 		}
 		return ct.TYPE_NEVER
 	}
-	// Deferred conditional type: narrow its base constraint and intersect back with `m`
+	// Deferred conditional / indexed-access type: narrow its base constraint and intersect back with `m`
 	// (e.g. `typeof x === 'object'` on `T extends ... ? MyObj | string : MyObj` -> `m & MyObj`).
-	if ct.store_kind(&c.store, m) == .Conditional {
+	mk := ct.store_kind(&c.store, m)
+	if mk == .Conditional || mk == .Indexed_Access {
 		bc := get_base_constraint_type(c, m)
 		if bc != ct.TYPE_NONE && bc != m && bc != ct.TYPE_UNKNOWN && bc != ct.TYPE_ANY && bc != ct.TYPE_ERROR {
 			nb := _narrow_by_type_facts_and_implied(c, bc, implied_t, facts)
@@ -715,6 +720,31 @@ _narrow_single_by_type_facts_and_implied :: proc(
 			if nb != bc {
 				inter, _ := ct.make_intersection2(&c.store, m, nb)
 				return inter
+			}
+			return m
+		}
+	}
+	// Generic type parameter / substitution: narrow its base constraint (e.g. `typeof d === 'function'`
+	// on `D extends Decoder<T> | ((v: any) => T)` -> `Substitution(D, (v: any) => T)`).
+	if mk == .Type_Parameter || mk == .Substitution {
+		base_tp := m
+		if mk == .Substitution {
+			if sub := ct.store_substitution(&c.store, m); sub != nil {
+				if sub.is_no_infer {
+					return _narrow_by_type_facts_and_implied(c, sub.base_type, implied_t, facts)
+				}
+				base_tp = sub.base_type
+			}
+		}
+		bc := get_base_constraint_type(c, m)
+		if bc != ct.TYPE_NONE && bc != m && bc != ct.TYPE_UNKNOWN && bc != ct.TYPE_ANY && bc != ct.TYPE_ERROR {
+			nb := _narrow_by_type_facts_and_implied(c, bc, implied_t, facts)
+			if nb == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if nb != bc {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, nb, false)
+				return sub_t
 			}
 			return m
 		}
@@ -1093,12 +1123,13 @@ _narrow_by_discriminant_equality :: proc(
 	val_t: ct.Type_Id,
 	assume_true: bool,
 	allow_single_never: bool,
+	depth: int = 0,
 ) -> ct.Type_Id {
-	if len(props) == 0 {
+	if len(props) == 0 || depth >= 4 {
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
-	if tk == .Type_Parameter || tk == .Substitution {
+	if tk == .Type_Parameter || tk == .Substitution || tk == .Conditional || tk == .Indexed_Access {
 		base_tp := t
 		if tk == .Substitution {
 			if sub := ct.store_substitution(&c.store, t); sub != nil {
@@ -1106,7 +1137,7 @@ _narrow_by_discriminant_equality :: proc(
 			}
 		}
 		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && ct.store_kind(&c.store, con) == .Union {
-			narrowed_con := _narrow_by_discriminant_equality(c, con, props, op, val_t, assume_true, allow_single_never)
+			narrowed_con := _narrow_by_discriminant_equality(c, con, props, op, val_t, assume_true, allow_single_never, depth + 1)
 			if narrowed_con == ct.TYPE_NEVER {
 				return ct.TYPE_NEVER
 			}
@@ -1144,6 +1175,15 @@ _narrow_by_discriminant_equality :: proc(
 	}
 	kept_len := 0
 	for m in snap {
+		// Non-optional discriminant access (`r.done === true`) never narrows away nullable
+		// constituents (`null` / `undefined`); optional chains (`r?.done`) strip them beforehand.
+		if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) != {} {
+			if kept_len < len(kept_buf) {
+				kept_buf[kept_len] = m
+				kept_len += 1
+			}
+			continue
+		}
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			// If property does not exist on this constituent, treat as undefined for comparison.
@@ -1166,12 +1206,13 @@ _narrow_by_discriminant_facts :: proc(
 	props: []str.Atom,
 	facts: _Type_Facts,
 	allow_single_never: bool,
+	depth: int = 0,
 ) -> ct.Type_Id {
-	if len(props) == 0 {
+	if len(props) == 0 || depth >= 4 {
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
-	if tk == .Type_Parameter || tk == .Substitution {
+	if tk == .Type_Parameter || tk == .Substitution || tk == .Conditional || tk == .Indexed_Access {
 		base_tp := t
 		if tk == .Substitution {
 			if sub := ct.store_substitution(&c.store, t); sub != nil {
@@ -1179,7 +1220,7 @@ _narrow_by_discriminant_facts :: proc(
 			}
 		}
 		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && ct.store_kind(&c.store, con) == .Union {
-			narrowed_con := _narrow_by_discriminant_facts(c, con, props, facts, allow_single_never)
+			narrowed_con := _narrow_by_discriminant_facts(c, con, props, facts, allow_single_never, depth + 1)
 			if narrowed_con == ct.TYPE_NEVER {
 				return ct.TYPE_NEVER
 			}
@@ -1217,6 +1258,14 @@ _narrow_by_discriminant_facts :: proc(
 	}
 	kept_len := 0
 	for m in snap {
+		// Non-optional discriminant truthiness (`if (r.done)`) preserves nullable constituents (`TS18047`).
+		if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) != {} {
+			if kept_len < len(kept_buf) {
+				kept_buf[kept_len] = m
+				kept_len += 1
+			}
+			continue
+		}
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
@@ -1239,12 +1288,13 @@ _narrow_by_discriminant_typeof :: proc(
 	type_name: string,
 	assume_true: bool,
 	allow_single_never: bool,
+	depth: int = 0,
 ) -> ct.Type_Id {
-	if len(props) == 0 {
+	if len(props) == 0 || depth >= 4 {
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
-	if tk == .Type_Parameter || tk == .Substitution {
+	if tk == .Type_Parameter || tk == .Substitution || tk == .Conditional || tk == .Indexed_Access {
 		base_tp := t
 		if tk == .Substitution {
 			if sub := ct.store_substitution(&c.store, t); sub != nil {
@@ -1252,7 +1302,7 @@ _narrow_by_discriminant_typeof :: proc(
 			}
 		}
 		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && ct.store_kind(&c.store, con) == .Union {
-			narrowed_con := _narrow_by_discriminant_typeof(c, con, props, type_name, assume_true, allow_single_never)
+			narrowed_con := _narrow_by_discriminant_typeof(c, con, props, type_name, assume_true, allow_single_never, depth + 1)
 			if narrowed_con == ct.TYPE_NEVER {
 				return ct.TYPE_NEVER
 			}
@@ -1290,6 +1340,13 @@ _narrow_by_discriminant_typeof :: proc(
 	}
 	kept_len := 0
 	for m in snap {
+		if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) != {} {
+			if kept_len < len(kept_buf) {
+				kept_buf[kept_len] = m
+				kept_len += 1
+			}
+			continue
+		}
 		prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
@@ -1477,6 +1534,24 @@ _narrow_in_single_constituent :: proc(
 		}
 	}
 	if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) {
+		// Under `exactOptionalPropertyTypes`, `"v" in prev` proves `v` is present and therefore
+		// strips optionality from optional property `v?: T` so `prev.v` has declared type `T`
+		// rather than `T | undefined` (`tsgo` `narrowTypeByInKeyword`).
+		if assume_true && c.opts.exact_optional_property_types {
+			if prop, ok := get_property_of_type(c, m, prop_atom); ok && (.Optional in prop.flags) && prop.type_id != ct.TYPE_NONE {
+				req_obj, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+				if err == nil {
+					p := [1]ct.Prop_Info{{
+						name    = prop_atom,
+						type_id = prop.type_id,
+						flags   = prop.flags & {.Readonly},
+					}}
+					_ = ct.object_freeze_members(&c.store, req_obj, p[:])
+					inter, _ := ct.make_intersection2(&c.store, m, req_obj)
+					return inter
+				}
+			}
+		}
 		return m
 	}
 	return ct.TYPE_NEVER

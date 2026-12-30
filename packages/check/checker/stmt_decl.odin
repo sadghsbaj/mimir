@@ -205,13 +205,15 @@ _check_function_declaration :: proc(
 	if explicit_ret == ct.TYPE_NONE && is_gen {
 		returns, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
 		defer delete(returns)
-		_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym, is_method, &returns, is_getter)
+		yields, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+		defer delete(yields)
+		_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym, is_method, &returns, is_getter, &yields)
 		raw_ret := ct.TYPE_VOID
 		if len(returns) > 0 {
 			u, _ := ct.make_union(&c.store, returns[:])
 			raw_ret = widen_fresh_type(c, u)
 		}
-		gen_t := _infer_generator_return_type(c, file_id, fn.body.statements, raw_ret, .Async in fn.flags, ct.TYPE_NONE)
+		gen_t := _infer_generator_return_type(c, file_id, fn.body.statements, raw_ret, .Async in fn.flags, ct.TYPE_NONE, yields[:], true)
 		_patch_inferred_generator_symbol_return(c, file_id, fn, gen_t, is_method)
 		return
 	}
@@ -333,6 +335,7 @@ _check_function_body :: proc(
 	preserve_this: bool = true,
 	inferred_returns: ^[dynamic]ct.Type_Id = nil,
 	is_getter: bool = false,
+	inferred_yields: ^[dynamic]ct.Type_Id = nil,
 ) {
 	if fn == nil || fn.body == nil {
 		return
@@ -342,15 +345,28 @@ _check_function_body :: proc(
 
 	save_ret := c.cur_return_type
 	save_inf := c.cur_inferred_returns
+	save_yields := c.cur_inferred_yields
 	save_async := c.in_async
 	save_gen := c.in_generator
 	save_this := c.cur_this_type
 	save_non_arrow := c.in_non_arrow_fn
 	save_ctor := c.in_constructor_of_class
 	save_field_init := c.in_class_field_init
+	defer {
+		c.cur_return_type = save_ret
+		c.cur_inferred_returns = save_inf
+		c.cur_inferred_yields = save_yields
+		c.in_async = save_async
+		c.in_generator = save_gen
+		c.cur_this_type = save_this
+		c.in_non_arrow_fn = save_non_arrow
+		c.in_constructor_of_class = save_ctor
+		c.in_class_field_init = save_field_init
+	}
 
 	c.cur_return_type = explicit_ret
 	c.cur_inferred_returns = inferred_returns
+	c.cur_inferred_yields = inferred_yields
 	c.in_async = is_async
 	c.in_generator = is_gen
 	c.in_non_arrow_fn = true
@@ -366,6 +382,7 @@ _check_function_body :: proc(
 
 	c.cur_return_type = save_ret
 	c.cur_inferred_returns = save_inf
+	c.cur_inferred_yields = save_yields
 	c.in_async = save_async
 	c.in_generator = save_gen
 	c.cur_this_type = save_this
@@ -809,7 +826,7 @@ _resolve_jsdoc_object_literal :: proc(
 	return obj_id
 }
 
-// Scan `f.sf.text` for a JSDoc `@typedef {Type} Name` (or `@typedef {Object} Name` with `@property` tags).
+// Scan JSDoc comments in `f` for `@typedef {Type} Name` (or `@typedef {Object} Name` with `@property` tags).
 @(private = "file", require_results)
 _lookup_jsdoc_typedef :: proc(
 	c: ^Checker,
@@ -824,7 +841,30 @@ _lookup_jsdoc_typedef :: proc(
 	if f == nil || f.sf == nil {
 		return ct.TYPE_NONE
 	}
+	if f.program != nil && (.Has_Jsdoc not_in f.program.flags) {
+		return ct.TYPE_NONE
+	}
 	src := f.sf.text
+	if f.program != nil && len(f.program.comments) > 0 {
+		for cm in f.program.comments {
+			if .Is_Jsdoc not_in cm.flags {
+				continue
+			}
+			cstart := int(cm.content_span.start)
+			cend := int(cm.content_span.end)
+			if cstart >= cend || cend > len(src) {
+				continue
+			}
+			comment_body := src[cstart:cend]
+			if strings.index_byte(comment_body, '@') < 0 {
+				continue
+			}
+			if found_t := _lookup_jsdoc_typedef_in_block(c, file_id, comment_body, target_name, depth); found_t != ct.TYPE_NONE {
+				return found_t
+			}
+		}
+		return ct.TYPE_NONE
+	}
 	scan := 0
 	for scan < len(src) {
 		rel := strings.index(src[scan:], "@typedef")
@@ -842,87 +882,124 @@ _lookup_jsdoc_typedef :: proc(
 		if close_rel < 0 {
 			break
 		}
-		block := src[scan:scan + close_rel]
-		cur := 0
-		type_raw, next_i, has_braced := _jsdoc_read_braced_type(block, cur)
-		if has_braced {
-			cur = next_i
+		if found_t := _parse_jsdoc_typedef_after_tag(c, file_id, src[scan:scan + close_rel], target_name, depth); found_t != ct.TYPE_NONE {
+			return found_t
 		}
-		for cur < len(block) && (block[cur] == ' ' || block[cur] == '\t') {
-			cur += 1
-		}
-		nstart := cur
-		for cur < len(block) && _jsdoc_is_ident_char(block[cur]) {
-			cur += 1
-		}
-		td_name := block[nstart:cur]
-		if td_name != target_name {
-			continue
-		}
-
-		// Check whether this `@typedef` block defines `@property` / `@prop` tags.
-		has_props := strings.contains(block[cur:], "@property") || strings.contains(block[cur:], "@prop")
-		if has_props {
-			obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-			if err != nil {
-				return ct.TYPE_NONE
-			}
-			pi := cur
-			for pi < len(block) {
-				if block[pi] != '@' {
-					pi += 1
-					continue
-				}
-				tstart := pi + 1
-				tj := tstart
-				for tj < len(block) && ((block[tj] >= 'a' && block[tj] <= 'z') || (block[tj] >= 'A' && block[tj] <= 'Z')) {
-					tj += 1
-				}
-				ptag := block[tstart:tj]
-				pi = tj
-				if ptag != "property" && ptag != "prop" {
-					continue
-				}
-				ptype_raw, pnext, p_ok := _jsdoc_read_braced_type(block, pi)
-				if !p_ok {
-					continue
-				}
-				pi = pnext
-				for pi < len(block) && (block[pi] == ' ' || block[pi] == '\t') {
-					pi += 1
-				}
-				pflags := ct.Prop_Flags{}
-				if pi < len(block) && block[pi] == '[' {
-					pflags += {.Optional}
-					pi += 1
-				}
-				pn_start := pi
-				for pi < len(block) && _jsdoc_is_ident_char(block[pi]) {
-					pi += 1
-				}
-				pname := block[pn_start:pi]
-				if len(pname) == 0 {
-					continue
-				}
-				pt := _resolve_jsdoc_type_expr(c, file_id, ptype_raw, nil, depth + 1)
-				if pt == ct.TYPE_NONE {
-					pt = ct.TYPE_ANY
-				}
-				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
-					name    = intern_str(c, pname),
-					type_id = pt,
-					flags   = pflags,
-				})
-			}
-			return obj_id
-		}
-
-		if has_braced {
-			return _resolve_jsdoc_type_expr(c, file_id, type_raw, nil, depth + 1)
-		}
-		return ct.TYPE_ANY
 	}
 	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_lookup_jsdoc_typedef_in_block :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	comment_body: string,
+	target_name: string,
+	depth: int,
+) -> ct.Type_Id {
+	scan := 0
+	for scan < len(comment_body) {
+		rel := strings.index(comment_body[scan:], "@typedef")
+		if rel < 0 {
+			break
+		}
+		scan += rel + len("@typedef")
+		if scan < len(comment_body) && _jsdoc_is_ident_char(comment_body[scan]) {
+			continue
+		}
+		if found_t := _parse_jsdoc_typedef_after_tag(c, file_id, comment_body[scan:], target_name, depth); found_t != ct.TYPE_NONE {
+			return found_t
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_parse_jsdoc_typedef_after_tag :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	block: string,
+	target_name: string,
+	depth: int,
+) -> ct.Type_Id {
+	cur := 0
+	type_raw, next_i, has_braced := _jsdoc_read_braced_type(block, cur)
+	if has_braced {
+		cur = next_i
+	}
+	for cur < len(block) && (block[cur] == ' ' || block[cur] == '\t') {
+		cur += 1
+	}
+	nstart := cur
+	for cur < len(block) && _jsdoc_is_ident_char(block[cur]) {
+		cur += 1
+	}
+	td_name := block[nstart:cur]
+	if td_name != target_name {
+		return ct.TYPE_NONE
+	}
+
+	// Check whether this `@typedef` block defines `@property` / `@prop` tags.
+	has_props := strings.contains(block[cur:], "@property") || strings.contains(block[cur:], "@prop")
+	if has_props {
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_NONE
+		}
+		pi := cur
+		for pi < len(block) {
+			if block[pi] != '@' {
+				pi += 1
+				continue
+			}
+			tstart := pi + 1
+			tj := tstart
+			for tj < len(block) && ((block[tj] >= 'a' && block[tj] <= 'z') || (block[tj] >= 'A' && block[tj] <= 'Z')) {
+				tj += 1
+			}
+			ptag := block[tstart:tj]
+			pi = tj
+			if ptag != "property" && ptag != "prop" {
+				continue
+			}
+			ptype_raw, pnext, p_ok := _jsdoc_read_braced_type(block, pi)
+			if !p_ok {
+				continue
+			}
+			pi = pnext
+			for pi < len(block) && (block[pi] == ' ' || block[pi] == '\t') {
+				pi += 1
+			}
+			pflags := ct.Prop_Flags{}
+			if pi < len(block) && block[pi] == '[' {
+				pflags += {.Optional}
+				pi += 1
+			}
+			pn_start := pi
+			for pi < len(block) && _jsdoc_is_ident_char(block[pi]) {
+				pi += 1
+			}
+			pname := block[pn_start:pi]
+			if len(pname) == 0 {
+				continue
+			}
+			pt := _resolve_jsdoc_type_expr(c, file_id, ptype_raw, nil, depth + 1)
+			if pt == ct.TYPE_NONE {
+				pt = ct.TYPE_ANY
+			}
+			_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+				name    = intern_str(c, pname),
+				type_id = pt,
+				flags   = pflags,
+			})
+		}
+		return obj_id
+	}
+
+	if has_braced {
+		return _resolve_jsdoc_type_expr(c, file_id, type_raw, nil, depth + 1)
+	}
+	return ct.TYPE_ANY
 }
 
 @(private = "file", require_results)
@@ -1132,7 +1209,7 @@ _lookup_jsdoc_var_type :: proc(
 	vd_start: u32,
 ) -> ct.Type_Id {
 	f := binder.get_file(c.pb, file_id)
-	if f == nil || f.sf == nil {
+	if f == nil || f.sf == nil || (f.program != nil && .Has_Jsdoc not_in f.program.flags) {
 		return ct.TYPE_NONE
 	}
 	doc, has_doc := _find_leading_jsdoc_body(f.sf.text, vd_start)
@@ -1177,7 +1254,7 @@ _lookup_jsdoc_fn_types :: proc(
 ) {
 	ret_type = ct.TYPE_NONE
 	f := binder.get_file(c.pb, file_id)
-	if f == nil || f.sf == nil {
+	if f == nil || f.sf == nil || (f.program != nil && .Has_Jsdoc not_in f.program.flags) {
 		return 0, ct.TYPE_NONE
 	}
 	doc, has_doc := _find_leading_jsdoc_body(f.sf.text, fn_start)
@@ -2649,51 +2726,135 @@ _collect_expando_props_after_node :: proc(
 	}
 
 	stmt_loop: for i in my_idx + 1 ..< len(sib_stmts) {
-		#partial switch _ in sib_stmts[i] {
+		#partial switch st in sib_stmts[i] {
 		case ^ast.Return_Stmt, ^ast.Throw_Stmt:
 			break stmt_loop
-		}
-		es, is_es := sib_stmts[i].(^ast.Expr_Stmt)
-		if !is_es || es == nil {
-			continue
-		}
-		ae, is_ae := ast.expr_without_parens(es.expression).(^ast.Assignment_Expr)
-		if !is_ae || ae == nil || ae.op != .Assign {
-			continue
-		}
-		prop_atom, key_ok := _extract_expando_key_atom(c, file_id, ae.left, var_name)
-		if !key_ok || prop_atom == str.ATOM_NONE {
-			continue
-		}
-		prop_ctx := ct.TYPE_NONE
-		if ann_t != ct.TYPE_NONE {
-			if ap, found := get_property_of_type(c, ann_t, prop_atom); found {
-				prop_ctx = ap.type_id
+		case ^ast.Expr_Stmt:
+			if st != nil {
+				_collect_expando_from_stmt_expr(c, file_id, st.expression, var_name, ann_t, expando_props)
+			}
+		case ^ast.Variable_Declaration:
+			if st != nil {
+				for &d in st.declarations {
+					if d.init != nil {
+						_collect_expando_from_stmt_expr(c, file_id, d.init, var_name, ann_t, expando_props)
+					}
+				}
+			}
+		case ^ast.Export_Declaration:
+			if st != nil && st.declaration != nil {
+				if vd_stmt, is_vd := st.declaration.(^ast.Variable_Declaration); is_vd && vd_stmt != nil {
+					for &d in vd_stmt.declarations {
+						if d.init != nil {
+							_collect_expando_from_stmt_expr(c, file_id, d.init, var_name, ann_t, expando_props)
+						}
+					}
+				}
 			}
 		}
-		save_diags := c.diags
-		c.diags = nil
-		c.flow_state.eval_depth += 1
-		rhs_t := check_expr(c, file_id, ae.right, prop_ctx)
-		c.flow_state.eval_depth -= 1
-		c.diags = save_diags
-		if prop_ctx == ct.TYPE_NONE {
-			rhs_t = widen_fresh_type(c, rhs_t)
+	}
+}
+
+@(private = "file", require_results)
+_is_type_assertion_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in ast.expr_without_parens(expr) {
+	case ^ast.Ts_As_Expr, ^ast.Ts_Type_Assertion:
+		return e != nil
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_widen_mutable_unique_symbol :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if t == ct.TYPE_NONE || depth >= 8 {
+		return t
+	}
+	k := ct.store_kind(&c.store, t)
+	if k == .Unique_Symbol {
+		return ct.TYPE_ES_SYMBOL
+	}
+	if k == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return t
 		}
-		replaced := false
-		for &ep in expando_props {
-			if ep.name == prop_atom {
-				ep.type_id = rhs_t
-				replaced = true
+		has_usym := false
+		for m in u.types {
+			if ct.store_kind(&c.store, m) == .Unique_Symbol {
+				has_usym = true
 				break
 			}
 		}
-		if !replaced && len(expando_props) < cap(expando_props) {
-			append(expando_props, ct.Prop_Info{
-				name    = prop_atom,
-				type_id = rhs_t,
-			})
+		if !has_usym {
+			return t
 		}
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
+		for &m in snap {
+			m = _widen_mutable_unique_symbol(c, m, depth + 1)
+		}
+		res, _ := ct.make_union(&c.store, snap)
+		return res
+	}
+	return t
+}
+
+@(private = "file")
+_collect_expando_from_stmt_expr :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	var_name: string,
+	ann_t: ct.Type_Id,
+	expando_props: ^[dynamic; 16]ct.Prop_Info,
+) {
+	cur := ast.expr_without_parens(expr)
+	for _ in 0 ..< 8 {
+		ae, is_ae := cur.(^ast.Assignment_Expr)
+		if !is_ae || ae == nil || ae.op != .Assign {
+			return
+		}
+		if prop_atom, key_ok := _extract_expando_key_atom(c, file_id, ae.left, var_name); key_ok && prop_atom != str.ATOM_NONE {
+			prop_ctx := ct.TYPE_NONE
+			if ann_t != ct.TYPE_NONE {
+				if ap, found := get_property_of_type(c, ann_t, prop_atom); found {
+					prop_ctx = ap.type_id
+				}
+			}
+			save_diags := c.diags
+			c.diags = nil
+			c.flow_state.eval_depth += 1
+			rhs_t := check_expr(c, file_id, ae.right, prop_ctx)
+			c.flow_state.eval_depth -= 1
+			c.diags = save_diags
+			if prop_ctx == ct.TYPE_NONE {
+				rhs_t = widen_fresh_type(c, rhs_t)
+				if !_is_type_assertion_expr(ae.right) {
+					rhs_t = _widen_mutable_unique_symbol(c, rhs_t)
+				}
+			}
+			replaced := false
+			for &ep in expando_props {
+				if ep.name == prop_atom {
+					ep.type_id = rhs_t
+					replaced = true
+					break
+				}
+			}
+			if !replaced && len(expando_props) < cap(expando_props) {
+				append(expando_props, ct.Prop_Info{
+					name    = prop_atom,
+					type_id = rhs_t,
+				})
+			}
+		}
+		cur = ast.expr_without_parens(ae.right)
 	}
 }
 

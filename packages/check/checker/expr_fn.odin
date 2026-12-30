@@ -786,6 +786,9 @@ _build_and_check_fn_like :: proc(
 					rt = _extract_contextual_rest_param_type(c, &ctx_sig, len(formal_params.items))
 				}
 				if rt == ct.TYPE_NONE {
+					if c.opts.no_implicit_any && !_is_js_file_id(c, file_id) && !_expr_is_declaration_file(c, file_id) {
+						emit_diag(c, file_id, formal_params.rest.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_rest_param", "type annotation", "any[]")
+					}
 					rt = make_array_type(c, ct.TYPE_ANY, false)
 				}
 			}
@@ -851,11 +854,14 @@ _build_and_check_fn_like :: proc(
 			body_ctx = unwrap_awaited_type(c, body_ctx)
 		}
 		save_ret := c.cur_return_type
+		save_yields := c.cur_inferred_yields
 		save_async := c.in_async
 		c.cur_return_type = ct.TYPE_VOID if (expected_ret == ct.TYPE_NONE && is_void_ctx_cb) else expected_ret
+		c.cur_inferred_yields = nil
 		c.in_async = is_async
 		expr_t := check_expr(c, file_id, body_expr, body_ctx)
 		c.cur_return_type = save_ret
+		c.cur_inferred_yields = save_yields
 		c.in_async = save_async
 
 		if explicit_ret != ct.TYPE_NONE {
@@ -878,16 +884,32 @@ _build_and_check_fn_like :: proc(
 	} else if body_block != nil {
 		returns, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
 		defer delete(returns)
+		yields: [dynamic]ct.Type_Id
+		if explicit_ret == ct.TYPE_NONE && is_gen {
+			yields, _ = make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+		}
+		defer delete(yields)
 
 		save_ret := c.cur_return_type
 		save_inf := c.cur_inferred_returns
+		save_yields := c.cur_inferred_yields
 		save_async := c.in_async
 		save_gen := c.in_generator
 		save_this := c.cur_this_type
 		save_non_arrow := c.in_non_arrow_fn
+		defer {
+			c.cur_return_type = save_ret
+			c.cur_inferred_returns = save_inf
+			c.cur_inferred_yields = save_yields
+			c.in_async = save_async
+			c.in_generator = save_gen
+			c.cur_this_type = save_this
+			c.in_non_arrow_fn = save_non_arrow
+		}
 
 		c.cur_return_type = ct.TYPE_VOID if (expected_ret == ct.TYPE_NONE && is_void_ctx_cb) else expected_ret
 		c.cur_inferred_returns = &returns if explicit_ret == ct.TYPE_NONE else nil
+		c.cur_inferred_yields = &yields if (explicit_ret == ct.TYPE_NONE && is_gen) else nil
 		c.in_async = is_async
 		c.in_generator = is_gen
 		if !is_arrow {
@@ -911,6 +933,7 @@ _build_and_check_fn_like :: proc(
 
 		c.cur_return_type = save_ret
 		c.cur_inferred_returns = save_inf
+		c.cur_inferred_yields = save_yields
 		c.in_async = save_async
 		c.in_generator = save_gen
 		c.cur_this_type = save_this
@@ -945,7 +968,7 @@ _build_and_check_fn_like :: proc(
 				raw = ct.TYPE_NEVER
 			}
 			if is_gen {
-				actual_ret = _infer_generator_return_type(c, file_id, body_block.statements, raw, is_async, expected_ret)
+				actual_ret = _infer_generator_return_type(c, file_id, body_block.statements, raw, is_async, expected_ret, yields[:], true)
 			} else if is_async {
 				actual_ret = make_promise_type(c, unwrap_awaited_type(c, raw))
 			} else {
@@ -1584,19 +1607,26 @@ _infer_generator_return_type :: proc(
 	raw_ret: ct.Type_Id,
 	is_async: bool,
 	expected_ret: ct.Type_Id,
+	in_pass_yields: []ct.Type_Id = nil,
+	has_in_pass: bool = false,
 ) -> ct.Type_Id {
-	yields, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
-	defer delete(yields)
+	yields_fallback: [dynamic]ct.Type_Id
+	defer delete(yields_fallback)
 
 	bare_yield_span: sp.Span
 	has_bare_yield := false
-	for st in stmts {
-		_collect_yielded_types_in_stmt(c, file_id, st, is_async, &yields, &has_bare_yield, &bare_yield_span)
+	yield_slice := in_pass_yields
+	if !has_in_pass {
+		yields_fallback, _ = make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+		for st in stmts {
+			_collect_yielded_types_in_stmt(c, file_id, st, is_async, &yields_fallback, &has_bare_yield, &bare_yield_span)
+		}
+		yield_slice = yields_fallback[:]
 	}
 
 	yield_t := ct.TYPE_NEVER
-	if len(yields) > 0 {
-		u, _ := ct.make_union(&c.store, yields[:])
+	if len(yield_slice) > 0 {
+		u, _ := ct.make_union(&c.store, yield_slice)
 		yield_ctx := ct.TYPE_NONE
 		if expected_ret != ct.TYPE_NONE {
 			yield_ctx = _unwrap_generator_type_arg_union(c, expected_ret, 0, is_async)
@@ -1609,6 +1639,15 @@ _infer_generator_return_type :: proc(
 		if !c.opts.strict_null_checks && yield_t == ct.TYPE_UNDEFINED {
 			yield_t = ct.TYPE_ANY
 		}
+		if has_in_pass && !has_bare_yield && c.opts.no_implicit_any && !c.opts.strict_null_checks &&
+			yield_t == ct.TYPE_ANY && !_is_js_file_id(c, file_id) && c.diags != nil {
+			for st in stmts {
+				if _find_bare_yield_in_stmt(st, &bare_yield_span) {
+					has_bare_yield = true
+					break
+				}
+			}
+		}
 		if has_bare_yield && c.opts.no_implicit_any && !c.opts.strict_null_checks &&
 			yield_t == ct.TYPE_ANY && !_is_js_file_id(c, file_id) && c.diags != nil {
 			emit_diag(c, file_id, bare_yield_span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_yield", "return type annotation", "any")
@@ -1617,6 +1656,128 @@ _infer_generator_return_type :: proc(
 
 	ret_t := unwrap_awaited_type(c, raw_ret) if is_async else raw_ret
 	return make_generator_type(c, yield_t, ret_t, ct.TYPE_UNKNOWN, is_async)
+}
+
+@(private = "file", require_results)
+_find_bare_yield_in_stmt :: proc(stmt: ast.Stmt, out_span: ^sp.Span) -> bool {
+	if stmt == nil {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Block_Stmt:
+		if s != nil {
+			for sub in s.body {
+				if _find_bare_yield_in_stmt(sub, out_span) {
+					return true
+				}
+			}
+		}
+	case ^ast.Expr_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_expr(s.expression, out_span)
+		}
+	case ^ast.Labeled_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_stmt(s.body, out_span)
+		}
+	case ^ast.If_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_expr(s.test, out_span) ||
+				_find_bare_yield_in_stmt(s.consequent, out_span) ||
+				_find_bare_yield_in_stmt(s.alternate, out_span)
+		}
+	case ^ast.While_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_expr(s.test, out_span) || _find_bare_yield_in_stmt(s.body, out_span)
+		}
+	case ^ast.Do_While_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_stmt(s.body, out_span) || _find_bare_yield_in_expr(s.test, out_span)
+		}
+	case ^ast.For_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_stmt(s.body, out_span)
+		}
+	case ^ast.For_In_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_stmt(s.body, out_span)
+		}
+	case ^ast.For_Of_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_stmt(s.body, out_span)
+		}
+	case ^ast.Try_Stmt:
+		if s != nil {
+			if s.block != nil {
+				for sub in s.block.body {
+					if _find_bare_yield_in_stmt(sub, out_span) {
+						return true
+					}
+				}
+			}
+			if s.handler != nil && s.handler.body != nil {
+				for sub in s.handler.body.body {
+					if _find_bare_yield_in_stmt(sub, out_span) {
+						return true
+					}
+				}
+			}
+			if s.finalizer != nil {
+				for sub in s.finalizer.body {
+					if _find_bare_yield_in_stmt(sub, out_span) {
+						return true
+					}
+				}
+			}
+		}
+	case ^ast.Return_Stmt:
+		if s != nil {
+			return _find_bare_yield_in_expr(s.argument, out_span)
+		}
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for d in s.declarations {
+				if _find_bare_yield_in_expr(d.init, out_span) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_find_bare_yield_in_expr :: proc(expr: ast.Expr, out_span: ^sp.Span) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in expr {
+	case ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Class_Node:
+		return false
+	case ^ast.Yield_Expr:
+		if e != nil && e.argument == nil {
+			if out_span != nil {
+				out_span^ = e.span
+			}
+			return true
+		}
+		return e != nil && _find_bare_yield_in_expr(e.argument, out_span)
+	case ^ast.Paren_Expr:
+		return e != nil && _find_bare_yield_in_expr(e.expression, out_span)
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			for sub in e.expressions {
+				if _find_bare_yield_in_expr(sub, out_span) {
+					return true
+				}
+			}
+		}
+	case ^ast.Assignment_Expr:
+		return e != nil && _find_bare_yield_in_expr(e.right, out_span)
+	case ^ast.Conditional_Expr:
+		return e != nil && (_find_bare_yield_in_expr(e.consequent, out_span) || _find_bare_yield_in_expr(e.alternate, out_span))
+	}
+	return false
 }
 
 @(private = "file")

@@ -557,6 +557,9 @@ _check_expr_inner :: proc(
 				}
 				arg_t := check_expr(c, file_id, e.argument, del_ctx)
 				if arg_t == ct.TYPE_ANY || arg_t == ct.TYPE_ERROR {
+					if c.in_generator && c.cur_inferred_yields != nil {
+						_, _ = append(c.cur_inferred_yields, ct.TYPE_ANY)
+					}
 					return arg_t
 				}
 				del_elem := ct.TYPE_NONE
@@ -572,8 +575,15 @@ _check_expr_inner :: proc(
 					is_iter = true
 				}
 				if !is_iter {
+					if c.in_generator && c.cur_inferred_yields != nil {
+						_, _ = append(c.cur_inferred_yields, ct.TYPE_ANY)
+					}
 					emit_diag(c, file_id, ast.expr_span(e.argument), diag.DIAG_T_NOT_ITERABLE, "yield_star_not_iterable", "Iterable", type_string(c, arg_t))
 					return ct.TYPE_ANY
+				}
+				if c.in_generator && c.cur_inferred_yields != nil {
+					yt := unwrap_awaited_type(c, del_elem) if c.in_async else del_elem
+					_, _ = append(c.cur_inferred_yields, yt)
 				}
 				_check_iterator_next_assignable(c, file_id, ast.expr_span(e.argument), arg_t, next_t, c.in_async)
 				if yield_expected != ct.TYPE_NONE && yield_expected != ct.TYPE_ANY && yield_expected != ct.TYPE_ERROR && yield_expected != c.cur_return_type {
@@ -586,12 +596,21 @@ _check_expr_inner :: proc(
 				return ct.TYPE_ANY
 			}
 			arg_t := check_expr(c, file_id, e.argument, yield_expected)
+			if c.in_generator && c.cur_inferred_yields != nil {
+				yt := unwrap_awaited_type(c, arg_t) if c.in_async else arg_t
+				_, _ = append(c.cur_inferred_yields, yt)
+			}
 			if yield_expected != ct.TYPE_NONE && yield_expected != ct.TYPE_ANY && yield_expected != ct.TYPE_ERROR && yield_expected != c.cur_return_type {
 				check_t := unwrap_awaited_type(c, arg_t) if c.in_async else arg_t
 				_ = check_type_assignable_to(c, check_t, yield_expected, file_id, ast.expr_span(e.argument))
 			}
-		} else if e != nil && yield_expected != ct.TYPE_NONE && yield_expected != ct.TYPE_ANY && yield_expected != ct.TYPE_ERROR && yield_expected != c.cur_return_type {
-			_ = check_type_assignable_to(c, ct.TYPE_UNDEFINED, yield_expected, file_id, e.span)
+		} else if e != nil {
+			if c.in_generator && c.cur_inferred_yields != nil {
+				_, _ = append(c.cur_inferred_yields, ct.TYPE_UNDEFINED)
+			}
+			if yield_expected != ct.TYPE_NONE && yield_expected != ct.TYPE_ANY && yield_expected != ct.TYPE_ERROR && yield_expected != c.cur_return_type {
+				_ = check_type_assignable_to(c, ct.TYPE_UNDEFINED, yield_expected, file_id, e.span)
+			}
 		}
 		has_concrete_ctx := contextual != ct.TYPE_NONE && contextual != ct.TYPE_ANY && ct.store_kind(&c.store, contextual) != .Type_Parameter
 		if e != nil && !e.delegate && c.opts.no_implicit_any && c.in_generator &&
@@ -1869,7 +1888,7 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 			_try_widen_literal_on_compound_like_assign(c, file_id, e.left, e.right, lhs_write_t, rhs_t) {
 			return rhs_t
 		}
-		_ = check_type_assignable_to(c, rhs_t, lhs_write_t, file_id, e.span)
+		_ = _check_assignable_with_obj_elaboration(c, file_id, e.right, rhs_t, lhs_write_t, e.span)
 		return rhs_t
 	}
 

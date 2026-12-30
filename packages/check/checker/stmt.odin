@@ -621,16 +621,53 @@ _check_variable_declaration :: proc(
 								pre_sym = canon
 								prev_sym_t = c.symbol_types[canon]
 								has_pre_sym = true
-								c.symbol_types[canon] = ct.TYPE_ANY
+								c.symbol_types[canon] = ann_t if ann_t != ct.TYPE_NONE else ct.TYPE_ANY
 							}
 						}
 						_collect_expando_fn_props(c, file_id, vd, bi.name, ann_t, &expando_props)
 						if has_pre_sym {
-							if len(expando_props) > 0 {
+							if ann_t != ct.TYPE_NONE {
+								c.symbol_types[pre_sym] = ann_t
+							} else if len(expando_props) > 0 {
 								c.symbol_types[pre_sym] = _make_prelim_expando_fn_type(c, file_id, decl.init, expando_props[:])
 							} else {
 								c.symbol_types[pre_sym] = prev_sym_t
 								has_pre_sym = false
+							}
+						}
+					}
+				}
+				// Pre-seed `const x = (expr) as T` symbol type before checking `expr` so self-references
+				// inside `expr` see `T` instead of `any` (matching `tsgo`).
+				if ann_t == ct.TYPE_NONE && !has_pre_sym {
+					if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil {
+						assert_tn: ast.Ts_Type
+						#partial switch ae in ast.expr_without_parens(decl.init) {
+						case ^ast.Ts_As_Expr:
+							if ae != nil && ae.type_annotation != nil && !is_const_type_reference(ae.type_annotation) {
+								assert_tn = ae.type_annotation
+							}
+						case ^ast.Ts_Type_Assertion:
+							if ae != nil && ae.type_annotation != nil && !is_const_type_reference(ae.type_annotation) {
+								assert_tn = ae.type_annotation
+							}
+						}
+						if assert_tn != nil {
+							raw_sym := _node_symbol(c, file_id, decl.id)
+							if raw_sym == binder.SYMBOL_ID_NONE {
+								raw_sym = _node_symbol(c, file_id, bi.id)
+							}
+							if raw_sym != binder.SYMBOL_ID_NONE {
+								canon := binder.get_canonical_symbol(c.pb, raw_sym)
+								if int(canon) < len(c.symbol_types) {
+									assert_t := get_type_from_type_node(c, file_id, assert_tn)
+									if assert_t != ct.TYPE_NONE && assert_t != ct.TYPE_ERROR {
+										pre_sym = canon
+										prev_sym_t = c.symbol_types[canon]
+										has_pre_sym = true
+										c.symbol_types[canon] = assert_t if is_const else widen_fresh_type(c, assert_t)
+									}
+								}
 							}
 						}
 					}

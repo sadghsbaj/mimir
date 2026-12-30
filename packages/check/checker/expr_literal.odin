@@ -109,6 +109,20 @@ _check_object_expr :: proc(
 				continue
 			}
 			key_atom, key_ok := _object_lit_property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
+			is_num_key := false
+			if key_ok {
+				if .Computed not_in pk.flags {
+					_, is_num_key = ast.object_property_key(pk).(^ast.Numeric_Literal)
+				} else if key_expr, is_kexpr := ast.property_key_as_expr(ast.object_property_key(pk)); is_kexpr && key_expr != nil {
+					if _, is_nl := ast.expr_without_parens(key_expr).(^ast.Numeric_Literal); is_nl {
+						is_num_key = true
+					} else if kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr)); kt != ct.TYPE_NONE {
+						if lit := ct.store_literal(&c.store, kt); lit != nil && lit.kind == .Number {
+							is_num_key = true
+						}
+					}
+				}
+			}
 			dyn_key_t := ct.TYPE_NONE
 			sym_key_t := ct.TYPE_NONE
 			if !key_ok && (.Computed in pk.flags) {
@@ -126,6 +140,7 @@ _check_object_expr :: proc(
 						} else if lit.kind == .Number {
 							key_atom = intern_str(c, lit.raw_text)
 							key_ok = key_atom != str.ATOM_NONE
+							is_num_key = true
 						} else {
 							_check_computed_property_key_type(c, file_id, ast.expr_span(key_expr), kt)
 							dyn_key_t = kt
@@ -221,6 +236,9 @@ _check_object_expr :: proc(
 			if c.in_const_context {
 				pf += {.Readonly}
 			}
+			if is_num_key {
+				pf += {.Numeric_Key}
+			}
 			fresh_pinfo := ct.Prop_Info{
 				name    = key_atom,
 				type_id = fresh_val_t,
@@ -237,6 +255,20 @@ _check_object_expr :: proc(
 				continue
 			}
 			key_atom, key_ok := _object_lit_property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
+			is_num_key := false
+			if key_ok {
+				if .Computed not_in pk.flags {
+					_, is_num_key = pk.key.(^ast.Numeric_Literal)
+				} else if key_expr, is_kexpr := ast.property_key_as_expr(pk.key); is_kexpr && key_expr != nil {
+					if _, is_nl := ast.expr_without_parens(key_expr).(^ast.Numeric_Literal); is_nl {
+						is_num_key = true
+					} else if kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr)); kt != ct.TYPE_NONE {
+						if lit := ct.store_literal(&c.store, kt); lit != nil && lit.kind == .Number {
+							is_num_key = true
+						}
+					}
+				}
+			}
 			dyn_key_t := ct.TYPE_NONE
 			sym_key_t := ct.TYPE_NONE
 			if !key_ok && (.Computed in pk.flags) {
@@ -254,6 +286,7 @@ _check_object_expr :: proc(
 						} else if lit.kind == .Number {
 							key_atom = intern_str(c, lit.raw_text)
 							key_ok = key_atom != str.ATOM_NONE
+							is_num_key = true
 						} else {
 							_check_computed_property_key_type(c, file_id, ast.expr_span(key_expr), kt)
 							dyn_key_t = kt
@@ -328,11 +361,15 @@ _check_object_expr :: proc(
 						}
 					}
 					if !merged_setter {
+						gflags := ct.Prop_Flags{.Get_Accessor, .Readonly}
+						if is_num_key {
+							gflags += {.Numeric_Key}
+						}
 						pinfo := ct.Prop_Info{
 							name    = key_atom,
 							type_id = ret_t,
 							decl    = binder.Node_Ref{file = file_id, node = pk.id},
-							flags   = {.Get_Accessor, .Readonly},
+							flags   = gflags,
 						}
 						rel_idx := member_builder_add_prop(c, mb_mark, pinfo)
 						if _fresh_reg_diff_nonempty(&fresh_diffs) {
@@ -403,12 +440,16 @@ _check_object_expr :: proc(
 							ep.write_type_id = set_t
 						}
 					} else {
+						sflags := ct.Prop_Flags{.Set_Accessor}
+						if is_num_key {
+							sflags += {.Numeric_Key}
+						}
 						pinfo := ct.Prop_Info{
 							name          = key_atom,
 							type_id       = set_t,
 							write_type_id = set_t,
 							decl          = binder.Node_Ref{file = file_id, node = pk.id},
-							flags         = {.Set_Accessor},
+							flags         = sflags,
 						}
 						rel_idx := member_builder_add_prop(c, mb_mark, pinfo)
 						if _fresh_reg_diff_nonempty(&fresh_diffs) {
@@ -434,6 +475,9 @@ _check_object_expr :: proc(
 				pf := ct.Prop_Flags{.Method}
 				if c.in_const_context {
 					pf += {.Readonly}
+				}
+				if is_num_key {
+					pf += {.Numeric_Key}
 				}
 				pinfo := ct.Prop_Info{
 					name    = key_atom,
@@ -1960,7 +2004,7 @@ _tuple_accepts_arity :: proc(tup: ^ct.Tuple_Data, arity: int) -> bool {
 
 @(private = "file", require_results)
 _extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id, elem_count: int = -1, depth: int = 0) -> (ct.Type_Id, bool) {
-	if ctx == ct.TYPE_NONE || depth >= 4 {
+	if ctx == ct.TYPE_NONE || depth >= 6 {
 		return ct.TYPE_NONE, false
 	}
 	k := ct.store_kind(&c.store, ctx)
@@ -1973,10 +2017,28 @@ _extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id, elem_count: int 
 		}
 		return ct.TYPE_NONE, false
 	}
+	if k == .Substitution {
+		if sub := ct.store_substitution(&c.store, ctx); sub != nil {
+			inner := sub.constraint if (!sub.is_no_infer && sub.constraint != ct.TYPE_NONE) else sub.base_type
+			if inner != ct.TYPE_NONE && inner != ctx {
+				return _extract_contextual_tuple(c, inner, elem_count, depth + 1)
+			}
+		}
+		return ct.TYPE_NONE, false
+	}
+	if k == .Indexed_Access {
+		if resolved := _resolve_deferred_property_base(c, ctx); resolved != ct.TYPE_NONE && resolved != ctx {
+			return _extract_contextual_tuple(c, resolved, elem_count, depth + 1)
+		}
+		if base := get_base_constraint_type(c, ctx); base != ct.TYPE_NONE && base != ctx {
+			return _extract_contextual_tuple(c, base, elem_count, depth + 1)
+		}
+		return ct.TYPE_NONE, false
+	}
 	if k == .Intersection {
 		if inter := ct.store_intersection(&c.store, ctx); inter != nil {
 			for m in inter.types {
-				if ct.store_kind(&c.store, m) == .Tuple {
+				if _, ok := _extract_contextual_tuple(c, m, elem_count, depth + 1); ok {
 					// Return TYPE_NONE with `has_tuple = true` so element extraction intersects all tuple constituents.
 					return ct.TYPE_NONE, true
 				}
@@ -1990,13 +2052,17 @@ _extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id, elem_count: int 
 			compat_tup := ct.TYPE_NONE
 			compat_count := 0
 			for m in u.types {
-				if ct.store_kind(&c.store, m) == .Tuple {
+				tup_m, ok_m := _extract_contextual_tuple(c, m, elem_count, depth + 1)
+				if ok_m {
+					if tup_m == ct.TYPE_NONE {
+						return ct.TYPE_NONE, true
+					}
 					if first_tup == ct.TYPE_NONE {
-						first_tup = m
+						first_tup = tup_m
 					}
 					if elem_count >= 0 {
-						if tup := ct.store_tuple(&c.store, m); _tuple_accepts_arity(tup, elem_count) {
-							compat_tup = m
+						if tup := ct.store_tuple(&c.store, tup_m); _tuple_accepts_arity(tup, elem_count) {
+							compat_tup = tup_m
 							compat_count += 1
 						}
 					}
@@ -2025,14 +2091,15 @@ _contextual_tuple_elem_from_tuple :: proc(
 	idx: int,
 	depth: int,
 ) -> (ct.Type_Id, bool) {
-	if tup == nil || depth >= 4 {
+	if tup == nil || depth >= 6 {
 		return ct.TYPE_NONE, false
 	}
 	for i in 0 ..< len(tup.elem_types) {
 		f := tup.elem_flags[i] if i < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
 		if .Variadic in f {
 			et := tup.elem_types[i]
-			if ct.store_kind(&c.store, et) == .Type_Parameter {
+			et_k := ct.store_kind(&c.store, et)
+			if et_k == .Type_Parameter || et_k == .Substitution {
 				if base := get_base_constraint_type(c, et); base != ct.TYPE_NONE && base != et {
 					if ct.store_kind(&c.store, base) == .Tuple {
 						return _contextual_tuple_elem_from_tuple(c, ct.store_tuple(&c.store, base), idx - i, depth + 1)
@@ -2075,13 +2142,39 @@ _extract_contextual_tuple_elem :: proc(
 		}
 		return ct.TYPE_NONE
 	}
-	if ctx == ct.TYPE_NONE || depth >= 4 {
+	if ctx == ct.TYPE_NONE || depth >= 6 {
 		return ct.TYPE_NONE
 	}
 	k := ct.store_kind(&c.store, ctx)
+	if k == .Tuple {
+		if tup := ct.store_tuple(&c.store, ctx); tup != nil && (elem_count < 0 || _tuple_accepts_arity(tup, elem_count)) {
+			if ct_el, ok := _contextual_tuple_elem_from_tuple(c, tup, idx, depth); ok {
+				return ct_el
+			}
+		}
+		return ct.TYPE_NONE
+	}
 	if k == .Type_Parameter {
 		if con := get_type_param_constraint(c, ctx); con != ct.TYPE_NONE {
 			return _extract_contextual_tuple_elem(c, con, ct.TYPE_NONE, elem_count, idx, depth + 1)
+		}
+		return ct.TYPE_NONE
+	}
+	if k == .Substitution {
+		if sub := ct.store_substitution(&c.store, ctx); sub != nil {
+			inner := sub.constraint if (!sub.is_no_infer && sub.constraint != ct.TYPE_NONE) else sub.base_type
+			if inner != ct.TYPE_NONE && inner != ctx {
+				return _extract_contextual_tuple_elem(c, inner, ct.TYPE_NONE, elem_count, idx, depth + 1)
+			}
+		}
+		return ct.TYPE_NONE
+	}
+	if k == .Indexed_Access {
+		if resolved := _resolve_deferred_property_base(c, ctx); resolved != ct.TYPE_NONE && resolved != ctx {
+			return _extract_contextual_tuple_elem(c, resolved, ct.TYPE_NONE, elem_count, idx, depth + 1)
+		}
+		if base := get_base_constraint_type(c, ctx); base != ct.TYPE_NONE && base != ctx {
+			return _extract_contextual_tuple_elem(c, base, ct.TYPE_NONE, elem_count, idx, depth + 1)
 		}
 		return ct.TYPE_NONE
 	}
@@ -2090,13 +2183,9 @@ _extract_contextual_tuple_elem :: proc(
 			parts: [16]ct.Type_Id
 			pn := 0
 			for m in inter.types {
-				if ct.store_kind(&c.store, m) == .Tuple {
-					if tup := ct.store_tuple(&c.store, m); tup != nil {
-						if ct_el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok && pn < len(parts) {
-							parts[pn] = ct_el
-							pn += 1
-						}
-					}
+				if ct_el := _extract_contextual_tuple_elem(c, m, ct.TYPE_NONE, -1, idx, depth + 1); ct_el != ct.TYPE_NONE && pn < len(parts) {
+					parts[pn] = ct_el
+					pn += 1
 				}
 			}
 			if pn == 1 {
@@ -2114,13 +2203,9 @@ _extract_contextual_tuple_elem :: proc(
 			parts: [16]ct.Type_Id
 			pn := 0
 			for m in u.types {
-				if ct.store_kind(&c.store, m) == .Tuple {
-					if tup := ct.store_tuple(&c.store, m); tup != nil && (elem_count < 0 || _tuple_accepts_arity(tup, elem_count)) {
-						if ct_el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok && pn < len(parts) {
-							parts[pn] = ct_el
-							pn += 1
-						}
-					}
+				if ct_el := _extract_contextual_tuple_elem(c, m, ct.TYPE_NONE, elem_count, idx, depth + 1); ct_el != ct.TYPE_NONE && pn < len(parts) {
+					parts[pn] = ct_el
+					pn += 1
 				}
 			}
 			if pn == 1 {
@@ -2215,6 +2300,24 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 	if k == .Type_Parameter {
 		if con := get_type_param_constraint(c, ctx); con != ct.TYPE_NONE {
 			return _extract_contextual_array_elem(c, con, depth + 1)
+		}
+		return ct.TYPE_NONE
+	}
+	if k == .Substitution {
+		if sub := ct.store_substitution(&c.store, ctx); sub != nil {
+			inner := sub.constraint if (!sub.is_no_infer && sub.constraint != ct.TYPE_NONE) else sub.base_type
+			if inner != ct.TYPE_NONE && inner != ctx {
+				return _extract_contextual_array_elem(c, inner, depth + 1)
+			}
+		}
+		return ct.TYPE_NONE
+	}
+	if k == .Indexed_Access {
+		if resolved := _resolve_deferred_property_base(c, ctx); resolved != ct.TYPE_NONE && resolved != ctx {
+			return _extract_contextual_array_elem(c, resolved, depth + 1)
+		}
+		if base := get_base_constraint_type(c, ctx); base != ct.TYPE_NONE && base != ctx {
+			return _extract_contextual_array_elem(c, base, depth + 1)
 		}
 		return ct.TYPE_NONE
 	}
@@ -2786,6 +2889,7 @@ _try_add_computed_literal_union_props :: proc(
 		return false
 	}
 	keys_buf: [32]str.Atom
+	keys_num: [32]bool
 	kn := 0
 	for m in u.types {
 		lit := ct.store_literal(&c.store, m)
@@ -2797,12 +2901,17 @@ _try_add_computed_literal_union_props :: proc(
 			return false
 		}
 		keys_buf[kn] = ka
+		keys_num[kn] = lit.kind == .Number
 		kn += 1
 	}
-	for ka in keys_buf[:kn] {
+	for ki in 0 ..< kn {
+		ka := keys_buf[ki]
 		pf := ct.Prop_Flags{.Optional}
 		if c.in_const_context {
 			pf += {.Readonly}
+		}
+		if keys_num[ki] {
+			pf += {.Numeric_Key}
 		}
 		pinfo := ct.Prop_Info{
 			name    = ka,

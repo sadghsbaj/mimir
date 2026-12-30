@@ -833,6 +833,17 @@ _lookup_element_access_inner :: proc(
 				res, _ := ct.make_union(&c.store, parts)
 				return res, true
 			}
+			// If `keyof obj_t` is `any` (e.g. `ArrayLike<T> | Record<any, any>` via mapped `Record<any, any>`)
+			// or `idx_t` is an instantiable key assignable to `keyof obj_t`, allow the union index access.
+			obj_keys := eval_keyof_type(c, obj_t)
+			if (obj_keys == ct.TYPE_ANY && _is_valid_index_key_type(c, idx_t)) ||
+				((ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_INSTANTIABLE) != {} && _index_assignable_to_keyof(c, idx_t, obj_keys)) {
+				ia_res := get_indexed_access_type(c, obj_t, idx_t)
+				if ia_res != ct.TYPE_NONE && ia_res != ct.TYPE_ERROR {
+					return ia_res, true
+				}
+				return ct.TYPE_ANY, true
+			}
 			if !c.opts.no_implicit_any && _is_valid_index_key_type(c, idx_t) {
 				return ct.TYPE_ANY, true
 			}
@@ -850,6 +861,11 @@ _lookup_element_access_inner :: proc(
 			tup := ct.store_tuple(&c.store, obj_t)
 			idx := int(lit.num_val)
 			if tup != nil && idx >= 0 && f64(idx) == lit.num_val {
+				// Generic variadic tuple spread `[...T][0]` resolves to `T[number]` (without adding
+				// `| undefined` under `noUncheckedIndexedAccess`, matching `tsgo`).
+				if var_el, var_ok := _tuple_generic_variadic_elem_at(c, obj_t, idx); var_ok {
+					return var_el, true
+				}
 				if el, is_opt, ok := _tuple_elem_type_at_variadic(c, obj_t, idx); ok {
 					if is_opt && c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
 						el, _ = ct.make_union2(&c.store, el, ct.TYPE_UNDEFINED)
@@ -1157,6 +1173,106 @@ _is_applicable_number_index :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 	return false
 }
 
+@(private = "file", require_results)
+_tuple_generic_variadic_elem_at :: proc(c: ^Checker, tuple_id: ct.Type_Id, idx: int) -> (ct.Type_Id, bool) {
+	tup := ct.store_tuple(&c.store, tuple_id)
+	if tup == nil || idx < 0 {
+		return ct.TYPE_NONE, false
+	}
+	n := len(tup.elem_types)
+	for i in 0 ..< n {
+		tup_now := ct.store_tuple(&c.store, tuple_id)
+		ef := tup_now.elem_flags[i]
+		if .Rest in ef {
+			return ct.TYPE_NONE, false
+		}
+		if .Variadic in ef {
+			if !_is_instantiable_type(c, tup_now.elem_types[i]) {
+				return ct.TYPE_NONE, false
+			}
+			parts_stack: [8]ct.Type_Id = ---
+			parts, parts_heap := _stack_or_heap_alloc(ct.Type_Id, parts_stack[:], n - i, c.heap_alloc)
+			defer if parts_heap {
+				delete(parts, c.heap_alloc)
+			}
+			if len(parts) != n - i {
+				return ct.TYPE_NONE, false
+			}
+			for j in i ..< n {
+				t_cur := ct.store_tuple(&c.store, tuple_id)
+				ej := t_cur.elem_types[j]
+				fj := t_cur.elem_flags[j]
+				if .Variadic in fj {
+					if _is_instantiable_type(c, ej) {
+						ej = eval_indexed_access_type(c, ej, ct.TYPE_NUMBER)
+					} else if arr_el, _, is_arr := get_array_element_type(c, ej); is_arr {
+						ej = arr_el
+					} else if ct.store_kind(&c.store, ej) == .Tuple {
+						ej = _tuple_element_union(c, ej)
+					}
+				} else if (.Optional in fj) && c.opts.strict_null_checks {
+					ej, _ = ct.make_union2(&c.store, ej, ct.TYPE_UNDEFINED)
+				}
+				parts[j - i] = ej
+			}
+			u, _ := ct.make_union(&c.store, parts)
+			return u, true
+		}
+		if i == idx {
+			return ct.TYPE_NONE, false
+		}
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
+_index_assignable_to_keyof :: proc(c: ^Checker, idx_t, obj_keyof: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 4 {
+		return is_type_assignable_to(c, idx_t, obj_keyof)
+	}
+	// A type parameter constrained to `any`/`error`/`unknown` (not `never`) cannot index `{}` (`keyof {} == never`)
+	// or a generic target whose base constraint has `keyof == never` (e.g. `T[number]` where `T extends readonly unknown[]`).
+	is_empty_keyof := obj_keyof == ct.TYPE_NEVER || obj_keyof == ct.TYPE_SILENT_NEVER
+	if !is_empty_keyof && ct.store_kind(&c.store, obj_keyof) == .Index {
+		if idx_d := ct.store_index_type(&c.store, obj_keyof); idx_d != nil {
+			t_base := get_base_constraint_type(c, idx_d.target)
+			if t_base == ct.TYPE_UNKNOWN || t_base == ct.TYPE_EMPTY_OBJECT ||
+				(t_base != ct.TYPE_NONE && t_base != idx_d.target && eval_keyof_type(c, t_base) == ct.TYPE_NEVER) {
+				is_empty_keyof = true
+			}
+		}
+	}
+	if is_empty_keyof {
+		ik := ct.store_kind(&c.store, idx_t)
+		if ik == .Type_Parameter || ik == .Substitution {
+			con := get_base_constraint_type(c, idx_t)
+			if con == ct.TYPE_NONE || con == ct.TYPE_ANY || con == ct.TYPE_ERROR || con == ct.TYPE_UNKNOWN ||
+				((obj_keyof == ct.TYPE_NEVER || obj_keyof == ct.TYPE_SILENT_NEVER) && con != ct.TYPE_NEVER && con != ct.TYPE_SILENT_NEVER) {
+				return false
+			}
+		}
+	}
+	// A distributive conditional wrapping contravariant `keyof ...` over a union-constrained type parameter
+	// (e.g. `Value extends LocaleUnitValue ? keyof LocalizeValues<Value> : number`) distributes `keyof`
+	// into a union of branch keys rather than an intersection; validate its distributive base constraint
+	// instead of letting non-distributive conditional simplification collapse it to `keyof LocalizeValues<Value>`.
+	if ct.store_kind(&c.store, idx_t) == .Conditional {
+		if cd := ct.store_conditional(&c.store, idx_t); cd != nil && cd.is_distributive {
+			inst_check := instantiate_type(c, cd.check_type, cd.mapper)
+			if ck := ct.store_kind(&c.store, inst_check); ck == .Type_Parameter || ck == .Substitution {
+				if check_con := get_base_constraint_type(c, inst_check); check_con != ct.TYPE_NONE && ct.store_kind(&c.store, check_con) == .Union {
+					if true_t := get_conditional_true_type(c, idx_t); ct.store_kind(&c.store, true_t) == .Index {
+						if dist_con := get_conditional_base_constraint(c, idx_t); dist_con != ct.TYPE_NONE && dist_con != idx_t && dist_con != ct.TYPE_UNKNOWN {
+							return _index_assignable_to_keyof(c, dist_con, obj_keyof, depth + 1)
+						}
+					}
+				}
+			}
+		}
+	}
+	return is_type_assignable_to(c, idx_t, obj_keyof)
+}
+
 // Mirrors `tsgo` `checkIndexedAccessIndexType` (`checker.go:8310-8345`):
 // validate that a deferred `obj_t[idx_t]` has `idx_t` assignable to `keyof obj_t`
 // (or applicable to an explicit numeric index signature).
@@ -1204,7 +1320,7 @@ _check_indexed_access_index_type :: proc(c: ^Checker, ia_type: ct.Type_Id) -> bo
 				return true
 			}
 			for m in members {
-				if !is_type_assignable_to(c, m, obj_keyof) {
+				if !_index_assignable_to_keyof(c, m, obj_keyof) {
 					if !num_idx_checked {
 						_, has_explicit_num_idx = get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false)
 						num_idx_checked = true
@@ -1217,7 +1333,7 @@ _check_indexed_access_index_type :: proc(c: ^Checker, ia_type: ct.Type_Id) -> bo
 			return true
 		}
 	}
-	if is_type_assignable_to(c, idx_t, obj_keyof) {
+	if _index_assignable_to_keyof(c, idx_t, obj_keyof) {
 		return true
 	}
 	_, has_explicit_num_idx = get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false)
