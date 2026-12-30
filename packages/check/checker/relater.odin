@@ -2085,9 +2085,9 @@ _relate_types :: proc(
 		}
 		// Materialized non-remapped mapped source (e.g. `Record<PropertyKey, any>` recorded in
 		// `c.mapped_homomorphic_src`) assigned to a generic `Type_Parameter` target: matches `tsgo`
-		// `structuredTypeRelatedTo` where `{ [P in K]: V } <: target` holds when `keyof target <: K`
-		// and `V <: target[P]` (while plain `{ [x: string]: any; ... }` without mapped origin stays rejected!).
-		if sk == .Object && kind != .Identity && kind != .Comparable {
+		// `structuredTypeRelatedTo` (`relater.go:3698`) — ONLY for `.Assignable` (so `Record<any, any>`
+		// is assignable to `T`, NOT a subtype of `T` during union/intersection subtype reduction!).
+		if sk == .Object && kind == .Assignable {
 			if orig_mapped, has_m := _steady_type_map_get(&c.mapped_homomorphic_src, source); has_m &&
 				orig_mapped != ct.TYPE_NONE && ct.store_kind(&c.store, orig_mapped) == .Mapped {
 				if r := _relate_mapped_origin_to_generic_target(c, orig_mapped, target, kind); r != .False {

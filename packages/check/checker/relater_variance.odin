@@ -1314,11 +1314,20 @@ _try_relate_via_base_type :: proc(
 	}
 
 	t_decl := target
-	if .Reference in th.object_flags {
-		if tobj := ct.store_object(&c.store, target); tobj != nil && tobj.target != ct.TYPE_NONE {
+	t_explicit_this := ct.TYPE_NONE
+	if tobj := ct.store_object(&c.store, target); tobj != nil {
+		t_explicit_this = tobj.this_type
+		if (.Reference in th.object_flags) && tobj.target != ct.TYPE_NONE {
 			t_decl = tobj.target
 		}
 	}
+	s_eff_this := source
+	if s0_obj := ct.store_object(&c.store, source); s0_obj != nil && s0_obj.this_type != ct.TYPE_NONE {
+		s_eff_this = s0_obj.this_type
+	}
+	// When `target` was instantiated via `get_type_with_this_argument(..., source)` with the exact
+	// same effective `this_type` as `source`, polymorphic `this` cannot introduce a variance mismatch!
+	target_has_same_this := t_explicit_this != ct.TYPE_NONE && (t_explicit_this == s_eff_this || t_explicit_this == source)
 	checked_t_this := false
 
 	s0_is_class := .Class in ct.store_object_flags(&c.store, s0_owner)
@@ -1378,7 +1387,7 @@ _try_relate_via_base_type :: proc(
 			if inst_b == target {
 				if !checked_t_this {
 					checked_t_this = true
-					if _target_decl_blocks_base_shortcut(c, t_decl) {
+					if !target_has_same_this && _target_decl_blocks_base_shortcut(c, t_decl) {
 						return .Unknown, false, false
 					}
 				}
@@ -1425,7 +1434,7 @@ _try_relate_via_base_type :: proc(
 				if b_can == t_can {
 					if !checked_t_this {
 						checked_t_this = true
-						if _target_decl_blocks_base_shortcut(c, t_decl) {
+						if !target_has_same_this && _target_decl_blocks_base_shortcut(c, t_decl) {
 							return .Unknown, false, false
 						}
 					}
@@ -1433,7 +1442,11 @@ _try_relate_via_base_type :: proc(
 					saved_maybe := len(c.relater.maybe_keys)
 					saved_unreliable := c.relater.had_unreliable_cutoff
 					_relater_push_pair(c, source, target)
-					r := _relate_types(c, inst_b, target, kind, false)
+					inst_b_check := inst_b
+					if t_explicit_this != ct.TYPE_NONE && s_eff_this != inst_b {
+						inst_b_check = get_type_with_this_argument(c, inst_b, s_eff_this)
+					}
+					r := _relate_types(c, inst_b_check, target, kind, false)
 					if r != .False && s0_is_class && cur_depth >= 1 {
 						r_ov := _relate_class_overridden_props(c, source, s0_owner, target, t_decl, kind)
 						r = ct.ternary_and(r, r_ov)

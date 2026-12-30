@@ -693,6 +693,20 @@ _relate_instantiated_sig_params :: proc(
 			result = ct.ternary_and(result, r)
 		}
 		if s_non_arr_rest != ct.TYPE_NONE && (t_non_arr_rest == ct.TYPE_NONE || s_non_arr_fixed <= t_non_arr_fixed) {
+			// Match `tsgo` `getRestOrAnyTypeAtPosition` (`relater.go:1819-1827`): when `s` has a
+			// non-array rest param at index 0 (e.g. `(...args: Parameters<F>) => R`) and `t` is
+			// `(...args: any[]) => R`, `t`'s rest type simplifies to `any` rather than `any[]`
+			// (while `(...args: unknown[]) => R` and `(x: number, ...args: any[]) => R` still check
+			// their tuple tail against `s_non_arr_rest`!).
+			if t_non_arr_rest == ct.TYPE_NONE && s_non_arr_fixed == 0 && t_fixed_total == 0 && t_unbounded &&
+				t.has_rest && len(t.params) > 0 &&
+				_rest_param_elem_type(c, t.params[len(t.params) - 1].type_id) == ct.TYPE_ANY {
+				r := _relate_param_types(c, s_non_arr_rest, ct.TYPE_ANY, kind, contravariant)
+				if r == .False {
+					return .False
+				}
+				return ct.ternary_and(result, r)
+			}
 			t_tail := _build_sig_param_tail_tuple(c, t, s_non_arr_fixed, t_non_arr_rest, t_non_arr_fixed, t_fixed_total, t_unbounded, false)
 			if t_tail == ct.TYPE_NONE {
 				return .False
@@ -1839,32 +1853,44 @@ _relate_type_level_deferred :: proc(
 			}
 		} else if kind != .Identity {
 			// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
-			t_true := get_conditional_true_type(c, target)
-			t_false := get_conditional_false_type(c, target)
-			if t_true != ct.TYPE_NONE && t_true != target {
-				rt := _relate_types(c, source, t_true, kind, false, in_target_intersection = in_target_intersection)
-				if rt != .False {
-					if t_false != ct.TYPE_NONE && t_false != target {
-						rf := _relate_types(c, source, t_false, kind, false, in_target_intersection = in_target_intersection)
-						if rf != .False {
-							return ct.ternary_and(rt, rf)
+			// Exact `tsgo` (`relater.go:3578-3595`): only expand when `target` has no `infer` params and
+			// `source` is not an instantiation of the same conditional declaration, and instantiate
+			// `t_false` lazily ONLY if `t_true` succeeds!
+			tc := ct.store_conditional(&c.store, target)
+			same_cond_decl := false
+			if sk == .Conditional && tc != nil && tc.decl != binder.NODE_REF_NONE {
+				if sc := ct.store_conditional(&c.store, source); sc != nil && sc.decl == tc.decl {
+					same_cond_decl = true
+				}
+			}
+			if tc != nil && len(tc.infer_params) == 0 && !same_cond_decl {
+				t_true := get_conditional_true_type(c, target)
+				if t_true != ct.TYPE_NONE && t_true != target {
+					rt := _relate_types(c, source, t_true, kind, false, in_target_intersection = in_target_intersection)
+					if rt != .False {
+						t_false := get_conditional_false_type(c, target)
+						if t_false != ct.TYPE_NONE && t_false != target {
+							rf := _relate_types(c, source, t_false, kind, false, in_target_intersection = in_target_intersection)
+							if rf != .False {
+								return ct.ternary_and(rt, rf)
+							}
 						}
-					}
-					// Exact `tsgo` distributive conditional target rule (`relater.go:3583-3595, 5024`):
-					// only accept when `extends_type` is `any` or `unknown` (e.g. `DistributiveNoInfer<TData>`
-					// = `TData extends unknown ? NoInfer<TData> : never`), NOT arbitrary `base(C) <: E`.
-					if tc := ct.store_conditional(&c.store, target); tc != nil && tc.is_distributive && len(tc.infer_params) == 0 {
-						t_data := tc^
-						t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
-						t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
-						ext_flags := ct.store_flags(&c.store, t_ext)
-						check_fits_ext := (ext_flags & ct.Type_Flags{.Any, .Unknown}) != {}
-						// Pool P9c: do NOT short-circuit `T extends unknown ? Unresolved<T> : never`
-						// (`t_true == TYPE_ERROR`) to `.True` for non-error/non-any sources!
-						if check_fits_ext && t_check != ct.TYPE_NONE &&
-							!(t_true == ct.TYPE_ERROR && source != ct.TYPE_ERROR && source != ct.TYPE_ANY) {
-							if rc := _relate_types(c, source, t_check, kind, false); rc != .False {
-								return ct.ternary_and(rc, rt)
+						// Exact `tsgo` distributive conditional target rule (`relater.go:3583-3595, 5024`):
+						// only accept when `extends_type` is `any` or `unknown` (e.g. `DistributiveNoInfer<TData>`
+						// = `TData extends unknown ? NoInfer<TData> : never`), NOT arbitrary `base(C) <: E`.
+						if tc2 := ct.store_conditional(&c.store, target); tc2 != nil && tc2.is_distributive && len(tc2.infer_params) == 0 {
+							t_data := tc2^
+							t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
+							t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
+							ext_flags := ct.store_flags(&c.store, t_ext)
+							check_fits_ext := (ext_flags & ct.Type_Flags{.Any, .Unknown}) != {}
+							// Pool P9c: do NOT short-circuit `T extends unknown ? Unresolved<T> : never`
+							// (`t_true == TYPE_ERROR`) to `.True` for non-error/non-any sources!
+							if check_fits_ext && t_check != ct.TYPE_NONE &&
+								!(t_true == ct.TYPE_ERROR && source != ct.TYPE_ERROR && source != ct.TYPE_ANY) {
+								if rc := _relate_types(c, source, t_check, kind, false); rc != .False {
+									return ct.ternary_and(rc, rt)
+								}
 							}
 						}
 					}
@@ -1919,7 +1945,7 @@ _relate_type_level_deferred :: proc(
 			}
 			if imm_con != ct.TYPE_NONE && imm_con != ti_target && imm_con != ct.TYPE_ANY && imm_con != ct.TYPE_UNKNOWN {
 				imm_keys := eval_keyof_type(c, imm_con)
-				if imm_keys != ct.TYPE_NONE && imm_keys != ct.TYPE_NEVER && imm_keys != target {
+				if imm_keys != ct.TYPE_NONE && imm_keys != ct.TYPE_NEVER && imm_keys != ct.TYPE_ERROR && imm_keys != target {
 					saved_maybe := len(c.relater.maybe_keys)
 					saved_unreliable := c.relater.had_unreliable_cutoff
 					if r := _relate_types(c, source, imm_keys, kind, false); r == .True {
@@ -1937,7 +1963,7 @@ _relate_type_level_deferred :: proc(
 				base_t := get_base_constraint_type(c, ti_target)
 				if base_t != ti_target && base_t != imm_con && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
 					base_keys := eval_keyof_type(c, base_t)
-					if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
+					if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != ct.TYPE_ERROR && base_keys != target {
 						if r := _relate_types(c, source, base_keys, kind, false); r != .False {
 							return r
 						}
@@ -1951,6 +1977,16 @@ _relate_type_level_deferred :: proc(
 	//    `HTMLElementEventMap[K]` <: `ElementEventMap[K]` in lib.dom.d.ts `addEventListener`),
 	//    source base constraint (including `substitute_indexed_mapped_type`, homomorphic array/tuple
 	//    mapped indexing, and intersection base objects), and concrete-key target `T["k"]` unwrap!
+	if sk == .Indexed_Access && is_deeply_nested_type(c, source, c.relater.source_stack[:], 10, _relater_source_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
+	if tk == .Indexed_Access && is_deeply_nested_type(c, target, c.relater.target_stack[:], 10, _relater_target_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
 	if sk == .Indexed_Access && tk == .Indexed_Access {
 		sia := ct.store_indexed_access(&c.store, source)
 		tia := ct.store_indexed_access(&c.store, target)
