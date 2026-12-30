@@ -369,7 +369,9 @@ test_w4_ts2589_active_check_site_span :: proc(t: ^testing.T) {
 		type TailInf<N extends unknown[] = []> = N["length"] extends 2000 ? N : TailInf<[...N, 0]>;
 	`)
 	defer check_memory_result_destroy(&res)
-	_w4a_expect_ok(t, &res, "setup_inf_aliases")
+	// With W4-1's branch tuple rest check active, `TimesArray` already emits TS2589
+	// automatically at the `TimesArray<T, MAX_SIZE, Iteration>` rest element during setup!
+	testing.expect_value(t, _w4a_count_code(&res, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT), 1)
 
 	c := res.checker
 	testing.expect(t, c != nil && c.pb != nil, "checker should be live")

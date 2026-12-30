@@ -471,7 +471,12 @@ test_w2_p1_mapped_short_circuit_type_error :: proc(t: ^testing.T) {
 		p_t := _w2_lookup_global_type(res.checker, "P")
 		r_t := _w2_lookup_global_type(res.checker, "R")
 		testing.expect_value(t, p_t, ct.TYPE_ERROR)
-		testing.expect_value(t, r_t, ct.TYPE_ERROR)
+		// Per tsgo spec (`errorType` has `TypeFlags.Any`), `Record<MissingKey, number>`
+		// materializes `{ [x: string]: number; [x: number]: number; [x: symbol]: number }`.
+		testing.expect_value(t, ct.store_kind(&res.checker.store, r_t), ct.Type_Kind.Object)
+		idx_v, idx_ok := get_index_value_of_type(res.checker, r_t, ct.TYPE_STRING)
+		testing.expect(t, idx_ok, "Record<MissingKey, number> has string index signature")
+		testing.expect_value(t, idx_v, ct.TYPE_NUMBER)
 	}
 }
 
