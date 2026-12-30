@@ -41,14 +41,14 @@ This document defines the working rules, architectural principles, quality stand
   - Cover unit, integration, conformance, and regression scenarios where appropriate.
 
 ## 6. Git & GitHub Workflow
-- Maintain a clean local Git repository synced with a **private** GitHub repository via `gh`.
+- Maintain a clean local Git repository synced with GitHub via `gh`.
 - Follow a clean **branching workflow** (feature/fix branches rather than committing everything directly to `main`).
 - Make clean, atomic commits in English and **push regularly** so progress is safely backed up and traceable.
 - Use **git worktrees** (or isolated agent workspaces) for complex or parallel agent workflows so work stays clean and easy to review/merge.
 - Keep local third-party reference code (`references/`) gitignored so the repository stays lean and clean.
 
 ## 7. Incoming Bug Reports (`mimir report`)
-- Consuming projects submit structured bug reports to the central inbox via `mimir report` (configured globally in `~/.config/mimir/report.toml`, typically GitHub Issues on `sadghsbaj/mimir`).
+- Consuming projects submit structured bug reports to the central private inbox via `mimir report` (configured globally in `~/.config/mimir/report.toml`, pointing to a dedicated **private** GitHub Issues repo such as `sadghsbaj/mimir-reports` — kept strictly separate from the main repo).
 - **Triage:** Run `mimir report inbox` (or `--json`) to list open/reopened reports across projects, then `mimir report show <id>` to inspect the repro, metadata, and project workaround.
 - **Fix:** Reproduce minimally, fix cleanly on a branch with a regression test, verify with `-vet`/tests, merge & push to `main`, and rebuild/install the binary (`./scripts/build.sh` embeds the git SHA for automatic freshness checks).
 - **Resolve (do NOT close manually):** Run `mimir report resolve <id> --commit <sha> --note "<fix summary + which workaround can be removed>"`. This leaves the issue open with `status:fixed` so the consuming project can confirm via `mimir report sync` + `mimir report verify <id> [--run-repro]` (or `reopen` if still failing).
