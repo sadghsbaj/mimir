@@ -299,33 +299,7 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 			strings.write_byte(&p.b, ']')
 		}
 	case .Conditional:
-		cond := paged_pool_get(&p.store.conditionals, int(h.payload_idx))
-		_print_type(p, cond.check_type, depth + 1)
-		if _printer_check_budget(p) {
-			return
-		}
-		strings.write_string(&p.b, " extends ")
-		_print_type(p, cond.extends_type, depth + 1)
-		if _printer_check_budget(p) {
-			return
-		}
-		strings.write_string(&p.b, " ? ")
-		t_branch := cond.resolved_true if cond.resolved_true != TYPE_NONE else cond.true_type
-		if t_branch != TYPE_NONE {
-			_print_type(p, t_branch, depth + 1)
-		} else {
-			strings.write_string(&p.b, "...")
-		}
-		if _printer_check_budget(p) {
-			return
-		}
-		strings.write_string(&p.b, " : ")
-		f_branch := cond.resolved_false if cond.resolved_false != TYPE_NONE else cond.false_type
-		if f_branch != TYPE_NONE {
-			_print_type(p, f_branch, depth + 1)
-		} else {
-			strings.write_string(&p.b, "...")
-		}
+		_print_conditional(p, paged_pool_get(&p.store.conditionals, int(h.payload_idx)), depth)
 	case .Mapped:
 		_print_mapped(p, paged_pool_get(&p.store.mapped_types, int(h.payload_idx)), depth)
 	case .Template_Literal:
@@ -988,6 +962,66 @@ _print_intersection :: proc(p: ^_Printer, inter: ^Intersection_Data, depth: int)
 		strings.write_string(&p.b, " & ... (+")
 		strings.write_int(&p.b, len(inter.types) - MAX_INTERSECTION_PRINT_MEMBERS)
 		strings.write_string(&p.b, " more)")
+	}
+}
+
+@(private = "file")
+_print_conditional :: proc(p: ^_Printer, cond: ^Conditional_Data, depth: int) {
+	saved_env := p.env
+	defer p.env = saved_env
+
+	// Push conditional's deferred mapper onto stack lexical env so uninstantiated
+	// check_type / extends_type / true_type / false_type display their mapped arguments
+	// (e.g. `Value` instead of raw template param `T`). Already-instantiated
+	// `resolved_true` / `resolved_false` are printed under `saved_env` to avoid double-mapping.
+	env_nodes: [16]_Mapper_Env = ---
+	env_count := 0
+	if cond.mapper != MAPPER_ID_NONE {
+		_push_mapper_env(p, cond.mapper, env_nodes[:], &env_count, 0)
+	}
+	mapped_env := p.env
+
+	_print_type(p, cond.check_type, depth + 1)
+	if _printer_check_budget(p) {
+		return
+	}
+	strings.write_string(&p.b, " extends ")
+
+	infer_shadow_env: _Mapper_Env
+	if len(cond.infer_params) > 0 && p.env != nil {
+		infer_shadow_env = _Mapper_Env{
+			shadow_params = cond.infer_params,
+			parent        = p.env,
+		}
+		p.env = &infer_shadow_env
+	}
+	_print_type(p, cond.extends_type, depth + 1)
+	if _printer_check_budget(p) {
+		return
+	}
+
+	strings.write_string(&p.b, " ? ")
+	if cond.resolved_true != TYPE_NONE {
+		p.env = saved_env
+		_print_type(p, cond.resolved_true, depth + 1)
+	} else if cond.true_type != TYPE_NONE {
+		_print_type(p, cond.true_type, depth + 1)
+	} else {
+		strings.write_string(&p.b, "...")
+	}
+	if _printer_check_budget(p) {
+		return
+	}
+
+	strings.write_string(&p.b, " : ")
+	if cond.resolved_false != TYPE_NONE {
+		p.env = saved_env
+		_print_type(p, cond.resolved_false, depth + 1)
+	} else if cond.false_type != TYPE_NONE {
+		p.env = mapped_env
+		_print_type(p, cond.false_type, depth + 1)
+	} else {
+		strings.write_string(&p.b, "...")
 	}
 }
 

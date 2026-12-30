@@ -1582,3 +1582,71 @@ test_printer_lazy_callable_unions_and_recursive_callables :: proc(t: ^testing.T)
 	_ = object_add_call_sig(&s, rec_fn, rec_sig)
 	check_str(t, &s, &it, rec_fn, "(x: (...) => ...) => (...) => ...")
 }
+
+@(test)
+test_printer_conditional_mapper_and_infer_shadowing :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
+
+	check_str :: proc(t: ^testing.T, s: ^Type_Store, it: ^str.Interner, id: Type_Id, expected: string, max_depth: int = 8) {
+		got := type_to_string(s, it, id, context.allocator, max_depth)
+		defer delete(got, context.allocator)
+		testing.expect_value(t, got, expected)
+	}
+
+	atom_T, _ := str.interner_intern_slice(&it, "T")
+	atom_U, _ := str.interner_intern_slice(&it, "U")
+	atom_Value, _ := str.interner_intern_slice(&it, "Value")
+
+	tp_T, _ := make_type_param(&s, binder.Symbol_Id(601), atom_T)
+	tp_U, _ := make_type_param(&s, binder.Symbol_Id(602), atom_U)
+	tp_Value, _ := make_type_param(&s, binder.Symbol_Id(603), atom_Value)
+
+	// 1. Deferred conditional with mapper `[T -> Value]` prints `Value` (not raw template param `T`).
+	no_infer_T, _ := make_substitution_type(&s, tp_T, TYPE_UNKNOWN, is_no_infer = true)
+	m_t_val, _ := make_simple_mapper(&s, tp_T, tp_Value)
+	cond_mapped, _ := make_conditional_type(&s, Conditional_Data{
+		check_type   = no_infer_T,
+		extends_type = TYPE_STRING,
+		true_type    = tp_T,
+		false_type   = TYPE_NEVER,
+		mapper       = m_t_val,
+	})
+	check_str(t, &s, &it, cond_mapped, "NoInfer<Value> extends string ? Value : never")
+
+	// 2. `infer_params` (`U`) are shadowed in extends_type & uncached true_type even when mapped externally,
+	//    while false_type still sees the outer mapper (`U -> number`).
+	m_u_num, _ := make_simple_mapper(&s, tp_U, TYPE_NUMBER)
+	m_both, _ := combine_mappers(&s, m_t_val, m_u_num)
+	inf := [1]Type_Id{tp_U}
+	cond_infer, _ := make_conditional_type(&s, Conditional_Data{
+		infer_params = inf[:],
+		check_type   = tp_T,
+		extends_type = tp_U,
+		true_type    = tp_U,
+		false_type   = tp_U,
+		mapper       = m_both,
+	})
+	check_str(t, &s, &it, cond_infer, "Value extends U ? U : number")
+
+	// 3. Already-instantiated `resolved_true` / `resolved_false` must NOT be double-mapped by `cond.mapper`.
+	m_t_str, _ := make_simple_mapper(&s, tp_T, TYPE_STRING)
+	cond_resolved, _ := make_conditional_type(&s, Conditional_Data{
+		check_type     = tp_T,
+		extends_type   = TYPE_UNKNOWN,
+		resolved_true  = tp_T,
+		resolved_false = TYPE_BOOLEAN,
+		mapper         = m_t_str,
+	})
+	check_str(t, &s, &it, cond_resolved, "string extends unknown ? T : boolean")
+}
