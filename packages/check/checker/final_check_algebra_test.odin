@@ -898,8 +898,9 @@ test_r3a_conditional_base_constraint_and_intrinsic_check :: proc(t: ^testing.T) 
 			"type DB1 = { users: { id: number } };\n" +
 			"const row: Shadow<DB1, 'u', { name: string }>['u'] = { name: 'ok' };\n" +
 			"type NumKeys<O> = { [K in keyof O]: K extends `${infer N extends number}` ? N : never }[keyof O];\n" +
-			"const nk: NumKeys<{ 0: string; 1: number; a: boolean }> = 0;\n" +
-			"void row; void nk;\n",
+			"const nk: NumKeys<{ '0': string; '1': number; a: boolean }> = 0;\n" +
+			"const litKey: keyof { 0: string; 1: number; a: boolean } = 0;\n" +
+			"void row; void nk; void litKey;\n",
 		)
 		defer check_memory_result_destroy(&res)
 		_fc3_expect_ok(t, &res, "r3a_intrinsic_check_and_inferred_num_keys_ok")

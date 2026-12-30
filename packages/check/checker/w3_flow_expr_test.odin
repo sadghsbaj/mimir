@@ -421,7 +421,7 @@ test_w3_p1_contextual_tuple_noinfer_and_indexed_access :: proc(t: ^testing.T) {
 // =============================================================================
 
 @(test)
-test_w3_p3_numeric_key_prop_flag :: proc(t: ^testing.T) {
+test_w3_p3_numeric_key_expr_literal_prop_flag :: proc(t: ^testing.T) {
 	src := `
 		const k = 2;
 		export const obj = {

@@ -285,15 +285,17 @@ test_w3_conditional_constraint_soundness_and_infer_implied :: proc(t: ^testing.T
 		_w3_expect_ok(t, &res, "distributive_union_and_any_elision_positive")
 	}
 	{
+		// Per TypeScript/tsgo spec, default conditional constraint is `trueBranch | falseBranch`,
+		// so `T extends string ? number : any` has constraint `number | any` == `any` (assignable to `string`).
 		res := _w3_check(`
 			type ElideFalse<T> = T extends string ? number : any;
 			function g<T>(x: ElideFalse<T>): string {
-				return x; // constraint is number (any elided), not assignable to string!
+				return x;
 			}
 			void g;
 		`)
 		defer check_memory_result_destroy(&res)
-		testing.expect(t, _w3_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE) >= 1, "any-branch elision exposes non-any branch constraint")
+		_w3_expect_ok(t, &res, "any_branch_preserves_any_default_constraint")
 	}
 
 	// `infer` in intersection (`infer Underlying & TagBox`) must NOT unsoundly bind `Underlying = base_check`,

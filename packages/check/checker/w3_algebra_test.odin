@@ -380,8 +380,9 @@ test_w3_p3b_concrete_missing_indexed_access_recovery :: proc(t: ^testing.T) {
 		void g;
 	`)
 	defer check_memory_result_destroy(&res)
-	// No cascading T3137 (`property_not_exist`), `used_before_assigned`, or T3132 (`arg_not_assignable`)!
-	testing.expect_value(t, _w3a_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 0)
+	// Exactly 1 T3137 (`property_not_exist`) on `["__NONEXISTENT__"]`, with ZERO cascades
+	// (`ext.connect()`, `used_before_assigned`, or T3132 `arg_not_assignable`)!
+	testing.expect_value(t, _w3a_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
 	testing.expect_value(t, _w3a_count_code(&res, diag.DIAG_T_ARG_NOT_ASSIGNABLE), 0)
 	for d in res.diags.items {
 		testing.expectf(t, d.tag != "used_before_assigned", "unexpected used_before_assigned cascade")
