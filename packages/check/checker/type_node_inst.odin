@@ -4,6 +4,7 @@ package checker
 
 import "core:mem"
 import "mimir:ast"
+import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
@@ -827,7 +828,8 @@ instantiate_type :: proc(
 		if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
 			c.instantiation_limit_hits += 1
 			if !(c.relater.call_depth > 0 && !c.relater.report_errors) {
-				_emit_complexity_limit_once(c, {}, "instantiation_depth_limit")
+				err_span := c.active_check_site_span if (c.active_check_site_file == c.cur_file && c.active_check_site_span != sp.SPAN_EMPTY) else sp.SPAN_EMPTY
+				_emit_complexity_limit_once(c, err_span, "instantiation_depth_limit")
 			}
 			return ct.TYPE_ERROR
 		}
@@ -2124,6 +2126,15 @@ _flatten_boundary_mapper :: proc(
 	cache_origin: ct.Type_Id = ct.TYPE_NONE,
 	need_unchanged_args: bool = false,
 ) -> (arg_list: ct.Type_List_Id, flat_mapper: ct.Mapper_Id, cached_res: ct.Type_Id, changed: bool, can_use_canonical: bool, ok: bool) {
+	// Guard against nested eager boundary-flattening cascades (e.g. 14^k instantiation explosion
+	// on deeply parameterized state machines): bail cleanly so callers fall back to O(1) lazy
+	// `ct.combine_mappers`.
+	if c.flatten_mapper_depth >= 3 || c.instantiation_depth >= 12 {
+		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
+	}
+	c.flatten_mapper_depth += 1
+	defer c.flatten_mapper_depth -= 1
+
 	outer_list, outer_ok := _get_cached_referenced_outer_params(c, decl)
 	if !outer_ok {
 		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
@@ -2244,7 +2255,11 @@ _flatten_boundary_mapper :: proc(
 			if inner_mapper != ct.MAPPER_ID_NONE {
 				if t1, bound := _apply_mapper_lookup(c, p, inner_mapper, 0); bound {
 					prev_t = t1
-					mapped_t = instantiate_type(c, t1, outer_mapper)
+					if _mapper_affects_type(c, t1, outer_mapper) {
+						mapped_t = instantiate_type(c, t1, outer_mapper)
+					} else {
+						mapped_t = t1
+					}
 				} else {
 					mapped_t = _apply_mapper_to_type_param(c, p, outer_mapper)
 				}
@@ -2450,8 +2465,14 @@ _remap_mapper_targets :: proc(
 	outer_mapper: ct.Mapper_Id,
 	depth: int = 0,
 ) -> (ct.Mapper_Id, bool, bool) {
-	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 {
+	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 || c.flatten_mapper_depth >= 3 || c.instantiation_depth >= 12 {
 		return inner_mapper, false, false
+	}
+	if depth == 0 {
+		c.flatten_mapper_depth += 1
+	}
+	defer if depth == 0 {
+		c.flatten_mapper_depth -= 1
 	}
 	m_ptr := ct.store_mapper(&c.store, inner_mapper)
 	if m_ptr == nil {
@@ -2464,6 +2485,9 @@ _remap_mapper_targets :: proc(
 	case .Simple:
 		src := ct.Type_Id(m.a)
 		tgt := ct.Type_Id(m.b)
+		if !_mapper_affects_type(c, tgt, outer_mapper) {
+			return inner_mapper, false, true
+		}
 		nt := instantiate_type(c, tgt, outer_mapper)
 		if nt == tgt {
 			return inner_mapper, false, true
@@ -2493,6 +2517,9 @@ _remap_mapper_targets :: proc(
 		}
 		changed := false
 		for &t in tgts {
+			if !_mapper_affects_type(c, t, outer_mapper) {
+				continue
+			}
 			nt := instantiate_type(c, t, outer_mapper)
 			if nt != t {
 				t = nt
@@ -3560,7 +3587,11 @@ instantiate_signature :: proc(
 					return cached
 				}
 			}
+		} else if s.mapper != ct.MAPPER_ID_NONE {
+			stored_mapper, _ = ct.combine_mappers(&c.store, s.mapper, mapper_id)
 		}
+	} else if s.mapper != ct.MAPPER_ID_NONE {
+		stored_mapper, _ = ct.combine_mappers(&c.store, s.mapper, mapper_id)
 	}
 
 	// When keeping generic type parameters (`!erase_type_params`), check if any type parameter's

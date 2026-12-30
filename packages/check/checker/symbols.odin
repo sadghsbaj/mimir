@@ -491,7 +491,14 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 				return fn_t
 			}
 			is_const := d.kind == .Const || d.kind == .Using || d.kind == .Await_Using
+			// Suppress diagnostics during speculative initializer inference here so
+			// `_check_variable_declaration` remains the single authoritative diagnostic pass
+			// (prevents duplicate diagnostics on self-referencing initializers like
+			// `const promise = new Promise(resolve => { ... return promise; })`).
+			save_init_diags := c.diags
+			c.diags = nil
 			init_t := check_expr(c, decl_ref.file, d.init)
+			c.diags = save_init_diags
 			if is_const {
 				return _strip_fresh_objects_only(c, init_t)
 			}

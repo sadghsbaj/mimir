@@ -3533,9 +3533,58 @@ _comment_body_is_ts_suppression :: proc "contextless" (body: string) -> bool {
 
 @(private = "file")
 _filter_ts_ignore_program_diags :: proc(p: ^Program) {
-	if p == nil || len(p.diags.items) == 0 {
+	if p == nil || len(p.diags.items) == 0 || len(p.files) == 0 {
 		return
 	}
+	max_sid: u32 = 0
+	for &meta in p.files {
+		if meta.sf != nil && u32(meta.sf.id) > max_sid {
+			max_sid = u32(meta.sf.id)
+		}
+	}
+	if max_sid == 0 {
+		return
+	}
+
+	// Build O(1) `source_id -> file_idx + 1` lookup (0 = absent, -1 = known no suppression directive)
+	// so filtering is O(F + D) instead of O(D * F) on large programs.
+	sid_slice: []i32
+	sid_map: map[sp.Source_Id]i32
+	use_slice := max_sid <= 1_048_576
+	if use_slice {
+		if s, s_err := make([]i32, int(max_sid) + 1, p.allocator); s_err == .None {
+			sid_slice = s
+			for &meta, i in p.files {
+				if meta.sf != nil {
+					sid_u := u32(meta.sf.id)
+					if sid_slice[sid_u] == 0 {
+						sid_slice[sid_u] = i32(i) + 1
+					}
+				}
+			}
+		} else {
+			use_slice = false
+		}
+	}
+	defer if sid_slice != nil {
+		delete(sid_slice, p.allocator)
+	}
+	if !use_slice {
+		if m, m_err := make(map[sp.Source_Id]i32, len(p.files), p.allocator); m_err == .None {
+			sid_map = m
+			for &meta, i in p.files {
+				if meta.sf != nil {
+					if _, exists := sid_map[meta.sf.id]; !exists {
+						sid_map[meta.sf.id] = i32(i) + 1
+					}
+				}
+			}
+		}
+	}
+	defer if sid_map != nil {
+		delete(sid_map)
+	}
+
 	suppressed_list: [dynamic]Suppressed_Program_Diag
 	suppressed_init := false
 	defer if suppressed_init {
@@ -3546,96 +3595,114 @@ _filter_ts_ignore_program_diags :: proc(p: ^Program) {
 	for d in p.diags.items {
 		suppressed := false
 		if d.source_id != sp.SOURCE_ID_NONE {
-			for &meta in p.files {
-				if meta.sf != nil && meta.sf.id == d.source_id {
-					text := meta.sf.text
-					if _text_has_ts_suppression_directive(text) {
-						base_off := meta.sf.desc.base_offset
-						local_off := int(d.span.start - base_off) if d.span.start >= base_off else 0
-						if local_off > len(text) {
-							local_off = len(text)
+			file_idx := -1
+			if sid_slice != nil {
+				sid_u := u32(d.source_id)
+				if sid_u <= max_sid {
+					entry := sid_slice[sid_u]
+					if entry > 0 {
+						file_idx = int(entry - 1)
+					}
+				}
+			} else if sid_map != nil {
+				if entry, ok := sid_map[d.source_id]; ok && entry > 0 {
+					file_idx = int(entry - 1)
+				}
+			}
+			if file_idx >= 0 {
+				meta := &p.files[file_idx]
+				text := meta.sf.text
+				if !_text_has_ts_suppression_directive(text) {
+					if sid_slice != nil {
+						sid_slice[u32(d.source_id)] = -1
+					} else if sid_map != nil {
+						sid_map[d.source_id] = -1
+					}
+				} else {
+					base_off := meta.sf.desc.base_offset
+					local_off := int(d.span.start - base_off) if d.span.start >= base_off else 0
+					if local_off > len(text) {
+						local_off = len(text)
+					}
+					// Find start of diagnostic line.
+					cur_start := local_off
+					for cur_start > 0 && text[cur_start - 1] != '\n' {
+						cur_start -= 1
+					}
+					// Walk backwards over preceding blank/comment lines for `// @ts-ignore`,
+					// `// @ts-expect-error`, or `/* @ts-ignore / @ts-expect-error */`.
+					scan := cur_start
+					for scan > 0 {
+						prev_end := scan - 1 // '\n'
+						if prev_end > 0 && text[prev_end - 1] == '\r' {
+							prev_end -= 1
 						}
-						// Find start of diagnostic line.
-						cur_start := local_off
-						for cur_start > 0 && text[cur_start - 1] != '\n' {
-							cur_start -= 1
+						prev_start := prev_end
+						for prev_start > 0 && text[prev_start - 1] != '\n' {
+							prev_start -= 1
 						}
-						// Walk backwards over preceding blank/comment lines for `// @ts-ignore`,
-						// `// @ts-expect-error`, or `/* @ts-ignore / @ts-expect-error */`.
-						scan := cur_start
-						for scan > 0 {
-							prev_end := scan - 1 // '\n'
-							if prev_end > 0 && text[prev_end - 1] == '\r' {
-								prev_end -= 1
+						line := strings.trim_space(text[prev_start:prev_end])
+						if len(line) == 0 {
+							scan = prev_start
+							continue
+						}
+						if strings.has_prefix(line, "//") {
+							body_start := 2
+							for body_start < len(line) && line[body_start] == '/' {
+								body_start += 1
 							}
-							prev_start := prev_end
-							for prev_start > 0 && text[prev_start - 1] != '\n' {
-								prev_start -= 1
-							}
-							line := strings.trim_space(text[prev_start:prev_end])
-							if len(line) == 0 {
-								scan = prev_start
-								continue
-							}
-							if strings.has_prefix(line, "//") {
-								body_start := 2
-								for body_start < len(line) && line[body_start] == '/' {
-									body_start += 1
-								}
-								if _comment_body_is_ts_suppression(line[body_start:]) {
-									suppressed = true
-									break
-								}
-								scan = prev_start
-								continue
-							}
-							if strings.has_suffix(line, "*/") {
-								inner := line[:len(line) - 2]
-								is_single_line_block := strings.has_prefix(inner, "/*")
-								if is_single_line_block {
-									inner = inner[2:]
-								}
-								k := 0
-								for k < len(inner) && (inner[k] == ' ' || inner[k] == '\t' || inner[k] == '*') {
-									k += 1
-								}
-								if _comment_body_is_ts_suppression(inner[k:]) {
-									suppressed = true
-									break
-								}
-								if is_single_line_block {
-									scan = prev_start
-									continue
-								}
-								// Multi-line block comment without directive on its closing line:
-								// skip up to its opening `/*` line if standalone.
-								scan = prev_start
-								found_open := false
-								for scan > 0 {
-									be := scan - 1
-									if be > 0 && text[be - 1] == '\r' {
-										be -= 1
-									}
-									bs := be
-									for bs > 0 && text[bs - 1] != '\n' {
-										bs -= 1
-									}
-									bline := strings.trim_space(text[bs:be])
-									scan = bs
-									if strings.has_prefix(bline, "/*") {
-										found_open = true
-										break
-									}
-								}
-								if found_open {
-									continue
-								}
+							if _comment_body_is_ts_suppression(line[body_start:]) {
+								suppressed = true
 								break
+							}
+							scan = prev_start
+							continue
+						}
+						if strings.has_suffix(line, "*/") {
+							inner := line[:len(line) - 2]
+							is_single_line_block := strings.has_prefix(inner, "/*")
+							if is_single_line_block {
+								inner = inner[2:]
+							}
+							k := 0
+							for k < len(inner) && (inner[k] == ' ' || inner[k] == '\t' || inner[k] == '*') {
+								k += 1
+							}
+							if _comment_body_is_ts_suppression(inner[k:]) {
+								suppressed = true
+								break
+							}
+							if is_single_line_block {
+								scan = prev_start
+								continue
+							}
+							// Multi-line block comment without directive on its closing line:
+							// skip up to its opening `/*` line if standalone.
+							scan = prev_start
+							found_open := false
+							for scan > 0 {
+								be := scan - 1
+								if be > 0 && text[be - 1] == '\r' {
+									be -= 1
+								}
+								bs := be
+								for bs > 0 && text[bs - 1] != '\n' {
+									bs -= 1
+								}
+								bline := strings.trim_space(text[bs:be])
+								scan = bs
+								if strings.has_prefix(bline, "/*") {
+									found_open = true
+									break
+								}
+							}
+							if found_open {
+								continue
 							}
 							break
 						}
+						break
 					}
-					break
 				}
 			}
 		}

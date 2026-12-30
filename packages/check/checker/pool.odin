@@ -19,14 +19,17 @@ MIN_WORKER_MEMORY_BUDGET :: uint(128 * mem.Megabyte)
 MAX_WORKER_MEMORY_BUDGET :: uint(512 * mem.Megabyte)
 DEFAULT_WORKER_MEMORY_BUDGET :: MAX_WORKER_MEMORY_BUDGET
 
-// Gate-safe auto-scaling thresholds (Red-Team P1-2 + Wave-3 Perf-5):
+// Gate-safe auto-scaling thresholds (Red-Team P1-2 + Wave-3 Perf-5 + Wave-4):
 // - Flat projects below `AUTO_SCALE_MIN_FILES` (e.g. `modern_200`) stay capped at <= 4 workers
 //   to avoid extra per-worker arena/prelude overhead and RSS growth.
 // - Medium-generic repos (`>= 12` generic/type-algebra files AND `>= 10%` density, e.g. `tanstack-table`,
 //   `zod`, `hono`) scale up to `min(physical_cores, max(4, file_count / 20))` workers.
-// - Large (`>= 256` files) or generic-dense / extreme-weight repos scale cleanly up to physical cores
-//   (capped at `AUTO_SCALE_MAX_WORKERS`), avoiding SMT oversubscription on 6-core/12-thread CPUs.
+// - Repos with `256 <= file_count < 512` (or generic-dense / extreme-weight `< 512`) scale up to
+//   physical cores (capped at `AUTO_SCALE_MAX_WORKERS`), keeping lean RSS and avoiding SMT contention.
+// - Very large repos (`file_count >= AUTO_SCALE_LARGE_FLAT_FILES`, e.g. `date-fns`) allow scaling up
+//   to `min(logical_cores, AUTO_SCALE_MAX_WORKERS)` to saturate SMT throughput across many files.
 AUTO_SCALE_MIN_FILES :: 256
+AUTO_SCALE_LARGE_FLAT_FILES :: 512
 AUTO_SCALE_MAX_WORKERS :: 8
 AUTO_SCALE_HEAVY_GENERIC_FILES :: 12
 AUTO_SCALE_EXTREME_WEIGHT :: 600_000.0
@@ -169,12 +172,15 @@ partition_cursor_steal_back :: proc "contextless" (
 
 // Compute auto-scaled worker count for `check_program_parallel`, avoiding multi-worker
 // thread/arena cold thrash on tiny and small repos while keeping 4..8 workers for larger repos.
+// For `file_count >= AUTO_SCALE_LARGE_FLAT_FILES` (512), `logical_cores` (if > 0) allows scaling
+// up to `min(logical_cores, AUTO_SCALE_MAX_WORKERS)` while `< 512` stays capped at physical `cores`.
 @(require_results)
 pool_auto_worker_count :: proc "contextless" (
 	cores: int,
 	file_count: int,
 	total_weight: f64 = 0.0,
 	generic_heavy_files: int = 0,
+	logical_cores: int = 0,
 ) -> int {
 	if file_count <= 12 || total_weight < 15_000.0 {
 		return 1
@@ -183,7 +189,11 @@ pool_auto_worker_count :: proc "contextless" (
 	if file_count <= 32 || total_weight < 60_000.0 {
 		return clamp(min(c, 2), 1, MAX_CHECK_WORKERS)
 	}
-	return default_worker_count(cores, file_count, total_weight, generic_heavy_files)
+	effective_cores := c
+	if file_count >= AUTO_SCALE_LARGE_FLAT_FILES && logical_cores > 0 {
+		effective_cores = max(effective_cores, min(logical_cores, AUTO_SCALE_MAX_WORKERS))
+	}
+	return default_worker_count(effective_cores, file_count, total_weight, generic_heavy_files)
 }
 
 // Compute auto-scaled worker count from host cores, checkable file count,
@@ -1158,6 +1168,7 @@ _resolve_check_worker_count :: proc(prog: ^program.Program, check_files: []binde
 	}
 
 	cores := _detect_physical_core_count()
+	logical := os.get_processor_core_count()
 	total_weight: f64 = 0.0
 	generic_heavy := 0
 	for fid in check_files {
@@ -1167,7 +1178,7 @@ _resolve_check_worker_count :: proc(prog: ^program.Program, check_files: []binde
 			generic_heavy += 1
 		}
 	}
-	return pool_auto_worker_count(cores, file_count, total_weight, generic_heavy)
+	return pool_auto_worker_count(cores, file_count, total_weight, generic_heavy, logical)
 }
 
 // Compute thief weight cap: `min(2x global_mean, 3x lower_median)`.

@@ -19,6 +19,9 @@ _is_concrete_resolved_for_ia_check :: proc(c: ^Checker, tid: ct.Type_Id, depth: 
 	if depth >= 4 || tid == ct.TYPE_NONE || tid == ct.TYPE_ANY || tid == ct.TYPE_ERROR || tid == ct.TYPE_NEVER {
 		return false
 	}
+	if _, is_pending := _find_pending_deferred_entry(c, tid); is_pending {
+		return false
+	}
 	if could_contain_type_variables(c, tid) {
 		return false
 	}
@@ -37,6 +40,9 @@ _is_concrete_resolved_for_ia_check :: proc(c: ^Checker, tid: ct.Type_Id, depth: 
 			return false
 		}
 		if obj := ct.store_object(&c.store, tid); obj != nil && obj.target != ct.TYPE_NONE {
+			if _, tgt_pending := _find_pending_deferred_entry(c, obj.target); tgt_pending {
+				return false
+			}
 			if _has_pending_heritage_dst(c, obj.target) {
 				return false
 			}
@@ -59,6 +65,9 @@ _is_concrete_resolved_for_ia_check :: proc(c: ^Checker, tid: ct.Type_Id, depth: 
 			return false
 		}
 		for m in m_copy {
+			if _, m_pending := _find_pending_deferred_entry(c, m); m_pending {
+				return false
+			}
 			mk := ct.store_kind(&c.store, m)
 			if mk == .Object || mk == .Intersection {
 				if !_is_concrete_resolved_for_ia_check(c, m, depth + 1) {
@@ -231,7 +240,7 @@ _validate_indexed_access_type :: proc(
 			idx_key_t = ct.TYPE_ES_SYMBOL
 			key_display = type_string(c, idx_t)
 		}
-		if prop_atom != str.ATOM_NONE && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 &&
+		if prop_atom != str.ATOM_NONE && c.unpopulated_inst_shells == 0 &&
 			_is_concrete_resolved_for_ia_check(c, obj_t) {
 			if _, has_prop := get_property_of_type(c, obj_t, prop_atom); has_prop {
 				return true
@@ -2318,6 +2327,42 @@ _check_branch_type_node :: proc(
 }
 
 @(private = "file")
+_keep_only_complexity_diags_since :: proc(b: ^diag.Diag_Bag, mark: int, fallback_span: sp.Span) {
+	if b == nil || mark < 0 || mark >= len(b.items) {
+		return
+	}
+	w := mark
+	for i in mark ..< len(b.items) {
+		d := b.items[i]
+		if d.code == diag.DIAG_T_TYPE_COMPLEXITY_LIMIT {
+			if d.span == sp.SPAN_EMPTY && fallback_span != sp.SPAN_EMPTY {
+				d.span = fallback_span
+			}
+			b.items[w] = d
+			w += 1
+			continue
+		}
+		#partial switch d.severity {
+		case .Error:
+			if b.error_count > 0 {
+				b.error_count -= 1
+			}
+		case .Warning:
+			if b.warning_count > 0 {
+				b.warning_count -= 1
+			}
+		}
+		if b.owns_cloned_strings {
+			diag.diag_destroy_cloned(&b.items[i], b.allocator)
+		}
+	}
+	resize(&b.items, w)
+	if !b.unlimited && b.max_diagnostics > 0 && u32(w) < b.max_diagnostics {
+		b.truncated = false
+	}
+}
+
+@(private = "file")
 _check_branch_tuple_elem :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -2342,6 +2387,24 @@ _check_branch_tuple_elem :: proc(
 		if v != nil {
 			if in_branch {
 				_check_branch_type_node(c, file_id, v.type_annotation, depth + 1)
+				if v.type_annotation != nil && !c.oom && !c.file_aborted && !c.store.budget_exceeded && c.diags != nil {
+					if _, is_infer := v.type_annotation.(^ast.Ts_Infer_Type); !is_infer {
+						site_span := ast.ts_type_span(v.type_annotation)
+						saved_site_file := c.active_check_site_file
+						saved_site_span := c.active_check_site_span
+						c.active_check_site_file = file_id
+						c.active_check_site_span = site_span
+						defer {
+							c.active_check_site_file = saved_site_file
+							c.active_check_site_span = saved_site_span
+						}
+						mark := len(c.diags.items)
+						_ = get_type_from_type_node(c, file_id, v.type_annotation)
+						if len(c.diags.items) > mark {
+							_keep_only_complexity_diags_since(c.diags, mark, site_span if c.cur_file == file_id else sp.SPAN_EMPTY)
+						}
+					}
+				}
 			} else {
 				_check_deferred_conditional_branches(c, file_id, v.type_annotation, depth + 1)
 			}
