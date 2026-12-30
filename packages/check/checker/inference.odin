@@ -2207,9 +2207,12 @@ infer_call_type_arguments :: proc(
 			} else if def_inst != ct.TYPE_NONE && len(info.contra_candidates) == 0 {
 				reg_def := ct.get_regular_type(&c.store, def_inst)
 				def_ok := con_inst == ct.TYPE_NONE || is_type_assignable_to(c, reg_def, con_inst)
+				// Use strict `.Subtype` (not `.Assignable`) for `reg_def <: reg_res` so target
+				// deferred indexed accesses (e.g. `I['out']`) are NOT unwrapped to their base
+				// constraint (`{} | undefined`) and clobbered by a default `{}`!
 				if def_ok &&
 					(def_inst != ct.TYPE_NEVER || resolved == ct.TYPE_UNKNOWN) &&
-					is_type_assignable_to(c, reg_def, reg_res) &&
+					is_type_subtype_of(c, reg_def, reg_res) &&
 					!is_type_assignable_to(c, reg_res, reg_def) {
 					resolved = def_inst
 				}

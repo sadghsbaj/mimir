@@ -573,6 +573,68 @@ _extract_contextual_call_sig :: proc(
 	return _pick_contextual_call_sig_from_type(c, contextual, req_params)
 }
 
+@(private = "file", require_results)
+_slice_contextual_rest_type :: proc(
+	c: ^Checker,
+	rest_t: ct.Type_Id,
+	skip: int,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if depth >= 4 || rest_t == ct.TYPE_NONE {
+		return ct.TYPE_NONE
+	}
+	if el, is_ro, is_arr := get_array_element_type(c, rest_t); is_arr {
+		return make_array_type(c, el, is_ro)
+	}
+	rk := ct.store_kind(&c.store, rest_t)
+	if rk == .Tuple {
+		if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
+			if skip < len(tup.elem_types) {
+				return eval_tuple_type(c, tup.elem_types[skip:], tup.elem_flags[skip:], nil, tup.is_readonly)
+			}
+			if len(tup.elem_types) > 0 && (.Rest in tup.elem_flags[len(tup.elem_types) - 1]) {
+				return make_array_type(c, tup.elem_types[len(tup.elem_types) - 1], tup.is_readonly)
+			}
+			return eval_tuple_type(c, nil, nil, nil, tup.is_readonly)
+		}
+		return ct.TYPE_NONE
+	}
+	if rk == .Union {
+		if u := ct.store_union(&c.store, rest_t); u != nil && len(u.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			res_stack: [8]ct.Type_Id = ---
+			results, r_heap := _stack_or_heap_alloc(ct.Type_Id, res_stack[:], len(members), c.heap_alloc)
+			defer if r_heap {
+				delete(results, c.heap_alloc)
+			}
+			if len(results) == len(members) {
+				all_ok := true
+				for m, i in members {
+					sliced := _slice_contextual_rest_type(c, m, skip, depth + 1)
+					if sliced == ct.TYPE_NONE {
+						all_ok = false
+						break
+					}
+					results[i] = sliced
+				}
+				if all_ok {
+					res_u, _ := ct.make_union(&c.store, results)
+					return res_u
+				}
+			}
+		}
+		return ct.TYPE_NONE
+	}
+	if eff_rest := get_base_constraint_type(c, rest_t); eff_rest != ct.TYPE_NONE && eff_rest != rest_t && eff_rest != ct.TYPE_UNKNOWN {
+		return _slice_contextual_rest_type(c, eff_rest, skip, depth + 1)
+	}
+	return ct.TYPE_NONE
+}
+
 // Extract the contextual type for an unannotated rest parameter starting at position `start_idx`
 // (e.g. `check(...chks)` under `check(...checks: Check[]): this`, or `(...args) => ...` under `(a: string, b: number) => void`).
 @(private = "file", require_results)
@@ -592,22 +654,7 @@ _extract_contextual_rest_param_type :: proc(
 			return rest_t
 		}
 		if start_idx > rest_idx {
-			if el, is_ro, is_arr := get_array_element_type(c, rest_t); is_arr {
-				return make_array_type(c, el, is_ro)
-			}
-			if ct.store_kind(&c.store, rest_t) == .Tuple {
-				if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
-					skip := start_idx - rest_idx
-					if skip < len(tup.elem_types) {
-						return eval_tuple_type(c, tup.elem_types[skip:], tup.elem_flags[skip:], nil, tup.is_readonly)
-					}
-					if len(tup.elem_types) > 0 && (.Rest in tup.elem_flags[len(tup.elem_types) - 1]) {
-						return make_array_type(c, tup.elem_types[len(tup.elem_types) - 1], tup.is_readonly)
-					}
-					return eval_tuple_type(c, nil, nil, nil, tup.is_readonly)
-				}
-			}
-			return ct.TYPE_NONE
+			return _slice_contextual_rest_type(c, rest_t, start_idx - rest_idx)
 		}
 	}
 	if start_idx >= n {
@@ -868,7 +915,7 @@ _build_and_check_fn_like :: proc(
 			expected_body := unwrap_awaited_type(c, explicit_ret) if is_async else explicit_ret
 			check_t := unwrap_awaited_type(c, expr_t) if is_async else expr_t
 			if expected_body != ct.TYPE_VOID {
-				_ = check_type_assignable_to(c, check_t, expected_body, file_id, ast.expr_span(body_expr))
+				_ = _check_assignable_with_obj_elaboration(c, file_id, body_expr, check_t, expected_body, ast.expr_span(body_expr), unwrap_awaited = is_async)
 			}
 			actual_ret = explicit_ret
 		} else {
@@ -1083,6 +1130,8 @@ _check_assignable_with_obj_elaboration :: proc(
 	source, target: ct.Type_Id,
 	fallback_span: sp.Span,
 	diag_code: diag.Diag_Code = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
+	unwrap_awaited: bool = false,
+	depth: int = 0,
 ) -> bool {
 	if c == nil {
 		return true
@@ -1091,33 +1140,63 @@ _check_assignable_with_obj_elaboration :: proc(
 		return true
 	}
 	m := c.relater.mismatch
-	if !m.excess_prop && !m.missing_prop && !m.weak_type && expr != nil {
-		if obj_e, is_obj := ast.expr_without_parens(expr).(^ast.Object_Expr); is_obj && obj_e != nil {
-			emitted_any := false
-			for prop in obj_e.properties {
-				pk, is_pk := prop.(^ast.Object_Property)
-				if !is_pk || pk == nil {
-					continue
-				}
-				key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
-				if !key_ok {
-					continue
-				}
-				sp_info, has_sp := get_property_of_type(c, source, key_atom)
-				if !has_sp {
-					continue
-				}
-				tp_t := _get_target_elaboration_prop_type(c, target, key_atom)
-				if tp_t == ct.TYPE_NONE {
-					continue
-				}
-				if !is_type_assignable_to(c, sp_info.type_id, tp_t) {
-					_ = check_type_assignable_to(c, sp_info.type_id, tp_t, file_id, pk.span, diag_code)
-					emitted_any = true
-				}
+	if expr != nil && depth < 16 {
+		unwrapped := ast.expr_without_parens(expr)
+		if cond_e, is_cond := unwrapped.(^ast.Conditional_Expr); is_cond && cond_e != nil {
+			c_t := _get_cached_node_type(c, file_id, ast.expr_id(cond_e.consequent))
+			if c_t == ct.TYPE_NONE && cond_e.consequent != nil {
+				c_t = _get_cached_node_type(c, file_id, ast.expr_id(ast.expr_without_parens(cond_e.consequent)))
 			}
-			if emitted_any {
+			a_t := _get_cached_node_type(c, file_id, ast.expr_id(cond_e.alternate))
+			if a_t == ct.TYPE_NONE && cond_e.alternate != nil {
+				a_t = _get_cached_node_type(c, file_id, ast.expr_id(ast.expr_without_parens(cond_e.alternate)))
+			}
+			if c_t != ct.TYPE_NONE && unwrap_awaited {
+				c_t = unwrap_awaited_type(c, c_t)
+			}
+			if a_t != ct.TYPE_NONE && unwrap_awaited {
+				a_t = unwrap_awaited_type(c, a_t)
+			}
+			c_fails := c_t != ct.TYPE_NONE && _relate_entry(c, c_t, target, .Assignable, true) == .False
+			a_fails := a_t != ct.TYPE_NONE && _relate_entry(c, a_t, target, .Assignable, true) == .False
+			if c_fails || a_fails {
+				if c_fails {
+					_ = _check_assignable_with_obj_elaboration(c, file_id, cond_e.consequent, c_t, target, ast.expr_span(cond_e.consequent), diag_code, unwrap_awaited, depth + 1)
+				}
+				if a_fails {
+					_ = _check_assignable_with_obj_elaboration(c, file_id, cond_e.alternate, a_t, target, ast.expr_span(cond_e.alternate), diag_code, unwrap_awaited, depth + 1)
+				}
 				return false
+			}
+		}
+		if !m.excess_prop && !m.missing_prop && !m.weak_type {
+			if obj_e, is_obj := unwrapped.(^ast.Object_Expr); is_obj && obj_e != nil {
+				emitted_any := false
+				for prop in obj_e.properties {
+					pk, is_pk := prop.(^ast.Object_Property)
+					if !is_pk || pk == nil {
+						continue
+					}
+					key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
+					if !key_ok {
+						continue
+					}
+					sp_info, has_sp := get_property_of_type(c, source, key_atom)
+					if !has_sp {
+						continue
+					}
+					tp_t := _get_target_elaboration_prop_type(c, target, key_atom)
+					if tp_t == ct.TYPE_NONE {
+						continue
+					}
+					if !is_type_assignable_to(c, sp_info.type_id, tp_t) {
+						_ = check_type_assignable_to(c, sp_info.type_id, tp_t, file_id, pk.span, diag_code)
+						emitted_any = true
+					}
+				}
+				if emitted_any {
+					return false
+				}
 			}
 		}
 	}

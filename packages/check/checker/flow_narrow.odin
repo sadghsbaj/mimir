@@ -2471,7 +2471,10 @@ _get_narrowed_type :: proc(
 	}
 
 	// Fallback: assignability or intersection.
-	if is_type_assignable_to(c, candidate, t) {
+	// Never replace a `Type_Parameter` with `candidate` via assignability (e.g.
+	// `Record<any, any>` assignable to `T` via mapped-origin `any` value): preserve `T`
+	// by falling through to `T & candidate` (matching `tsgo` `getNarrowedTypeWorker`).
+	if ct.store_kind(&c.store, t) != .Type_Parameter && is_type_assignable_to(c, candidate, t) {
 		return candidate
 	}
 	if is_type_assignable_to(c, t, candidate) {

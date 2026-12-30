@@ -1254,8 +1254,11 @@ _combine_union_or_inter_signatures :: proc(
 	return synth_sid, true
 }
 
-// Subtype-reduce a union type (`UnionReduction.Subtype`, matching `tsgo`
-// `combineUnionOrIntersectionMemberSignatures`), e.g. `unknown[] | never[]` -> `unknown[]`.
+// Union return types of combined union signatures using literal reduction (`ct.make_union`)
+// so distinct named interfaces like `Promise<void> | PromiseLike<void>` are preserved
+// (needed for `"catch" in thenReturn` narrowing), while still absorbing empty-array
+// `never[]` / `readonly never[]` into a compatible supertype array constituent
+// (e.g. `(readonly unknown[] | readonly []).concat()` -> `unknown[]`).
 @(private = "file", require_results)
 _reduce_union_by_subtype :: proc(c: ^Checker, types: []ct.Type_Id) -> ct.Type_Id {
 	raw_u, _ := ct.make_union(&c.store, types)
@@ -1274,19 +1277,24 @@ _reduce_union_by_subtype :: proc(c: ^Checker, types: []ct.Type_Id) -> ct.Type_Id
 	removed: [32]bool
 	any_removed := false
 	for i in 0 ..< m_len {
+		el_sub, ro_sub, is_arr_sub := get_array_element_type(c, members[i])
+		if !is_arr_sub || el_sub != ct.TYPE_NEVER {
+			continue
+		}
 		for j in 0 ..< m_len {
 			if i == j || removed[j] {
 				continue
 			}
-			if _can_subtype_reduce_union_pair(c, members[i], members[j]) {
-				// On mutual subtype equivalence, keep the leftmost constituent deterministically.
-				if j > i && _can_subtype_reduce_union_pair(c, members[j], members[i]) {
-					continue
-				}
-				removed[i] = true
-				any_removed = true
-				break
+			el_sup, ro_sup, is_arr_sup := get_array_element_type(c, members[j])
+			if !is_arr_sup || (ro_sub && !ro_sup) {
+				continue
 			}
+			if el_sup == ct.TYPE_NEVER && ro_sub == ro_sup && j > i {
+				continue
+			}
+			removed[i] = true
+			any_removed = true
+			break
 		}
 	}
 	if !any_removed {
@@ -1427,8 +1435,10 @@ _collect_union_signatures_buf :: proc(
 		}
 	}
 
-	// Deduplicate identical signature lists across union constituents before overload counting
-	// so duplicated union branches (e.g. `A | B | A`) do not spuriously disable Pass 2!
+	// Fast O(1) exact `Sig_Id`-slice dedup before Pass 1 (zero type instantiations).
+	// Structural return-type `.Identity` dedup is deferred until Pass 1 finds no match
+	// and `count_over_one > 1` so large overloaded unions with generic return types do
+	// not explode into O(N^2 * overloads) return-type instantiations (`tsgo` `getUnionSignatures`).
 	uniq_idx: [32]int = ---
 	uniq_n := 0
 	idx_over_one := 0
@@ -1437,9 +1447,19 @@ _collect_union_signatures_buf :: proc(
 		cur := _sig_buf_slice(&lists[i])
 		dup := false
 		for j in 0 ..< uniq_n {
-			if _sig_lists_identical(c, _sig_buf_slice(&lists[uniq_idx[j]]), cur) {
-				dup = true
-				break
+			prev := _sig_buf_slice(&lists[uniq_idx[j]])
+			if len(prev) == len(cur) {
+				same := true
+				for k in 0 ..< len(cur) {
+					if prev[k] != cur[k] {
+						same = false
+						break
+					}
+				}
+				if same {
+					dup = true
+					break
+				}
 			}
 		}
 		if dup {
@@ -1503,6 +1523,46 @@ _collect_union_signatures_buf :: proc(
 	}
 	if found_any {
 		return
+	}
+
+	// Only if Pass 1 found nothing AND multiple constituents are overloaded, deduplicate
+	// structurally identical overloaded constituents (same `len > 1`) so duplicated union
+	// branches with distinct `Sig_Id`s do not spuriously disable Pass 2.
+	if count_over_one > 1 {
+		new_uniq_n := 0
+		new_count_over_one := 0
+		new_idx_over_one := 0
+		for ui in 0 ..< uniq_n {
+			cur := _sig_buf_slice(&lists[uniq_idx[ui]])
+			dup := false
+			if len(cur) > 1 {
+				for uj in 0 ..< new_uniq_n {
+					prev := _sig_buf_slice(&lists[uniq_idx[uj]])
+					if len(prev) == len(cur) && _sig_lists_identical(c, prev, cur) {
+						dup = true
+						break
+					}
+				}
+			}
+			if dup {
+				continue
+			}
+			if len(cur) > 1 {
+				new_idx_over_one = new_uniq_n
+				new_count_over_one += 1
+			}
+			uniq_idx[new_uniq_n] = uniq_idx[ui]
+			new_uniq_n += 1
+		}
+		uniq_n = new_uniq_n
+		count_over_one = new_count_over_one
+		idx_over_one = new_idx_over_one
+		if uniq_n == 1 {
+			for sid in _sig_buf_slice(&lists[uniq_idx[0]]) {
+				_sig_buf_push(out, sid, c.heap_alloc)
+			}
+			return
+		}
 	}
 
 	// Pass 2: combine signatures when at most one unique constituent is overloaded (`tsgo`).
