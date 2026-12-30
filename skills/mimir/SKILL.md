@@ -26,7 +26,7 @@ description: >-
 ## 1. Core Contracts (Non-Negotiable)
 
 - **100% explicit, fail-fast, zero silent runtime defaults:** `mimir.toml` is strictly required for `validate`, `check`, `fmt`, `lint` (except `lint --list-rules`), `verify`, `map`, and `refactor`. Every required key in an enabled section must be specified; unknown sections or keys fail immediately.
-- **Modular opt-in sections:** `[workspace]` is always required. `[check]` (for `mimir check`), `[fmt]` (for `mimir fmt`), `[lint]` (with optional `[lint.complexity]`, for `mimir lint`), `[map]` (optional overrides for `mimir map`, which works out-of-the-box with `[workspace]` alone), and `[test]` (`[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[test.e2e.chaos]` — optional; `mimir test` and `mimir browser` fall back to canonical defaults when `mimir.toml` is absent) are optional.
+- **Modular opt-in sections:** `[workspace]` is always required. `[check]` (for `mimir check`), `[fmt]` (for `mimir fmt`), `[lint]` (with optional `[lint.complexity]`, for `mimir lint`), `[map]` (optional overrides for `mimir map`, which works out-of-the-box with `[workspace]` alone), `[test]` (`[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[test.e2e.chaos]` — optional; `mimir test` and `mimir browser` fall back to canonical defaults when `mimir.toml` is absent), and `[skill]` (optional; configures `mimir skill` target `dir` and `packs`, falling back to `.agents/skills` + `["mimir", "odin-modern"]` when omitted or when `mimir.toml` is absent) are optional.
 - **`.mimir/` is version-controlled:** Holds project assets and native Odin lint plugins (`.mimir/plugins/*.odin`, which must be explicitly listed in `[lint].plugins`; `mimir init` creates `.mimir/` with no `.gitignore` inside). **NEVER** add `.mimir/` to `.gitignore`. All generated caches (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`, `perf/`, `reports/`) live under `[workspace].cache_dir` (default `.mimir/cache`), where Mimir auto-creates `<cache_dir>/.gitignore` with `*\n` to keep generated artifacts untracked.
 - **AI-first deterministic output:**
   - Default `stdout`: ultra-compact single-line diagnostics, symbol/graph listings, or `ok: ...` summary.
@@ -41,7 +41,7 @@ description: >-
 | `mimir init [--force] [--template <path>]` | Validate template (`--template` -> `~/.config/mimir/mimir.toml` -> embedded default), write SHA-256 stamped `./mimir.toml`, create `.mimir/{plugins,fmt,lint}/` + stamped `.mimir/fmt/{css,import}-order.toml`. |
 | `mimir config <status\|diff\|sync> [flags]` | Inspect template sync status (`status`), 4-category structural diff (`diff`), or safely upgrade/additively `--merge`/`--reset` `mimir.toml` (`sync`). |
 | `mimir validate [--config <path>] [--json]` | Strictly validate `mimir.toml` and linked order files (never walks workspace or loads TS libs). |
-| `mimir schema [section]` | Print strict `mimir.toml` schema (`workspace`, `check`, `fmt`, `lint`, `lint.complexity`, `map`, `test`, `test.mutate`, `test.fuzz`, `test.e2e`, `test.e2e.chaos`, `overrides`, `boundaries`, or omit for all). |
+| `mimir schema [section]` | Print strict `mimir.toml` schema (`workspace`, `check`, `fmt`, `lint`, `lint.complexity`, `map`, `test`, `test.mutate`, `test.fuzz`, `test.e2e`, `test.e2e.chaos`, `skill`, `overrides`, `boundaries`, or omit for all). |
 | `mimir check [paths...] [--config <path>] [--threads <N>] [--json]` | Type-check JS/TS/JSX/TSX/Svelte/Astro (`--threads`: `0..=256`, `0 = auto`; use `--` before paths starting with `-`). |
 | `mimir fmt [paths...] [--check\|--write\|--diff] [--stdin <file>] [--config <path>] [--threads <N>] [--json]` | Format 19 dialects (JS/TS/JSX/TSX/Svelte/Astro/CSS/HTML/JSON/JSONC/TOML/YAML/XML/MD) with recursive embedded formatting and explicit CSS/import sorting. |
 | `mimir fmt order <diff\|sync> [flags]` | Inspect missing CSS properties (`diff [--json]`) or upgrade/merge/reset managed `.mimir/fmt/*.toml` templates (`sync [--dry-run] [--merge] [--reset] [--yes]`). |
@@ -57,7 +57,7 @@ description: >-
 | `mimir browser <start\|run\|snapshot\|inspect\|audit\|screenshot\|status\|stop> [args] [flags]` | Persistent interactive Chrome-CDP background daemon for AI agents (AF_UNIX IPC + 128-bit token + peer UID auth, shorthand actions, batch `--steps`/`--file` + `--timeout-ms`, A11y `@eN` snapshots, CSS `inspect`, layout `audit`, workspace-confined PNG/JPEG screenshots). |
 | `mimir perf [run\|e2e\|list\|delete] [targets...] [flags]` | Node.js (>= 22) & Chrome-CDP performance/hotspot/leak profiler: 3-phase timing + V8 CPU/heap sampling + GC OLS leak check (`run`), Web Vitals + layout thrashing + DOM/listener/heap leaks (`e2e`), and Mann-Whitney U SQLite baselines (`<cache_dir>/perf/perf.v1.sqlite`). |
 | `mimir report <config\|new\|list\|push\|sync\|inbox\|show\|resolve\|verify\|reopen\|delete> [args] [flags]` | Local-first bidirectional bug reporting & fix verification (`<cache_dir>/reports/` + global `~/.config/mimir/report.toml` via `gh` Issues or local dir) with pre-push secret scan, binary freshness checks, and local-only `--run-repro`. |
-| `mimir skill [sync] [--dir <path>] [--no-odin]` | Install or update this embedded skill in `<dir>/mimir` (default `<dir>`: `.agents/skills`); also provisions `odin-modern` when no user Odin skill exists (disable with `--no-odin`). Never touches sibling skills or untracked user files. |
+| `mimir skill [sync\|status\|path] [--dir <path>] [--no-odin] [--prune] [--config <path>] [--json]` | Sync, inspect (`status [--json]`), or locate (`path`) embedded agent skills (`mimir`, `odin-modern`). Uses `[skill]` from `mimir.toml` (default `.agents/skills` + `["mimir", "odin-modern"]`), warns on legacy ghosts / disabled packs / `[workspace].include` overlap, and only removes stale Mimir-managed files with explicit `--prune`. Never touches sibling skills or untracked user files. |
 | `mimir version` / `-V` / `--version` | Print `mimir <version> (<os>/<arch>)`. |
 | `mimir help [command]` / `-h` / `--help` | Print top-level or per-command usage and flags. |
 
@@ -197,15 +197,19 @@ mimir config sync --reset [--dry-run]         # Explicitly overwrite mimir.toml 
 ```
 
 ### Updating Skill After Upgrading `mimir`
+Configure `[skill]` in `mimir.toml` (`dir = "specs/skills"`, `packs = ["mimir", "odin-modern"]`) or rely on defaults (`.agents/skills`):
 ```bash
-mimir skill sync                      # Syncs mimir (and odin-modern if absent) into .agents/skills/
-mimir skill sync --no-odin            # Syncs only mimir (skips odin-modern)
-mimir skill sync --dir .claude/skills # Syncs into custom skills directory
+mimir skill status [--json]           # Inspect pack sync state, stale ghosts, and workspace overlap
+mimir skill path                      # Print resolved skills base directory
+mimir skill sync                      # Syncs configured packs (warns on stale legacy/disabled packs)
+mimir skill sync --prune              # Syncs + removes Mimir-managed files from stale legacy/disabled packs
+mimir skill sync --no-odin            # One-off skip of odin-modern (does not prune config-enabled packs)
+mimir skill sync --dir .claude/skills # One-off sync into custom dir (skips project-level stale/legacy pruning)
 ```
 
 ## 4. Detailed References
 
-- [Configuration & Schema Reference](./references/config.md): `mimir.toml` discovery, complete field schema (`[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.rules]`, `[lint.complexity]`, `[map]`, `[test]`/`[test.mutate]`/`[test.fuzz]`/`[test.e2e]`/`[test.e2e.chaos]`, `[[overrides]]`, `[[boundaries]]`), glob and `.gitignore` rules, working examples, `mimir init` template contract, `X9101..X9114` config diagnostics.
+- [Configuration & Schema Reference](./references/config.md): `mimir.toml` discovery, complete field schema (`[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.rules]`, `[lint.complexity]`, `[map]`, `[test]`/`[test.mutate]`/`[test.fuzz]`/`[test.e2e]`/`[test.e2e.chaos]`, `[skill]`, `[[overrides]]`, `[[boundaries]]`), glob and `.gitignore` rules, working examples, `mimir init` template contract, `X9101..X9114` config diagnostics.
 - [Codebase Map Reference](./references/map.md): `mimir map` auto-sync-on-read cache contract, all 11 commands (`[path]` overview, `outline`, `show`, `hotspots`, `find`, `refs`, `callers`, `impact`, `sql`, `status`, `rebuild`), target syntax (`file:line[:col]`, `file#qualname`, `symbol`), `exact` vs `heuristic`, `caveats`, full SQLite schema v2 (incl. complexity columns), sandbox limits, and SQL recipes.
 - [Refactoring Reference](./references/refactor.md): `mimir refactor move` safety guarantees, AST-exact multi-host import/CSS/`tsconfig.paths` rewriting, pre-write syntax verification, atomic rollback, caveat warnings, compact/JSONL output, and exit codes.
 - [Typechecker & Diagnostics Reference](./references/check.md): `mimir check` target-resolution modes, TS stdlib lookup order, Svelte/Astro/JSX multi-host checking & overrides, exact compact and JSONL diagnostic formats, code domain prefixes.

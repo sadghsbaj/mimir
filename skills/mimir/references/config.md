@@ -10,7 +10,7 @@
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|fmt|lint|lint.complexity|map|test|test.mutate|test.fuzz|test.e2e|test.e2e.chaos|overrides|boundaries]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|lint|lint.complexity|map|test|test.mutate|test.fuzz|test.e2e|test.e2e.chaos|skill|overrides|boundaries]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -164,6 +164,18 @@ UI chaos testing defaults for `mimir test e2e --chaos` and `mimir test chaos` (i
 | `duplicate_post_window_ms` | `int[10..5000]` | `1000` | Sliding window in milliseconds for duplicate-POST detection. |
 | `ignore_selectors` | `string[]` | `[]` | CSS selectors skipped by autonomous chaos exploration. |
 | `ignore_duplicate_post_urls` | `string[]` | `[]` | Substring or `*` glob URL patterns exempt from `X9483` duplicate-POST checks. |
+
+### `[skill]` (optional in schema; explicit defaults in `templates/mimir.toml`; not overridable)
+
+Embedded agent skill sync configuration for `mimir skill [sync|status|path]`. Included explicitly with its canonical defaults in `templates/mimir.toml` (upgradeable via `mimir config sync --merge`), while remaining optional in the strict validator for backwards compatibility (`mimir skill` falls back to `.agents/skills` + `["mimir", "odin-modern"]` when `[skill]` or `mimir.toml` is absent).
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `dir` | `string` (non-empty) | no | `".agents/skills"` | Project-relative POSIX skills base directory (`/` separators only; no absolute/drive paths, `.`, `..`, `.git`, NUL, or control chars -> `X9114`). Resolved relative to `project_root` (overridable per invocation via `--dir <path>`). |
+| `packs` | `string[]` | no | `["mimir", "odin-modern"]` | Embedded skill packs to manage (`"mimir"`, `"odin-modern"`, or `[]` to disable all; unknown or duplicate pack names fail with `X9109` + typo hint). |
+
+- **Safe migration & `--prune`:** Changing `[skill].dir` away from `.agents/skills` or removing a pack from `[skill].packs` never auto-deletes files; `mimir skill sync` emits a non-fatal warning on `stderr` and only removes Mimir-managed files (tracked by `.mimir-skill-manifest`, rejecting symlinks) when run with explicit `--prune`. Unmanaged user directories, sibling skills, and untracked files are never deleted.
+- **Workspace overlap:** If `[skill].dir` is matched by `[workspace].include` and not excluded by `[workspace].ignore`, `mimir skill sync` warns on `stderr` and `mimir skill status` reports `workspace_overlap: true`.
 
 ### `[[overrides]]` (optional array of tables)
 
@@ -369,17 +381,17 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9101` | `config.not_found` | `mimir.toml` not found (discovery or explicit `--config`). |
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
-| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `test`, `overrides`, `boundaries`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.complexity]`, `[map]`, `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[test.e2e.chaos]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, `[overrides.lint.complexity]`, or `[[boundaries]]`. |
+| `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `test`, `skill`, `overrides`, `boundaries`). |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.complexity]`, `[map]`, `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[test.e2e.chaos]`, `[skill]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, `[overrides.lint.complexity]`, or `[[boundaries]]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
 | `X9107` | `config.missing_key` | Required key missing in a section, override entry, boundary entry (`from`, or neither `deny` nor `allow`), or `[test]` (`runner = "custom"` requires non-empty `runner_cmd`). |
 | `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array). |
 | `X9109` | `config.value_out_of_range` | Numeric value out of range, invalid enum/mutator/viewport/URL/ready_path/testid_attr/allow_throws, or empty string where non-empty is required. |
 | `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, `map.*`, `test.*`, `overrides.files`, or `boundaries.{from,deny,allow}`. |
-| `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `test`, `boundaries`). |
+| `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `test`, `skill`, `boundaries`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
-| `X9114` | `config.invalid_path` | Invalid project-relative path in `[workspace].cache_dir`, `[lint].plugins` (must end in `.odin`), `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].cwd`, `[test.e2e].browser` (NUL), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
+| `X9114` | `config.invalid_path` | Invalid project-relative path in `[workspace].cache_dir`, `[lint].plugins` (must end in `.odin`), `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].cwd`, `[test.e2e].browser` (NUL), `[skill].dir`, or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
 | `X9201` | `fmt.css_order_outdated` | Non-fatal `stderr` notice emitted by `mimir fmt` and `mimir validate` when configured `css_order` omits standard CSS properties (run `mimir fmt order diff` or `mimir fmt order sync`). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

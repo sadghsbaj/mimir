@@ -30,7 +30,7 @@ _cmd_schema :: proc(args: []string, io_ctx: Run_IO) -> Exit_Code {
 			io_ctx.stderr,
 			"error: unknown schema section '",
 			section,
-			"'; valid sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, test.e2e.chaos, overrides, boundaries",
+			"'; valid sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, test.e2e.chaos, skill, overrides, boundaries",
 		)
 		return .Usage_Or_Config
 	}

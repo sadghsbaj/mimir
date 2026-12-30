@@ -295,19 +295,26 @@ REGISTERED_COMMANDS := [17]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, test.e2e.chaos, overrides, boundaries (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, test.e2e.chaos, skill, overrides, boundaries (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},
 	{
 		id      = .Skill,
 		name    = "skill",
-		summary = "Install or update the Mimir agent skill (and odin-modern if absent)",
-		usage   = "mimir skill [sync] [--dir <path>] [--no-odin]",
-		details = "flags:\n" +
-			"  --dir <path>  Override base skills directory (default: .agents/skills)\n" +
-			"  --no-odin     Skip installing/updating the embedded odin-modern skill\n" +
-			"  -h, --help    Show help\n",
+		summary = "Sync, inspect, or locate embedded Mimir agent skills",
+		usage   = "mimir skill [sync|status|path] [--dir <path>] [--no-odin] [--prune] [--config <path>] [--json]",
+		details = "subcommands:\n" +
+			"  sync             Install or update embedded skills (default)\n" +
+			"  status           Inspect installed packs, drift, stale ghosts, and workspace overlap\n" +
+			"  path             Print the resolved skills base directory\n" +
+			"flags:\n" +
+			"  --dir <path>     One-off base skills directory override (skips project-level stale/legacy pruning)\n" +
+			"  --no-odin        Skip installing/updating the embedded odin-modern skill for this run\n" +
+			"  --prune          Remove Mimir-managed files from stale legacy or disabled packs (sync only)\n" +
+			"  --config <path>  Explicit path to mimir.toml\n" +
+			"  --json           Output strict RFC 8259 JSON (status only)\n" +
+			"  -h, --help       Show help\n",
 	},
 	{
 		id      = .Version,

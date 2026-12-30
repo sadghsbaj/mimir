@@ -4431,7 +4431,7 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c_st)
 		testing.expect_value(t, c_st.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c_st.stdout, "status=clean_outdated"))
-		testing.expect(t, strings.contains(c_st.stdout, "missing_optional=2"))
+		testing.expect(t, strings.contains(c_st.stdout, "missing_optional=3"))
 
 		c_dry := _run_capture({"config", "sync", "--dry-run", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_dry)
@@ -4439,6 +4439,7 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c_dry.stdout, "--- a/mimir.toml"))
 		testing.expect(t, strings.contains(c_dry.stdout, "+[map]"))
 		testing.expect(t, strings.contains(c_dry.stdout, "+[test]"))
+		testing.expect(t, strings.contains(c_dry.stdout, "+[skill]"))
 
 		after_dry, ad_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, ad_err, nil)
@@ -4591,12 +4592,12 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expectf(t, c_val.code == .Ok, "mimir validate failed after --merge --required-only: out=%s err=%s", c_val.stdout, c_val.stderr)
 	}
 
-	// 3e. Full `--merge` now adds `workspace.cache_dir` plus `[lint.complexity]`, `[map]`, and `[test]` (incl. `[test.e2e.chaos]`) before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
+	// 3e. Full `--merge` now adds `workspace.cache_dir` plus `[lint.complexity]`, `[map]`, `[test]` (incl. `[test.e2e.chaos]`), and `[skill]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
 	{
 		c_full := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_full)
 		testing.expect_value(t, c_full.code, Exit_Code.Ok)
-		testing.expect(t, strings.contains(c_full.stdout, "1 key(s) and 3 section(s)"))
+		testing.expect(t, strings.contains(c_full.stdout, "1 key(s) and 4 section(s)"))
 
 		after_full, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
@@ -4606,9 +4607,11 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(txt, "[map]"))
 		testing.expect(t, strings.contains(txt, "[test]"))
 		testing.expect(t, strings.contains(txt, "[test.e2e.chaos]"))
+		testing.expect(t, strings.contains(txt, "[skill]"))
 		testing.expect(t, strings.index(txt, "[lint.complexity]") < strings.index(txt, "[map]"))
 		testing.expect(t, strings.index(txt, "[map]") < strings.index(txt, "[test]"))
-		testing.expect(t, strings.index(txt, "[test]") < strings.index(txt, "# Keep this override comment!"))
+		testing.expect(t, strings.index(txt, "[test]") < strings.index(txt, "[skill]"))
+		testing.expect(t, strings.index(txt, "[skill]") < strings.index(txt, "# Keep this override comment!"))
 
 		c_val := _run_capture({"validate"}, proj, alloc)
 		defer _capture_destroy(&c_val)
@@ -9957,5 +9960,1074 @@ test_cli_report_push_warns_on_missing_config :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(cp.stderr, "warning: report config not found at "))
 		testing.expectf(t, strings.contains(cp.stdout, `"config_exists":false`), "expected config_exists:false in json summary: %s", cp.stdout)
 		testing.expectf(t, strings.contains(cp.stdout, `"warning":"warning: report config not found at `), "expected warning in json summary: %s", cp.stdout)
+	}
+}
+
+@(test)
+test_cli_schema_skill_and_help :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. `mimir schema skill` prints only the [skill] section schema.
+	{
+		c := _run_capture({"schema", "skill"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect(t, strings.contains(c.stdout, "[skill]"))
+		testing.expect(t, strings.contains(c.stdout, "dir:"))
+		testing.expect(t, strings.contains(c.stdout, "packs:"))
+		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
+	}
+
+	// 2. `mimir schema` includes [skill], `help schema` lists `skill`, unknown section mentions `skill`.
+	{
+		c1 := _run_capture({"schema"}, ".", alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c1.stdout, "[skill]"))
+
+		c2 := _run_capture({"help", "schema"}, ".", alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c2.stdout, "skill"))
+
+		c3 := _run_capture({"schema", "bogus_section"}, ".", alloc)
+		defer _capture_destroy(&c3)
+		testing.expect_value(t, c3.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c3.stderr, "skill"))
+	}
+
+	// 3. `mimir help skill` documents sync|status|path and all flags.
+	{
+		c := _run_capture({"help", "skill"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "sync|status|path"))
+		testing.expect(t, strings.contains(c.stdout, "--dir"))
+		testing.expect(t, strings.contains(c.stdout, "--no-odin"))
+		testing.expect(t, strings.contains(c.stdout, "--prune"))
+		testing.expect(t, strings.contains(c.stdout, "--config"))
+		testing.expect(t, strings.contains(c.stdout, "--json"))
+	}
+}
+
+@(test)
+test_skill_config_discovery_packs_and_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-cfg-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	proj, _ := os.join_path({tmp_root, "proj"}, alloc)
+	defer delete(proj, alloc)
+	nested, _ := os.join_path({proj, "src", "nested"}, alloc)
+	defer delete(nested, alloc)
+	testing.expect_value(t, os.make_directory_all(nested), nil)
+
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir", "odin-modern"]
+`, alloc)
+
+	// 1. Subcommand discovery from nested subdirectory writes relative to project_root (`proj/specs/skills`), not `nested`.
+	{
+		c := _run_capture({"skill", "sync"}, nested, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "sync from nested failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> specs/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n" +
+				"ok: synced odin-modern skill -> specs/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
+		)
+
+		root_mimir, _ := os.join_path({proj, "specs", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(root_mimir, alloc)
+		testing.expect(t, os.is_file(root_mimir), "mimir skill must be installed under project_root/specs/skills")
+
+		root_odin, _ := os.join_path({proj, "specs", "skills", "odin-modern", "SKILL.md"}, alloc)
+		defer delete(root_odin, alloc)
+		testing.expect(t, os.is_file(root_odin), "odin-modern skill must be installed under project_root/specs/skills")
+
+		nested_wrong, _ := os.join_path({nested, "specs"}, alloc)
+		defer delete(nested_wrong, alloc)
+		testing.expect(t, !os.exists(nested_wrong), "must not create specs/ inside nested cwd")
+	}
+
+	// 2. `--dir` overrides `[skill].dir` relative to cwd for a one-off sync.
+	{
+		c := _run_capture({"skill", "sync", "--dir", "local_skills"}, nested, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		// `src/nested/local_skills` is inside `workspace.include = ["src/**"]`, so overlap warning fires!
+		testing.expect(t, strings.contains(c.stderr, "src/nested/local_skills"))
+
+		local_mimir, _ := os.join_path({nested, "local_skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(local_mimir, alloc)
+		testing.expect(t, os.is_file(local_mimir), "--dir must resolve relative to cwd")
+	}
+	{
+		c := _run_capture({"skill", "sync", "--dir", "custom_skills"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+
+		custom_mimir, _ := os.join_path({proj, "custom_skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(custom_mimir, alloc)
+		testing.expect(t, os.is_file(custom_mimir))
+	}
+
+	// 3. `packs = ["mimir"]` installs only mimir.
+	proj_mimir_only, _ := os.join_path({tmp_root, "mimir_only"}, alloc)
+	defer delete(proj_mimir_only, alloc)
+	_write_file(t, proj_mimir_only, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir"]
+`, alloc)
+	{
+		c := _run_capture({"skill", "sync"}, proj_mimir_only, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(
+			t,
+			c.stdout,
+			"ok: synced mimir skill -> specs/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n",
+		)
+
+		odin_dir, _ := os.join_path({proj_mimir_only, "specs", "skills", "odin-modern"}, alloc)
+		defer delete(odin_dir, alloc)
+		testing.expect(t, !os.exists(odin_dir), "odin-modern must not be created when packs = [\"mimir\"]")
+	}
+
+	// 4. `packs = []` prints 0 packs summary cleanly.
+	proj_empty_packs, _ := os.join_path({tmp_root, "empty_packs"}, alloc)
+	defer delete(proj_empty_packs, alloc)
+	_write_file(t, proj_empty_packs, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = []
+`, alloc)
+	{
+		c := _run_capture({"skill", "sync"}, proj_empty_packs, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect_value(t, c.stdout, "ok: synced 0 skill packs -> specs/skills (packs = [])\n")
+	}
+
+	// 5. `--config <path>` valid, missing, and invalid; broken discovered `mimir.toml` fails loudly.
+	{
+		custom_cfg, _ := os.join_path({proj_mimir_only, "mimir.toml"}, alloc)
+		defer delete(custom_cfg, alloc)
+
+		c_ok := _run_capture({"skill", "path", "--config", custom_cfg}, tmp_root, alloc)
+		defer _capture_destroy(&c_ok)
+		testing.expect_value(t, c_ok.code, Exit_Code.Ok)
+		testing.expect_value(t, c_ok.stdout, "specs/skills\n")
+		testing.expect_value(t, len(c_ok.stderr), 0)
+
+		c_miss := _run_capture({"skill", "sync", "--config", "does-not-exist.toml"}, tmp_root, alloc)
+		defer _capture_destroy(&c_miss)
+		testing.expect_value(t, c_miss.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c_miss.stderr, "not found"))
+	}
+
+	proj_broken, _ := os.join_path({tmp_root, "broken_cfg"}, alloc)
+	defer delete(proj_broken, alloc)
+	_write_file(t, proj_broken, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "../escape"
+`, alloc)
+	{
+		c_sync := _run_capture({"skill", "sync"}, proj_broken, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expect_value(t, c_sync.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(c_sync.stdout), 0)
+		testing.expect(t, strings.contains(c_sync.stderr, "X9114"))
+
+		c_path := _run_capture({"skill", "path"}, proj_broken, alloc)
+		defer _capture_destroy(&c_path)
+		testing.expect_value(t, c_path.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(c_path.stdout), 0)
+
+		c_stat := _run_capture({"skill", "status", "--json"}, proj_broken, alloc)
+		defer _capture_destroy(&c_stat)
+		testing.expect_value(t, c_stat.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, len(c_stat.stdout), 0)
+	}
+
+	// 6. Subcommand-specific flag rejections.
+	{
+		c1 := _run_capture({"skill", "sync", "--json"}, proj, alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Usage_Or_Config)
+
+		c2 := _run_capture({"skill", "status", "--prune"}, proj, alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Usage_Or_Config)
+
+		c3 := _run_capture({"skill", "path", "--prune"}, proj, alloc)
+		defer _capture_destroy(&c3)
+		testing.expect_value(t, c3.code, Exit_Code.Usage_Or_Config)
+
+		c4 := _run_capture({"skill", "path", "--json"}, proj, alloc)
+		defer _capture_destroy(&c4)
+		testing.expect_value(t, c4.code, Exit_Code.Usage_Or_Config)
+
+		c5 := _run_capture({"skill", "path", "--no-odin"}, proj, alloc)
+		defer _capture_destroy(&c5)
+		testing.expect_value(t, c5.code, Exit_Code.Usage_Or_Config)
+	}
+}
+
+@(test)
+test_skill_legacy_ghosts_disabled_packs_and_prune :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-prune-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Legacy ghost warning & selective `--prune` preserving sibling skills & untracked user files.
+	proj, _ := os.join_path({tmp_root, "migrate"}, alloc)
+	defer delete(proj, alloc)
+	testing.expect_value(t, os.make_directory(proj), nil)
+
+	// Install in default `.agents/skills` first.
+	{
+		c := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// Add sibling user skill and untracked file inside `.agents/skills/mimir`.
+	sib_text := "# keep sibling skill\n"
+	untracked_text := "# keep user notes\n"
+	_write_file(t, proj, {".agents", "skills", "user-skill", "SKILL.md"}, sib_text, alloc)
+	_write_file(t, proj, {".agents", "skills", "mimir", "my-notes.md"}, untracked_text, alloc)
+
+	// Now configure `[skill] dir = "specs/skills"` in `mimir.toml`.
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir", "odin-modern"]
+`, alloc)
+
+	// Sync without `--prune` warns on stderr and NEVER deletes legacy files.
+	{
+		c := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stderr, ".agents/skills/mimir"), "must warn about legacy mimir ghost")
+		testing.expect(t, strings.contains(c.stderr, ".agents/skills/odin-modern"), "must warn about legacy odin-modern ghost")
+		testing.expect(t, strings.contains(c.stderr, "mimir skill sync --prune"), "warning must hint --prune")
+
+		leg_mimir, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(leg_mimir, alloc)
+		testing.expect(t, os.is_file(leg_mimir), "legacy files must stay untouched without --prune")
+	}
+
+	// Sync with `--prune` removes ONLY manifest-managed files & empty dirs, preserving sibling & untracked files.
+	{
+		c := _run_capture({"skill", "sync", "--prune"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "sync --prune failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect(t, strings.contains(c.stdout, "ok: pruned mimir skill <- .agents/skills/mimir (12 files removed)"))
+		testing.expect(t, strings.contains(c.stdout, "ok: pruned odin-modern skill <- .agents/skills/odin-modern (3 files removed)"))
+
+		leg_mimir_skill, _ := os.join_path({proj, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(leg_mimir_skill, alloc)
+		testing.expect(t, !os.exists(leg_mimir_skill), "managed SKILL.md must be pruned")
+
+		leg_mimir_mf, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
+		defer delete(leg_mimir_mf, alloc)
+		testing.expect(t, !os.exists(leg_mimir_mf), "managed manifest must be pruned")
+
+		leg_mimir_refs, _ := os.join_path({proj, ".agents", "skills", "mimir", "references"}, alloc)
+		defer delete(leg_mimir_refs, alloc)
+		testing.expect(t, !os.exists(leg_mimir_refs), "empty references/ subdir must be removed")
+
+		leg_odin_dir, _ := os.join_path({proj, ".agents", "skills", "odin-modern"}, alloc)
+		defer delete(leg_odin_dir, alloc)
+		testing.expect(t, !os.exists(leg_odin_dir), "empty legacy odin-modern dir must be removed")
+
+		// Untracked user file inside `.agents/skills/mimir/` and sibling skill MUST remain untouched!
+		untracked_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "my-notes.md"}, alloc)
+		defer delete(untracked_path, alloc)
+		u_bytes, u_err := os.read_entire_file(untracked_path, alloc)
+		testing.expect_value(t, u_err, nil)
+		defer delete(u_bytes, alloc)
+		testing.expect_value(t, string(u_bytes), untracked_text)
+
+		sib_path, _ := os.join_path({proj, ".agents", "skills", "user-skill", "SKILL.md"}, alloc)
+		defer delete(sib_path, alloc)
+		s_bytes, s_err := os.read_entire_file(sib_path, alloc)
+		testing.expect_value(t, s_err, nil)
+		defer delete(s_bytes, alloc)
+		testing.expect_value(t, string(s_bytes), sib_text)
+	}
+
+	// 2. When legacy `.agents/skills` has no sibling/untracked files, `--prune` removes `.agents/skills` completely.
+	proj_clean_leg, _ := os.join_path({tmp_root, "clean_legacy"}, alloc)
+	defer delete(proj_clean_leg, alloc)
+	testing.expect_value(t, os.make_directory(proj_clean_leg), nil)
+	{
+		c0 := _run_capture({"skill", "sync"}, proj_clean_leg, alloc)
+		defer _capture_destroy(&c0)
+		testing.expect_value(t, c0.code, Exit_Code.Ok)
+	}
+	_write_file(t, proj_clean_leg, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir"]
+`, alloc)
+	{
+		c := _run_capture({"skill", "sync", "--prune"}, proj_clean_leg, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		leg_base, _ := os.join_path({proj_clean_leg, ".agents", "skills"}, alloc)
+		defer delete(leg_base, alloc)
+		testing.expect(t, !os.exists(leg_base), "empty legacy .agents/skills dir must be removed on prune")
+	}
+
+	// 3. One-off `--no-odin --prune` does NOT prune config-enabled `odin-modern`.
+	{
+		c := _run_capture({"skill", "sync", "--no-odin", "--prune"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		odin_file, _ := os.join_path({proj, "specs", "skills", "odin-modern", "SKILL.md"}, alloc)
+		defer delete(odin_file, alloc)
+		testing.expect(t, os.is_file(odin_file), "one-off --no-odin --prune must not prune config-enabled odin-modern")
+	}
+
+	// 4. Disabling `odin-modern` in `[skill].packs` warns and then prunes managed `odin-modern`,
+	//    while preserving unmanaged user `odin-modern`.
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir"]
+`, alloc)
+	{
+		c_warn := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c_warn)
+		testing.expect_value(t, c_warn.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_warn.stderr, "specs/skills/odin-modern"))
+		testing.expect(t, strings.contains(c_warn.stderr, "disabled_pack"))
+
+		c_prune := _run_capture({"skill", "sync", "--prune"}, proj, alloc)
+		defer _capture_destroy(&c_prune)
+		testing.expect_value(t, c_prune.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c_prune.stderr), 0)
+		testing.expect(t, strings.contains(c_prune.stdout, "ok: pruned odin-modern skill <- specs/skills/odin-modern (3 files removed)"))
+
+		odin_dir, _ := os.join_path({proj, "specs", "skills", "odin-modern"}, alloc)
+		defer delete(odin_dir, alloc)
+		testing.expect(t, !os.exists(odin_dir), "managed disabled odin-modern must be pruned")
+	}
+
+	// Plant an unmanaged user `specs/skills/odin-modern/SKILL.md` (no manifest) -> MUST NOT warn or prune!
+	user_odin_text := "# custom hand-written odin-modern\n"
+	_write_file(t, proj, {"specs", "skills", "odin-modern", "SKILL.md"}, user_odin_text, alloc)
+	{
+		c := _run_capture({"skill", "sync", "--prune"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect(t, !strings.contains(c.stdout, "pruned"))
+
+		uo_path, _ := os.join_path({proj, "specs", "skills", "odin-modern", "SKILL.md"}, alloc)
+		defer delete(uo_path, alloc)
+		uo_bytes, uo_err := os.read_entire_file(uo_path, alloc)
+		testing.expect_value(t, uo_err, nil)
+		defer delete(uo_bytes, alloc)
+		testing.expect_value(t, string(uo_bytes), user_odin_text)
+	}
+}
+
+@(test)
+test_skill_symlink_hardening_sync_and_prune :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-sym-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	ext_dir, _ := os.join_path({tmp_root, "external"}, alloc)
+	defer delete(ext_dir, alloc)
+	ext_sentinel_text := "EXTERNAL_SENTINEL_UNTOUCHED\n"
+	_write_file(t, ext_dir, {"SKILL.md"}, ext_sentinel_text, alloc)
+	_write_file(t, ext_dir, {"config.md"}, ext_sentinel_text, alloc)
+	_write_file(t, ext_dir, {".mimir-skill-manifest"}, "SKILL.md\n", alloc)
+
+	ext_skill_file, _ := os.join_path({ext_dir, "SKILL.md"}, alloc)
+	defer delete(ext_skill_file, alloc)
+	ext_cfg_file, _ := os.join_path({ext_dir, "config.md"}, alloc)
+	defer delete(ext_cfg_file, alloc)
+	ext_mf_file, _ := os.join_path({ext_dir, ".mimir-skill-manifest"}, alloc)
+	defer delete(ext_mf_file, alloc)
+
+	base_cfg := `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir"]
+`
+
+	// --- SYNC symlink rejections ---
+
+	// 1. Symlinked target base dir (`specs/skills` -> `ext_dir`).
+	{
+		p, _ := os.join_path({tmp_root, "sync_base_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		specs_dir, _ := os.join_path({p, "specs"}, alloc)
+		defer delete(specs_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(specs_dir), nil)
+		link_base, _ := os.join_path({specs_dir, "skills"}, alloc)
+		defer delete(link_base, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_base), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 2. Symlinked intermediate ancestor dir (`specs` -> `ext_dir`).
+	{
+		p, _ := os.join_path({tmp_root, "sync_ancestor_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		link_specs, _ := os.join_path({p, "specs"}, alloc)
+		defer delete(link_specs, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_specs), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 3. Symlinked pack dir (`specs/skills/mimir` -> `ext_dir`).
+	{
+		p, _ := os.join_path({tmp_root, "sync_pack_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		skills_dir, _ := os.join_path({p, "specs", "skills"}, alloc)
+		defer delete(skills_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(skills_dir), nil)
+		link_pack, _ := os.join_path({skills_dir, "mimir"}, alloc)
+		defer delete(link_pack, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_pack), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 4. Symlinked `references/` subdir (`specs/skills/mimir/references` -> `ext_dir`).
+	{
+		p, _ := os.join_path({tmp_root, "sync_refs_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		mimir_dir, _ := os.join_path({p, "specs", "skills", "mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(mimir_dir), nil)
+		link_refs, _ := os.join_path({mimir_dir, "references"}, alloc)
+		defer delete(link_refs, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_refs), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 5. Symlinked target file (`specs/skills/mimir/SKILL.md` -> `ext_skill_file`).
+	{
+		p, _ := os.join_path({tmp_root, "sync_file_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		mimir_dir, _ := os.join_path({p, "specs", "skills", "mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(mimir_dir), nil)
+		link_file, _ := os.join_path({mimir_dir, "SKILL.md"}, alloc)
+		defer delete(link_file, alloc)
+		testing.expect_value(t, os.symlink(ext_skill_file, link_file), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+	}
+
+	// 6. Symlinked manifest (`specs/skills/mimir/.mimir-skill-manifest` -> `ext_mf_file`).
+	{
+		p, _ := os.join_path({tmp_root, "sync_mf_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		mimir_dir, _ := os.join_path({p, "specs", "skills", "mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(mimir_dir), nil)
+		link_mf, _ := os.join_path({mimir_dir, ".mimir-skill-manifest"}, alloc)
+		defer delete(link_mf, alloc)
+		testing.expect_value(t, os.symlink(ext_mf_file, link_mf), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+	}
+
+	// --- PRUNE symlink rejections ---
+
+	// 7. Symlinked legacy base dir (`.agents/skills` -> `ext_dir`).
+	{
+		p, _ := os.join_path({tmp_root, "prune_base_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		agents_dir, _ := os.join_path({p, ".agents"}, alloc)
+		defer delete(agents_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(agents_dir), nil)
+		link_base, _ := os.join_path({agents_dir, "skills"}, alloc)
+		defer delete(link_base, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_base), nil)
+
+		c := _run_capture({"skill", "sync", "--prune"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 8. Symlinked legacy pack dir (`.agents/skills/mimir` -> `ext_dir`).
+	{
+		p, _ := os.join_path({tmp_root, "prune_pack_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		leg_skills, _ := os.join_path({p, ".agents", "skills"}, alloc)
+		defer delete(leg_skills, alloc)
+		testing.expect_value(t, os.make_directory_all(leg_skills), nil)
+		link_pack, _ := os.join_path({leg_skills, "mimir"}, alloc)
+		defer delete(link_pack, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_pack), nil)
+
+		c := _run_capture({"skill", "sync", "--prune"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 9. Symlinked legacy manifest (`.agents/skills/mimir/.mimir-skill-manifest` -> `ext_mf_file`).
+	{
+		p, _ := os.join_path({tmp_root, "prune_mf_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		leg_mimir, _ := os.join_path({p, ".agents", "skills", "mimir"}, alloc)
+		defer delete(leg_mimir, alloc)
+		testing.expect_value(t, os.make_directory_all(leg_mimir), nil)
+		link_mf, _ := os.join_path({leg_mimir, ".mimir-skill-manifest"}, alloc)
+		defer delete(link_mf, alloc)
+		testing.expect_value(t, os.symlink(ext_mf_file, link_mf), nil)
+
+		c := _run_capture({"skill", "sync", "--prune"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// 10. Symlinked `references/` subdir inside legacy pack during `--prune`.
+	{
+		p, _ := os.join_path({tmp_root, "prune_refs_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		_write_file(t, p, {".agents", "skills", "mimir", "SKILL.md"}, "local\n", alloc)
+		_write_file(t, p, {".agents", "skills", "mimir", ".mimir-skill-manifest"}, "SKILL.md\nreferences/config.md\n", alloc)
+		link_refs, _ := os.join_path({p, ".agents", "skills", "mimir", "references"}, alloc)
+		defer delete(link_refs, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, link_refs), nil)
+
+		c := _run_capture({"skill", "sync", "--prune"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+
+		// Preflight must have prevented deleting local SKILL.md too.
+		local_skill, _ := os.join_path({p, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(local_skill, alloc)
+		testing.expect(t, os.is_file(local_skill), "preflight symlink failure must not partially delete files")
+	}
+
+	// 11. Symlinked file inside legacy pack during `--prune`.
+	{
+		p, _ := os.join_path({tmp_root, "prune_file_sym"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, base_cfg, alloc)
+		_write_file(t, p, {".agents", "skills", "mimir", ".mimir-skill-manifest"}, "SKILL.md\n", alloc)
+		link_file, _ := os.join_path({p, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
+		defer delete(link_file, alloc)
+		testing.expect_value(t, os.symlink(ext_skill_file, link_file), nil)
+
+		c := _run_capture({"skill", "sync", "--prune"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "symlink"))
+	}
+
+	// Verify all external sentinel files remain byte-for-byte untouched!
+	for fpath in ([?]string{ext_skill_file, ext_cfg_file}) {
+		data, err := os.read_entire_file(fpath, alloc)
+		testing.expect_value(t, err, nil)
+		defer delete(data, alloc)
+		testing.expect_value(t, string(data), ext_sentinel_text)
+	}
+}
+
+@(test)
+test_skill_workspace_overlap_path_and_status :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-status-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Default path without mimir.toml.
+	empty_dir, _ := os.join_path({tmp_root, "empty"}, alloc)
+	defer delete(empty_dir, alloc)
+	testing.expect_value(t, os.make_directory(empty_dir), nil)
+	{
+		cp := _run_capture({"skill", "path"}, empty_dir, alloc)
+		defer _capture_destroy(&cp)
+		testing.expect_value(t, cp.code, Exit_Code.Ok)
+		testing.expect_value(t, cp.stdout, ".agents/skills\n")
+		testing.expect_value(t, len(cp.stderr), 0)
+
+		cp_flag := _run_capture({"skill", "path", "--dir", ".claude/skills/"}, empty_dir, alloc)
+		defer _capture_destroy(&cp_flag)
+		testing.expect_value(t, cp_flag.code, Exit_Code.Ok)
+		testing.expect_value(t, cp_flag.stdout, ".claude/skills\n")
+	}
+
+	// 2. Project with overlapping `[workspace].include = ["specs/**"]` and `[skill] dir = "specs/skills"`.
+	proj, _ := os.join_path({tmp_root, "overlap_proj"}, alloc)
+	defer delete(proj, alloc)
+	nested, _ := os.join_path({proj, "specs", "sub"}, alloc)
+	defer delete(nested, alloc)
+	testing.expect_value(t, os.make_directory_all(nested), nil)
+
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["specs/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir", "odin-modern"]
+`, alloc)
+
+	// `path` from nested subdir returns configured `specs/skills`.
+	{
+		c := _run_capture({"skill", "path"}, nested, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, c.stdout, "specs/skills\n")
+	}
+
+	// `status` before sync reports missing + workspace_overlap: true (text + JSON).
+	{
+		ct := _run_capture({"skill", "status"}, proj, alloc)
+		defer _capture_destroy(&ct)
+		testing.expect_value(t, ct.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(ct.stdout, "dir: specs/skills (source: config)"))
+		testing.expect(t, strings.contains(ct.stdout, "pack mimir: missing (specs/skills/mimir)"))
+		testing.expect(t, strings.contains(ct.stdout, "pack odin-modern: missing (specs/skills/odin-modern)"))
+		testing.expect(t, strings.contains(ct.stdout, "workspace_overlap: true"))
+
+		cj := _run_capture({"skill", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expect_value(t, len(cj.stderr), 0)
+		testing.expect(t, strings.has_suffix(cj.stdout, "\n"))
+
+		pa: arena.Arena
+		testing.expect_value(t, arena.init(&pa, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte, commit_size = 16 * mem.Kilobyte}), nil)
+		defer arena.destroy(&pa)
+		parsed := json.parse_string(&pa, strings.trim_space(cj.stdout))
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root, "status --json must be valid JSON")
+		obj, obj_ok := json.value_object(&parsed.doc.root)
+		testing.expect(t, obj_ok && obj != nil)
+		dir_s, dir_ok := json.object_get_string(obj, "dir")
+		src_s, src_ok := json.object_get_string(obj, "source")
+		ov_b, ov_ok := json.object_get_bool(obj, "workspace_overlap")
+		testing.expect(t, dir_ok && dir_s == "specs/skills")
+		testing.expect(t, src_ok && src_s == "config")
+		testing.expect(t, ov_ok && ov_b == true)
+		testing.expect(t, strings.contains(cj.stdout, `"status":"missing"`))
+	}
+
+	// `sync` emits non-fatal overlap warning on stderr.
+	{
+		c := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stderr, "specs/skills"))
+		testing.expect(t, strings.contains(c.stderr, "specs/skills/**"))
+	}
+
+	// After adding `"specs/skills/**"` to `[workspace].ignore`, overlap warning disappears and status reports `synced` + `workspace_overlap: false`.
+	_write_file(t, proj, {"mimir.toml"}, `[workspace]
+include = ["specs/**"]
+ignore = [".git/**", "specs/skills/**"]
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir", "odin-modern"]
+`, alloc)
+	{
+		c_sync := _run_capture({"skill", "sync"}, proj, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expect_value(t, c_sync.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c_sync.stderr), 0)
+
+		cj := _run_capture({"skill", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+
+		pa: arena.Arena
+		testing.expect_value(t, arena.init(&pa, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte, commit_size = 16 * mem.Kilobyte}), nil)
+		defer arena.destroy(&pa)
+		parsed := json.parse_string(&pa, strings.trim_space(cj.stdout))
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root)
+		obj, obj_ok := json.value_object(&parsed.doc.root)
+		testing.expect(t, obj_ok && obj != nil)
+		ov_b, ov_ok := json.object_get_bool(obj, "workspace_overlap")
+		testing.expect(t, ov_ok && ov_b == false)
+		testing.expect(t, strings.contains(cj.stdout, `{"name":"mimir","status":"synced","path":"specs/skills/mimir"}`))
+		testing.expect(t, strings.contains(cj.stdout, `{"name":"odin-modern","status":"synced","path":"specs/skills/odin-modern"}`))
+	}
+
+	// Modify `SKILL.md` -> status reports `"outdated"`.
+	_write_file(t, proj, {"specs", "skills", "mimir", "SKILL.md"}, "# modified\n", alloc)
+	{
+		cj := _run_capture({"skill", "status", "--json"}, proj, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cj.stdout, `{"name":"mimir","status":"outdated","path":"specs/skills/mimir"}`))
+	}
+
+	// User-authored `odin/` directory -> status reports `"kept_user"`.
+	proj_kept, _ := os.join_path({tmp_root, "kept_proj"}, alloc)
+	defer delete(proj_kept, alloc)
+	_write_file(t, proj_kept, {".agents", "skills", "odin", "SKILL.md"}, "# user odin\n", alloc)
+	{
+		c_sync := _run_capture({"skill", "sync"}, proj_kept, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expect_value(t, c_sync.code, Exit_Code.Ok)
+
+		cj := _run_capture({"skill", "status", "--json"}, proj_kept, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cj.stdout, `{"name":"mimir","status":"synced","path":".agents/skills/mimir"}`))
+		testing.expect(t, strings.contains(cj.stdout, `{"name":"odin-modern","status":"kept_user","path":".agents/skills/odin"}`))
+		testing.expect(t, strings.contains(cj.stdout, `"source":"default"`))
+	}
+
+	// Non-overlapping `include = ["src/**"]` -> no overlap warning and `workspace_overlap: false`.
+	proj_no_ov, _ := os.join_path({tmp_root, "no_overlap"}, alloc)
+	defer delete(proj_no_ov, alloc)
+	_write_file(t, proj_no_ov, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["mimir"]
+`, alloc)
+	{
+		c := _run_capture({"skill", "sync"}, proj_no_ov, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+	}
+}
+
+@(test)
+test_skill_redteam_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-skill-rt-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	ext_dir, _ := os.join_path({tmp_root, "external"}, alloc)
+	defer delete(ext_dir, alloc)
+	ext_sentinel := "REDTEAM_SENTINEL_UNTOUCHED\n"
+	_write_file(t, ext_dir, {"sentinel.txt"}, ext_sentinel, alloc)
+
+	// 1. Trailing-slash symlink bypass (`--dir <abs_symlink>/`) MUST be rejected on sync & status.
+	{
+		p, _ := os.join_path({tmp_root, "trailing_slash_sym"}, alloc)
+		defer delete(p, alloc)
+		testing.expect_value(t, os.make_directory(p), nil)
+		sym_dir, _ := os.join_path({p, "linked_skills"}, alloc)
+		defer delete(sym_dir, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, sym_dir), nil)
+
+		sym_with_slash, _ := strings.concatenate({sym_dir, "/"}, alloc)
+		defer delete(sym_with_slash, alloc)
+
+		cs := _run_capture({"skill", "sync", "--dir", sym_with_slash}, p, alloc)
+		defer _capture_destroy(&cs)
+		testing.expect_value(t, cs.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(cs.stderr, "symlink"))
+
+		cst := _run_capture({"skill", "status", "--dir", sym_with_slash}, p, alloc)
+		defer _capture_destroy(&cst)
+		testing.expect_value(t, cst.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(cst.stderr, "symlink"))
+
+		mimir_escaped, _ := os.join_path({ext_dir, "mimir"}, alloc)
+		defer delete(mimir_escaped, alloc)
+		testing.expect(t, !os.exists(mimir_escaped), "trailing-slash symlink must never be dereferenced into ext_dir")
+	}
+
+	// 2. Symlinked ancestor directory bypass on BOTH absolute `--dir /repo/.agents/skills`
+	//    AND relative `..` `--dir ../../.agents/skills` (from nested subdir) AND outside `../other/.agents/skills`.
+	{
+		repo, _ := os.join_path({tmp_root, "ancestor_repo"}, alloc)
+		defer delete(repo, alloc)
+		nested, _ := os.join_path({repo, "src", "nested"}, alloc)
+		defer delete(nested, alloc)
+		testing.expect_value(t, os.make_directory_all(nested), nil)
+		_write_file(t, repo, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+`, alloc)
+
+		// Plant symlink at `<repo>/.agents` -> `ext_dir`
+		agents_link, _ := os.join_path({repo, ".agents"}, alloc)
+		defer delete(agents_link, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, agents_link), nil)
+
+		abs_target, _ := os.join_path({repo, ".agents", "skills"}, alloc)
+		defer delete(abs_target, alloc)
+
+		// 2a. Absolute path inside repo with symlinked `.agents` ancestor.
+		c_abs := _run_capture({"skill", "sync", "--dir", abs_target}, repo, alloc)
+		defer _capture_destroy(&c_abs)
+		testing.expect_value(t, c_abs.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c_abs.stderr, "symlink"))
+
+		// 2b. Relative `../../.agents/skills` from `src/nested`.
+		c_rel := _run_capture({"skill", "sync", "--dir", "../../.agents/skills"}, nested, alloc)
+		defer _capture_destroy(&c_rel)
+		testing.expect_value(t, c_rel.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c_rel.stderr, "symlink"))
+
+		// 2c. Relative `../other/.agents/skills` stepping outside repo where `other/.agents` is a symlink.
+		other_dir, _ := os.join_path({tmp_root, "other"}, alloc)
+		defer delete(other_dir, alloc)
+		testing.expect_value(t, os.make_directory(other_dir), nil)
+		other_agents_link, _ := os.join_path({other_dir, ".agents"}, alloc)
+		defer delete(other_agents_link, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, other_agents_link), nil)
+
+		c_out := _run_capture({"skill", "sync", "--dir", "../other/.agents/skills"}, repo, alloc)
+		defer _capture_destroy(&c_out)
+		testing.expect_value(t, c_out.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c_out.stderr, "symlink"))
+
+		skills_escaped, _ := os.join_path({ext_dir, "skills"}, alloc)
+		defer delete(skills_escaped, alloc)
+		testing.expect(t, !os.exists(skills_escaped), "ancestor symlink must never allow creating skills/ inside ext_dir")
+	}
+
+	// 3. Symlinked `odin-modern` pack directory MUST report `"outdated"` (NOT `"kept_user"`) in `mimir skill status --json`.
+	{
+		p, _ := os.join_path({tmp_root, "sym_odin_status"}, alloc)
+		defer delete(p, alloc)
+		skills_dir, _ := os.join_path({p, ".agents", "skills"}, alloc)
+		defer delete(skills_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(skills_dir), nil)
+
+		odin_link, _ := os.join_path({skills_dir, "odin-modern"}, alloc)
+		defer delete(odin_link, alloc)
+		testing.expect_value(t, os.symlink(ext_dir, odin_link), nil)
+
+		cj := _run_capture({"skill", "status", "--json"}, p, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(cj.stdout, `{"name":"odin-modern","status":"outdated","path":".agents/skills/odin-modern"}`), "expected outdated for symlinked odin-modern, got: %s", cj.stdout)
+		testing.expect(t, !strings.contains(cj.stdout, `"kept_user"`), "symlinked odin-modern must not report kept_user")
+	}
+
+	// 4. Single-wildcard `[workspace].ignore = ["src/*"]` with `include = ["src/**"]` and `dir = "src/skills"`
+	//    MUST still report `workspace_overlap: true` (matches `packages/workspace/walk.odin`).
+	{
+		p, _ := os.join_path({tmp_root, "wildcard_ignore"}, alloc)
+		defer delete(p, alloc)
+		_write_file(t, p, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = ["src/*"]
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "src/skills"
+packs = ["mimir"]
+`, alloc)
+
+		cj := _run_capture({"skill", "status", "--json"}, p, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(cj.stdout, `"workspace_overlap":true`), "expected workspace_overlap:true with ignore=[\"src/*\"], got: %s", cj.stdout)
+
+		cs := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&cs)
+		testing.expect_value(t, cs.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cs.stderr, "src/skills/**"))
+	}
+
+	// 5. `packs = []` reports `workspace_overlap = false`, and `packs = ["odin-modern"]` + `--no-odin`
+	//    prints `(skipped by --no-odin)`.
+	{
+		p_empty, _ := os.join_path({tmp_root, "empty_packs_ov"}, alloc)
+		defer delete(p_empty, alloc)
+		_write_file(t, p_empty, {"mimir.toml"}, `[workspace]
+include = ["specs/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = []
+`, alloc)
+
+		cj := _run_capture({"skill", "status", "--json"}, p_empty, alloc)
+		defer _capture_destroy(&cj)
+		testing.expect_value(t, cj.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(cj.stdout, `"workspace_overlap":false`), "packs = [] must report workspace_overlap:false, got: %s", cj.stdout)
+
+		cs := _run_capture({"skill", "sync"}, p_empty, alloc)
+		defer _capture_destroy(&cs)
+		testing.expect_value(t, cs.code, Exit_Code.Ok)
+		testing.expect_value(t, len(cs.stderr), 0)
+		testing.expect_value(t, cs.stdout, "ok: synced 0 skill packs -> specs/skills (packs = [])\n")
+
+		p_odin_only, _ := os.join_path({tmp_root, "odin_only_skip"}, alloc)
+		defer delete(p_odin_only, alloc)
+		_write_file(t, p_odin_only, {"mimir.toml"}, `[workspace]
+include = ["specs/**"]
+ignore = []
+respect_gitignore = true
+threads = 0
+
+[skill]
+dir = "specs/skills"
+packs = ["odin-modern"]
+`, alloc)
+
+		c_skip := _run_capture({"skill", "sync", "--no-odin"}, p_odin_only, alloc)
+		defer _capture_destroy(&c_skip)
+		testing.expect_value(t, c_skip.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c_skip.stderr), 0)
+		testing.expect_value(t, c_skip.stdout, "ok: synced 0 skill packs -> specs/skills (skipped by --no-odin)\n")
+	}
+
+	// 6. Verify non-regular/symlinked target file error path writes full path safely (UAF regression under ASan).
+	{
+		p, _ := os.join_path({tmp_root, "uaf_file_sym"}, alloc)
+		defer delete(p, alloc)
+		mimir_dir, _ := os.join_path({p, ".agents", "skills", "mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect_value(t, os.make_directory_all(mimir_dir), nil)
+		ext_s, _ := os.join_path({ext_dir, "sentinel.txt"}, alloc)
+		defer delete(ext_s, alloc)
+		link_skill, _ := os.join_path({mimir_dir, "SKILL.md"}, alloc)
+		defer delete(link_skill, alloc)
+		testing.expect_value(t, os.symlink(ext_s, link_skill), nil)
+
+		c := _run_capture({"skill", "sync"}, p, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.IO_Error)
+		testing.expect(t, strings.contains(c.stderr, "not a regular file"))
+		testing.expect(t, strings.contains(c.stderr, "SKILL.md"))
+	}
+
+	// Verify external sentinel remained byte-for-byte untouched.
+	{
+		ext_s, _ := os.join_path({ext_dir, "sentinel.txt"}, alloc)
+		defer delete(ext_s, alloc)
+		data, err := os.read_entire_file(ext_s, alloc)
+		testing.expect_value(t, err, nil)
+		defer delete(data, alloc)
+		testing.expect_value(t, string(data), ext_sentinel)
 	}
 }
