@@ -273,12 +273,12 @@ test_w4_distributive_conditional_error_base_check_as_any :: proc(t: ^testing.T) 
 	sample_t := _w4a_lookup_global_type(c, "Sample")
 	testing.expect_value(t, ct.store_kind(&c.store, sample_t), ct.Type_Kind.Conditional)
 
-	// Non-abort `base_check == TYPE_ERROR` treats `base_check = TYPE_ANY`, yielding `number | boolean`.
+	// Non-abort `base_check == TYPE_ERROR` short-circuits directly to `TYPE_ERROR`
+	// (matching `tsgo` `getConditionalType`), without distributing as `any`.
 	dist_c := get_constraint_of_distributive_conditional_type(c, sample_t)
-	num_or_bool, _ := ct.make_union2(&c.store, ct.TYPE_NUMBER, ct.TYPE_BOOLEAN)
-	testing.expect_value(t, dist_c, num_or_bool)
+	testing.expect_value(t, dist_c, ct.TYPE_ERROR)
 
-	// Under OOM / abort flags, `TYPE_ERROR` MUST NOT be coerced to `any`.
+	// Under OOM / abort flags, `TYPE_ERROR` MUST return `TYPE_NONE` (not mask abort).
 	c.oom = true
 	dist_oom := get_constraint_of_distributive_conditional_type(c, sample_t)
 	c.oom = false

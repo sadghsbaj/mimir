@@ -563,7 +563,8 @@ _eval_conditional_loop :: proc(
 								}
 							}
 						}
-					} else if ct.store_kind(&c.store, inst_check) == .Object &&
+					} else if (ct.store_kind(&c.store, inst_check) == .Object ||
+							ct.store_kind(&c.store, inst_check) == .Intersection) &&
 						_is_definite_false_distributive_object(c, inst_check, inst_ext) {
 						branch_is_true = false
 						decided = true
@@ -656,11 +657,15 @@ _eval_conditional_loop :: proc(
 								c.diags = nil
 								perm_ext := _get_permissive_instantiation(c, inst_ext_pattern, 0)
 								if perm_ext != ct.TYPE_WILDCARD && perm_ext != ct.TYPE_ANY && perm_ext != ct.TYPE_UNKNOWN {
-									if ct.store_kind(&c.store, inst_check) == .Object {
+									inst_k := ct.store_kind(&c.store, inst_check)
+									if inst_k == .Object {
 										if _is_definite_false_distributive_object(c, inst_check, perm_ext) {
 											branch_is_true = false
 											decided = true
 										}
+									} else if inst_k == .Intersection && _is_definite_false_distributive_object(c, inst_check, perm_ext) {
+										branch_is_true = false
+										decided = true
 									} else {
 										perm_check := _get_permissive_instantiation(c, inst_check, 0)
 										if perm_check != ct.TYPE_WILDCARD && !_is_assignable_in_conditional(c, perm_check, perm_ext) {
@@ -2481,7 +2486,7 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 		if c.instantiation_limit_hits > hits_before || c.oom || c.file_aborted || c.store.budget_exceeded {
 			return ct.TYPE_NONE
 		}
-		base_check = ct.TYPE_ANY
+		return ct.TYPE_ERROR
 	}
 	if base_check == ct.TYPE_NONE || base_check == inst_check || base_check == ct.TYPE_UNKNOWN {
 		return ct.TYPE_NONE
@@ -2500,6 +2505,24 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 	defer c.eval_depth -= 1
 
 	inst_ext := instantiate_type(c, data.extends_type, data.mapper)
+	if len(data.infer_params) == 0 && inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
+		base_check != ct.TYPE_ANY && inst_check != ct.TYPE_ANY {
+		true_is_never := data.true_type == ct.TYPE_NEVER
+		if !true_is_never && data.true_type == ct.TYPE_NONE {
+			if t_ast, _, ok := _get_conditional_branch_ast(c, data.decl, true); ok && t_ast != nil {
+				_, true_is_never = _unwrap_paren_type_ast(t_ast).(^ast.Ts_Never_Keyword)
+			}
+		}
+		if true_is_never {
+			saved_diags_nv := c.diags
+			c.diags = nil
+			chk_sub := is_type_assignable_to(c, inst_check, inst_ext)
+			c.diags = saved_diags_nv
+			if chk_sub {
+				return ct.TYPE_NEVER
+			}
+		}
+	}
 	if _ext_has_strict_unit_subtype(c, base_check, inst_ext) {
 		return ct.TYPE_NONE
 	}
@@ -2524,8 +2547,18 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 	saved_diags := c.diags
 	c.diags = nil
 	res := _eval_conditional_loop(c, ct.TYPE_NONE, data, dist_mapper, TAIL_RECURSION_CAP - 8, force_dist_union = force_dist)
+	if res == ct.TYPE_NEVER {
+		keep_never := len(data.infer_params) == 0 &&
+			inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
+			is_type_assignable_to(c, base_check, inst_ext)
+		c.diags = saved_diags
+		if keep_never {
+			return ct.TYPE_NEVER
+		}
+		return ct.TYPE_NONE
+	}
 	c.diags = saved_diags
-	if res == cond_id || res == ct.TYPE_NONE || res == ct.TYPE_ERROR || res == ct.TYPE_NEVER {
+	if res == cond_id || res == ct.TYPE_NONE || res == ct.TYPE_ERROR {
 		return ct.TYPE_NONE
 	}
 	return res
@@ -2992,55 +3025,61 @@ _get_conditional_base_constraint_rec :: proc(
 		saved_visited_d := act.visited_nodes
 		saved_cutoff_d := act.hit_depth_cutoff
 		saved_cycle_d := act.hit_cycle
+		hits_before_d := c.instantiation_limit_hits
 		if dist_c := get_constraint_of_distributive_conditional_type(c, cond_id, act); dist_c != ct.TYPE_NONE && dist_c != cond_id {
-			dist_same_decl := false
-			if decl != binder.NODE_REF_NONE {
-				if ct.store_kind(&c.store, dist_c) == .Conditional {
-					if dcd := ct.store_conditional(&c.store, dist_c); dcd != nil && dcd.decl == decl {
-						dist_same_decl = true
-					}
-				} else if ct.store_kind(&c.store, dist_c) == .Union {
-					if du := ct.store_union(&c.store, dist_c); du != nil {
-						for dm in du.types {
-							if ct.store_kind(&c.store, dm) == .Conditional {
-								if dcd := ct.store_conditional(&c.store, dm); dcd != nil && dcd.decl == decl {
-									dist_same_decl = true
-									break
+			if dist_c == ct.TYPE_ERROR && c.instantiation_limit_hits == hits_before_d && !c.oom && !c.file_aborted && !c.store.budget_exceeded {
+				res = ct.TYPE_ERROR
+				used_dist = true
+			} else {
+				dist_same_decl := false
+				if decl != binder.NODE_REF_NONE {
+					if ct.store_kind(&c.store, dist_c) == .Conditional {
+						if dcd := ct.store_conditional(&c.store, dist_c); dcd != nil && dcd.decl == decl {
+							dist_same_decl = true
+						}
+					} else if ct.store_kind(&c.store, dist_c) == .Union {
+						if du := ct.store_union(&c.store, dist_c); du != nil {
+							for dm in du.types {
+								if ct.store_kind(&c.store, dm) == .Conditional {
+									if dcd := ct.store_conditional(&c.store, dm); dcd != nil && dcd.decl == decl {
+										dist_same_decl = true
+										break
+									}
 								}
 							}
 						}
 					}
 				}
-			}
-			if !dist_same_decl {
-				act.decls[my_idx] = decl
-				cycle_before_d := act.hit_cycle
-				dist_res := _resolve_branch_base_constraint(c, dist_c, act, depth + 1)
-				d_hit_cycle := act.hit_cycle && !cycle_before_d
-				// If a distributive `X extends U ? X : F` collapsed to `any` solely because
-				// `base_check(X) == any`, fall through to Step 2 so `ext_cap` (`U`) caps the
-				// true branch (e.g. `Assume<X, Target>`) while explicit `any` branches stay `any`.
-				dist_uncapped_any := dist_res == ct.TYPE_ANY &&
-					len(cd.infer_params) == 0 &&
-					_is_cond_true_branch_check_type(c, cd, inst_check) &&
-					_resolve_true_branch_ext_cap(c, cd) != ct.TYPE_NONE
-				if dist_res != ct.TYPE_NONE && dist_res != ct.TYPE_UNKNOWN && dist_res != ct.TYPE_ERROR &&
-					!dist_uncapped_any &&
-					!(dist_res == ct.TYPE_NEVER && d_hit_cycle && dist_c != ct.TYPE_NEVER) {
-					res = dist_res
-					used_dist = true
-				}
-				if !used_dist {
-					act.decls[my_idx] = binder.NODE_REF_NONE
-				}
-			} else if ct.store_kind(&c.store, inst_check) == .Index && ct.store_kind(&c.store, dist_c) == .Conditional {
-				// Distributive conditional over `keyof MappedWithAs` (e.g. `Exclude<keyof OmitIdx<T>, never>`)
-				// simplified its check type to `keyof T` (`Exclude<keyof T, never>`): use `dist_c`'s
-				// default constraint (`keyof T`) without re-entering the same conditional decl!
-				if def_d := get_conditional_default_constraint(c, dist_c); def_d != ct.TYPE_NONE &&
-					def_d != ct.TYPE_UNKNOWN && def_d != ct.TYPE_ERROR && def_d != dist_c && def_d != cond_id {
-					res = def_d
-					used_dist = true
+				if !dist_same_decl {
+					act.decls[my_idx] = decl
+					cycle_before_d := act.hit_cycle
+					dist_res := _resolve_branch_base_constraint(c, dist_c, act, depth + 1)
+					d_hit_cycle := act.hit_cycle && !cycle_before_d
+					// If a distributive `X extends U ? X : F` collapsed to `any` solely because
+					// `base_check(X) == any`, fall through to Step 2 so `ext_cap` (`U`) caps the
+					// true branch (e.g. `Assume<X, Target>`) while explicit `any` branches stay `any`.
+					dist_uncapped_any := dist_res == ct.TYPE_ANY &&
+						len(cd.infer_params) == 0 &&
+						_is_cond_true_branch_check_type(c, cd, inst_check) &&
+						_resolve_true_branch_ext_cap(c, cd) != ct.TYPE_NONE
+					if dist_res != ct.TYPE_NONE && dist_res != ct.TYPE_UNKNOWN && dist_res != ct.TYPE_ERROR &&
+						!dist_uncapped_any &&
+						!(dist_res == ct.TYPE_NEVER && d_hit_cycle && dist_c != ct.TYPE_NEVER) {
+						res = dist_res
+						used_dist = true
+					}
+					if !used_dist {
+						act.decls[my_idx] = binder.NODE_REF_NONE
+					}
+				} else if ct.store_kind(&c.store, inst_check) == .Index && ct.store_kind(&c.store, dist_c) == .Conditional {
+					// Distributive conditional over `keyof MappedWithAs` (e.g. `Exclude<keyof OmitIdx<T>, never>`)
+					// simplified its check type to `keyof T` (`Exclude<keyof T, never>`): use `dist_c`'s
+					// default constraint (`keyof T`) without re-entering the same conditional decl!
+					if def_d := get_conditional_default_constraint(c, dist_c); def_d != ct.TYPE_NONE &&
+						def_d != ct.TYPE_UNKNOWN && def_d != ct.TYPE_ERROR && def_d != dist_c && def_d != cond_id {
+						res = def_d
+						used_dist = true
+					}
 				}
 			}
 		}
@@ -3304,17 +3343,83 @@ _is_simple_exclude_extract_conditional :: proc(
 	return false
 }
 
-// Sound early definitely-false check for a concrete non-distributable `.Object` in a distributive
-// conditional (`ActorLogic<S> extends (...args: any[]) => any` -> `false` because `ActorLogic<S>`
-// has 0 call signatures), strictly guarded against unresolved/empty objects, `any` base types,
-// generic/`any` index signatures, and unreplaced anonymous-object type variables.
+// Sound early definitely-false check for a concrete non-distributable `.Object` (or `.Intersection`
+// of non-empty `.Object`s) in a distributive conditional (`ActorLogic<S> extends (...args: any[]) => any`
+// -> `false` because `ActorLogic<S>` has 0 call signatures), strictly guarded against unresolved/empty
+// objects, `any` base types, generic/`any` index signatures, and unreplaced anonymous-object type variables.
 @(private = "file", require_results)
 _is_definite_false_distributive_object :: proc(c: ^Checker, inst_check, inst_ext: ct.Type_Id) -> bool {
 	if c.members_resolving_depth > 0 || len(c.pending_heritage_merges) > 0 {
 		return false
 	}
 	oh := ct.store_header(&c.store, inst_check)
-	if oh == nil || oh.kind != .Object || (.Members_Resolving in oh.object_flags) {
+	if oh == nil {
+		return false
+	}
+	if oh.kind == .Intersection {
+		inter := ct.store_intersection(&c.store, inst_check)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(inter.types) {
+			return false
+		}
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		has_calls := false
+		has_ctors := false
+		for m in members {
+			mh_in := ct.store_header(&c.store, m)
+			if mh_in == nil || mh_in.kind != .Object || (.Members_Resolving in mh_in.object_flags) {
+				return false
+			}
+			mem_obj := m
+			if (.Reference in mh_in.object_flags) && (.Members_Resolved not_in mh_in.object_flags) {
+				robj := ct.store_object(&c.store, m)
+				if robj == nil || robj.target == ct.TYPE_NONE {
+					return false
+				}
+				mem_obj = robj.target
+			}
+			ensure_object_members_resolved(c, mem_obj)
+			mh := ct.store_header(&c.store, mem_obj)
+			if mh == nil || (.Members_Resolved not_in mh.object_flags) || (.Members_Resolving in mh.object_flags) {
+				return false
+			}
+			mobj := ct.store_object(&c.store, mem_obj)
+			if mobj == nil {
+				return false
+			}
+			props := ct.object_props(&c.store, mobj)
+			calls := ct.object_call_sigs(&c.store, mobj)
+			ctors := ct.object_construct_sigs(&c.store, mobj)
+			idxs := ct.object_index_infos(&c.store, mobj)
+			if len(props) == 0 && len(calls) == 0 && len(ctors) == 0 && len(idxs) == 0 {
+				return false
+			}
+			for b in ct.object_base_types(&c.store, mobj) {
+				if b == ct.TYPE_ANY || b == ct.TYPE_ERROR || ct.store_kind(&c.store, b) == .Type_Parameter {
+					return false
+				}
+			}
+			for ii in idxs {
+				if ii.value_type == ct.TYPE_ANY || could_contain_type_variables(c, ii.key_type) || could_contain_type_variables(c, ii.value_type) {
+					return false
+				}
+			}
+			if len(calls) > 0 {
+				has_calls = true
+			}
+			if len(ctors) > 0 {
+				has_ctors = true
+			}
+		}
+		return _target_requires_missing_signatures(c, inst_ext, has_calls, has_ctors)
+	}
+	if oh.kind != .Object || (.Members_Resolving in oh.object_flags) {
 		return false
 	}
 	is_ref := .Reference in oh.object_flags

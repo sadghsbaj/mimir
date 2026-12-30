@@ -556,7 +556,8 @@ get_property_of_mapped_type :: proc(
 		if hh == nil {
 			return {}, false, false, false
 		}
-		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} ||
+			(hh.kind == .Intersection && _has_instantiable_key_source(c, hs, 0)) {
 			// P7: For homomorphic mapped types over instantiable intersections (e.g.
 			// `Partial<Base<F, D> & Cond<F>>`), look up `key_atom` across concrete/resolved
 			// constituents of `hs` before falling back to `base_hs`!
@@ -678,7 +679,8 @@ get_property_of_mapped_type :: proc(
 			// where `T extends any[]` -> `Box<any>[]`, providing `.pop()`, `.concat()`, etc.).
 			base_hs := get_base_constraint_type(c, hs)
 			if base_hs != ct.TYPE_NONE && base_hs != hs && base_hs != ct.TYPE_UNKNOWN && base_hs != ct.TYPE_ANY &&
-				(ct.store_flags(&c.store, base_hs) & ct.TYPE_FLAGS_INSTANTIABLE) == {} {
+				(ct.store_flags(&c.store, base_hs) & ct.TYPE_FLAGS_INSTANTIABLE) == {} &&
+				!(ct.store_kind(&c.store, base_hs) == .Intersection && _has_instantiable_key_source(c, base_hs, 0)) {
 				base_mapped := _eval_homomorphic_mapped_for_source(c, data, base_hs)
 				if base_mapped != ct.TYPE_NONE && base_mapped != mapped_id {
 					if p, ok := get_property_of_type(c, base_mapped, key_atom); ok {
@@ -833,6 +835,11 @@ get_property_of_mapped_type :: proc(
 			if hom_s, has_hs := _steady_type_map_get(&c.mapped_homomorphic_src, mapped_id); has_hs && hom_s != ct.TYPE_NONE {
 				if orig, orig_ok := get_property_of_type(c, hom_s, key_atom); orig_ok {
 					pflags = orig.flags & {.Optional, .Readonly}
+					if ct.store_kind(&c.store, val_t) == .Indexed_Access &&
+						ct.store_kind(&c.store, _unwrap_algebra_wrapper(c, hom_s)) == .Intersection &&
+						_is_homomorphic_direct_indexed_template(c, data, hom_s) {
+						val_t = orig.type_id
+					}
 				}
 			}
 			switch data.readonly_mod {
@@ -886,6 +893,10 @@ get_property_of_mapped_type :: proc(
 			if c.opts.exact_optional_property_types && (.Optional in orig.flags) &&
 				_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
 				val_t = orig.type_id
+			} else if ct.store_kind(&c.store, val_t) == .Indexed_Access &&
+				ct.store_kind(&c.store, _unwrap_algebra_wrapper(c, homomorphic_src)) == .Intersection &&
+				_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
+				val_t = orig.type_id
 			}
 		}
 	}
@@ -935,11 +946,12 @@ _is_homomorphic_direct_indexed_template :: proc(
 	if ia == nil || ia.index_type != data.type_param {
 		return false
 	}
-	if ia.object_type == homomorphic_src {
+	hs := _unwrap_algebra_wrapper(c, homomorphic_src)
+	if _unwrap_algebra_wrapper(c, ia.object_type) == hs {
 		return true
 	}
 	if data.mapper != ct.MAPPER_ID_NONE {
-		return instantiate_type(c, ia.object_type, data.mapper) == homomorphic_src
+		return _unwrap_algebra_wrapper(c, instantiate_type(c, ia.object_type, data.mapper)) == hs
 	}
 	return false
 }
@@ -994,7 +1006,8 @@ get_index_value_of_mapped_type :: proc(
 		if hh == nil {
 			return ct.TYPE_NONE, false, false
 		}
-		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} ||
+			(hh.kind == .Intersection && _has_instantiable_key_source(c, hs, 0)) {
 			// Homomorphic array/tuple mapped type (`{ [I in keyof K]: F<K[I]> }` where `K extends unknown[]`):
 			// numeric indexing resolves by substituting `I := number` into the template!
 			// Also project string/symbol/explicit-number index signatures when the non-nullish base
@@ -1782,8 +1795,11 @@ _eval_homomorphic_mapped_for_source :: proc(
 	defer c.mapped_eval_depth -= 1
 
 	sub_con: ct.Type_Id
-	if defer_objects && data.name_type == ct.TYPE_NONE && ct.store_kind(&c.store, _unwrap_algebra_wrapper(c, src)) == .Object {
-		sub_con, _ = ct.make_index_type(&c.store, _unwrap_algebra_wrapper(c, src))
+	unwrapped_src := _unwrap_algebra_wrapper(c, src)
+	src_k := ct.store_kind(&c.store, unwrapped_src)
+	if defer_objects && data.name_type == ct.TYPE_NONE &&
+		(src_k == .Object || (src_k == .Intersection && _has_instantiable_key_source(c, unwrapped_src, 0))) {
+		sub_con, _ = ct.make_index_type(&c.store, unwrapped_src)
 	} else {
 		sub_con = eval_keyof_type(c, src)
 	}
