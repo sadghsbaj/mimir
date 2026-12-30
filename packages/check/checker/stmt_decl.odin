@@ -2756,7 +2756,7 @@ _collect_expando_props_after_node :: proc(
 }
 
 @(private = "file", require_results)
-_is_type_assertion_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+_stmt_expando_is_type_assertion :: proc "contextless" (expr: ast.Expr) -> bool {
 	if expr == nil {
 		return false
 	}
@@ -2768,7 +2768,7 @@ _is_type_assertion_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_widen_mutable_unique_symbol :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+_stmt_expando_widen_unique_symbol :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
 	if t == ct.TYPE_NONE || depth >= 8 {
 		return t
 	}
@@ -2797,7 +2797,7 @@ _widen_mutable_unique_symbol :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0)
 			delete(snap, c.heap_alloc)
 		}
 		for &m in snap {
-			m = _widen_mutable_unique_symbol(c, m, depth + 1)
+			m = _stmt_expando_widen_unique_symbol(c, m, depth + 1)
 		}
 		res, _ := ct.make_union(&c.store, snap)
 		return res
@@ -2835,8 +2835,8 @@ _collect_expando_from_stmt_expr :: proc(
 			c.diags = save_diags
 			if prop_ctx == ct.TYPE_NONE {
 				rhs_t = widen_fresh_type(c, rhs_t)
-				if !_is_type_assertion_expr(ae.right) {
-					rhs_t = _widen_mutable_unique_symbol(c, rhs_t)
+				if !_stmt_expando_is_type_assertion(ae.right) {
+					rhs_t = _stmt_expando_widen_unique_symbol(c, rhs_t)
 				}
 			}
 			replaced := false

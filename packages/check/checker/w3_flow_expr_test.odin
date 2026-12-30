@@ -742,3 +742,35 @@ test_w3_perf9_jsdoc_typedef_fast_path :: proc(t: ^testing.T) {
 	defer check_memory_result_destroy(&neg)
 	_w3_expect_code(t, &neg, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "perf9_jsdoc_typedef_mismatch")
 }
+
+// =============================================================================
+// 16. P3-A: Unresolved Import / Error Index Emits TS7053 on Concrete Objects
+// =============================================================================
+
+@(test)
+test_w3_p3a_error_index_emits_ts7053_on_concrete_object :: proc(t: ^testing.T) {
+	cfg := program.default_load_config()
+	res := _w3_check(`
+		import { getAxis, missingObj } from "nonexistent-pkg";
+		interface State { x: number; y: number; }
+		declare const state: State;
+		declare const arr: number[];
+		declare const dict: Record<string, number>;
+		const axis = getAxis();
+		const v1 = state[axis];
+		const v2 = arr[axis];
+		const v3 = dict[axis];
+		const v4 = missingObj[axis];
+		void v1; void v2; void v3; void v4;
+	`, cfg)
+	defer check_memory_result_destroy(&res)
+	_w3_expect_code(t, &res, diag.DIAG_T_CANNOT_FIND_MODULE, "p3a_missing_module")
+	// Exactly 1 TS7053 (on `state[axis]`), zero cascading TS7053 on `arr[axis]`, `dict[axis]`, or `missingObj[axis]`!
+	idx_errs := 0
+	for d in res.diags.items {
+		if d.code == diag.DIAG_T_INVALID_INDEX {
+			idx_errs += 1
+		}
+	}
+	testing.expect_value(t, idx_errs, 1)
+}

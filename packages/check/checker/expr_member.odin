@@ -238,8 +238,11 @@ _check_computed_member :: proc(
 		emit_diag(c, file_id, ast.expr_span(e.expression), diag.DIAG_T_INVALID_INDEX, "const_enum_non_literal_index", type_string(c, effective_obj), type_string(c, idx_t))
 		return ct.TYPE_ERROR
 	}
+	// In TypeScript (`tsgo`), `errorType` carries `TypeFlags.Any`, so indexing a concrete object
+	// without an index signature by an error type (e.g. unresolved import value) still reports
+	// TS7053 under `noImplicitAny` while arrays/tuples/index-signature objects succeed cleanly.
 	if idx_t == ct.TYPE_ERROR {
-		return ct.TYPE_ANY
+		idx_t = ct.TYPE_ANY
 	}
 
 	res_t := _lookup_element_access(c, file_id, e.span, effective_obj, idx_t, e.expression, e.id)
@@ -765,7 +768,7 @@ _lookup_element_access_inner :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	span: sp.Span,
-	obj_t, idx_t: ct.Type_Id,
+	obj_t, idx_t_in: ct.Type_Id,
 	idx_expr: ast.Expr,
 	access_node: syntax.Node_Id,
 	report_errors: bool,
@@ -773,8 +776,9 @@ _lookup_element_access_inner :: proc(
 	if obj_t == ct.TYPE_ANY || obj_t == ct.TYPE_ERROR || obj_t == ct.TYPE_NEVER || obj_t == ct.TYPE_SILENT_NEVER {
 		return obj_t, true
 	}
+	idx_t := idx_t_in
 	if idx_t == ct.TYPE_ERROR {
-		return ct.TYPE_ERROR, true
+		idx_t = ct.TYPE_ANY
 	}
 	// Indexing any type by `never` cleanly yields `never` without emitting `invalid_index_access`.
 	if idx_t == ct.TYPE_NEVER || idx_t == ct.TYPE_SILENT_NEVER {
