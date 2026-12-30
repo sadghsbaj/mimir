@@ -1045,8 +1045,13 @@ _callable_has_literal_preferring_return :: proc(c: ^Checker, pt: ct.Type_Id, tpa
 			continue
 		}
 		rt := sig.return_type
-		if _context_prefers_literal(c, rt) {
+		if _context_prefers_literal(c, rt) || _type_has_tuple_constituent(c, rt) {
 			return true
+		}
+		if ct.store_kind(&c.store, rt) == .Type_Parameter {
+			if con := get_type_param_constraint(c, rt); con != ct.TYPE_NONE && _type_has_tuple_constituent(c, con) {
+				return true
+			}
 		}
 		for tp in tparams {
 			if rt == tp && _type_param_prefers_literal(c, tp) {

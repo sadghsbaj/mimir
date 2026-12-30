@@ -1173,7 +1173,7 @@ _combine_union_or_inter_signatures :: proc(
 
 	combined_ret: ct.Type_Id
 	if is_union {
-		combined_ret, _ = ct.make_union(&c.store, ret_buf[:n])
+		combined_ret = _reduce_union_by_subtype(c, ret_buf[:n])
 	} else {
 		// For intersected contextual signatures, intersect non-void return types; if disjoint
 		// primitives collapse to `never`, avoid poisoning contextual return typing with `never`.
@@ -1254,10 +1254,136 @@ _combine_union_or_inter_signatures :: proc(
 	return synth_sid, true
 }
 
+// Subtype-reduce a union type (`UnionReduction.Subtype`, matching `tsgo`
+// `combineUnionOrIntersectionMemberSignatures`), e.g. `unknown[] | never[]` -> `unknown[]`.
+@(private = "file", require_results)
+_reduce_union_by_subtype :: proc(c: ^Checker, types: []ct.Type_Id) -> ct.Type_Id {
+	raw_u, _ := ct.make_union(&c.store, types)
+	if ct.store_kind(&c.store, raw_u) != .Union {
+		return raw_u
+	}
+	u := ct.store_union(&c.store, raw_u)
+	if u == nil || len(u.types) < 2 || len(u.types) > 32 {
+		return raw_u
+	}
+	m_buf: [32]ct.Type_Id = ---
+	m_len := len(u.types)
+	copy(m_buf[:m_len], u.types[:m_len])
+	members := m_buf[:m_len]
+
+	removed: [32]bool
+	any_removed := false
+	for i in 0 ..< m_len {
+		for j in 0 ..< m_len {
+			if i == j || removed[j] {
+				continue
+			}
+			if _can_subtype_reduce_union_pair(c, members[i], members[j]) {
+				// On mutual subtype equivalence, keep the leftmost constituent deterministically.
+				if j > i && _can_subtype_reduce_union_pair(c, members[j], members[i]) {
+					continue
+				}
+				removed[i] = true
+				any_removed = true
+				break
+			}
+		}
+	}
+	if !any_removed {
+		return raw_u
+	}
+	kept_buf: [32]ct.Type_Id = ---
+	kept_n := 0
+	for i in 0 ..< m_len {
+		if !removed[i] {
+			kept_buf[kept_n] = members[i]
+			kept_n += 1
+		}
+	}
+	if kept_n == 0 {
+		return raw_u
+	}
+	if kept_n == 1 {
+		return kept_buf[0]
+	}
+	res, _ := ct.make_union(&c.store, kept_buf[:kept_n])
+	return res
+}
+
+@(private = "file", require_results)
+_sigs_are_identical :: proc(c: ^Checker, a_id, b_id: ct.Sig_Id) -> bool {
+	if a_id == b_id {
+		return true
+	}
+	if !_sigs_have_identical_params(c, a_id, b_id, false) {
+		return false
+	}
+	sa := ct.store_signature(&c.store, a_id)
+	sb := ct.store_signature(&c.store, b_id)
+	if sa == nil || sb == nil {
+		return false
+	}
+	a := sa^
+	b := sb^
+	if a.predicate.kind != b.predicate.kind {
+		return false
+	}
+	if a.predicate.kind != .None && a.predicate.param_index != b.predicate.param_index {
+		return false
+	}
+	mapper := ct.MAPPER_ID_NONE
+	if len(a.type_params) > 0 {
+		m, m_err := ct.make_array_mapper(&c.store, b.type_params, a.type_params)
+		if m_err != nil {
+			return false
+		}
+		mapper = m
+	}
+	if (a.this_param == ct.TYPE_NONE) != (b.this_param == ct.TYPE_NONE) {
+		return false
+	}
+	if a.this_param != ct.TYPE_NONE {
+		bt := instantiate_type(c, b.this_param, mapper) if mapper != ct.MAPPER_ID_NONE else b.this_param
+		if !is_type_identical_to(c, a.this_param, bt) {
+			return false
+		}
+	}
+	br := instantiate_type(c, b.return_type, mapper) if (mapper != ct.MAPPER_ID_NONE && b.return_type != ct.TYPE_NONE) else b.return_type
+	if !is_type_identical_to(c, a.return_type, br) {
+		return false
+	}
+	if a.predicate.kind != .None {
+		if (a.predicate.type_id == ct.TYPE_NONE) != (b.predicate.type_id == ct.TYPE_NONE) {
+			return false
+		}
+		if a.predicate.type_id != ct.TYPE_NONE {
+			bp := instantiate_type(c, b.predicate.type_id, mapper) if mapper != ct.MAPPER_ID_NONE else b.predicate.type_id
+			if !is_type_identical_to(c, a.predicate.type_id, bp) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_sig_lists_identical :: proc(c: ^Checker, a, b: []ct.Sig_Id) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if !_sigs_are_identical(c, a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // TS 3.3+ union-of-callables synthesis (`tsgo` `getUnionSignatures`):
-// 1. Pass 1: find signatures whose parameter list & type parameters match identically across
+// 1. Deduplicate identical constituent signature lists (`tsgo` `getUnionSignatures`).
+// 2. Pass 1: find signatures whose parameter list & type parameters match identically across
 //    every union constituent (e.g. `HTMLElement.addEventListener | SVGElement.addEventListener`).
-// 2. Pass 2: if Pass 1 finds none, combine compatible signatures (including generic ones!)
+// 3. Pass 2: if Pass 1 finds none, combine compatible signatures (including generic ones!)
 //    intersecting parameters (with `TYPE_UNKNOWN` padding for shorter sigs) and unioning returns.
 @(private = "file")
 _collect_union_signatures_buf :: proc(
@@ -1282,8 +1408,6 @@ _collect_union_signatures_buf :: proc(
 		}
 	}
 
-	idx_over_one := 0
-	count_over_one := 0
 	for m, i in members {
 		_collect_signatures_buf(c, m, construct, &lists[i])
 		if len(_sig_buf_slice(&lists[i])) == 0 {
@@ -1301,34 +1425,65 @@ _collect_union_signatures_buf :: proc(
 			}
 			return
 		}
-		if len(_sig_buf_slice(&lists[i])) > 1 {
-			idx_over_one = i
+	}
+
+	// Deduplicate identical signature lists across union constituents before overload counting
+	// so duplicated union branches (e.g. `A | B | A`) do not spuriously disable Pass 2!
+	uniq_idx: [32]int = ---
+	uniq_n := 0
+	idx_over_one := 0
+	count_over_one := 0
+	for i in 0 ..< n {
+		cur := _sig_buf_slice(&lists[i])
+		dup := false
+		for j in 0 ..< uniq_n {
+			if _sig_lists_identical(c, _sig_buf_slice(&lists[uniq_idx[j]]), cur) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if len(cur) > 1 {
+			idx_over_one = uniq_n
 			count_over_one += 1
 		}
+		uniq_idx[uniq_n] = i
+		uniq_n += 1
+	}
+	if uniq_n == 0 {
+		return
+	}
+	if uniq_n == 1 {
+		for sid in _sig_buf_slice(&lists[uniq_idx[0]]) {
+			_sig_buf_push(out, sid, c.heap_alloc)
+		}
+		return
 	}
 
 	// Pass 1: exact parameter-list matches across all constituents, then Pass 1b allowing
 	// differing trailing optional/rest parameters (e.g. `(x: number)` + `(x: number, s?: string)`
 	// and DOM `addEventListener` overloads across element unions).
 	found_any := false
-	first_list := _sig_buf_slice(&lists[0])
+	first_list := _sig_buf_slice(&lists[uniq_idx[0]])
 	match_buf: [32]ct.Sig_Id
 	for cand in first_list {
 		match_buf[0] = cand
 		all_matched := true
-		for i in 1 ..< n {
+		for ui in 1 ..< uniq_n {
 			found_m := false
-			for ms in _sig_buf_slice(&lists[i]) {
+			for ms in _sig_buf_slice(&lists[uniq_idx[ui]]) {
 				if _sigs_have_identical_params(c, cand, ms, false) {
-					match_buf[i] = ms
+					match_buf[ui] = ms
 					found_m = true
 					break
 				}
 			}
 			if !found_m {
-				for ms in _sig_buf_slice(&lists[i]) {
+				for ms in _sig_buf_slice(&lists[uniq_idx[ui]]) {
 					if _sigs_have_identical_params(c, cand, ms, true) {
-						match_buf[i] = ms
+						match_buf[ui] = ms
 						found_m = true
 						break
 					}
@@ -1340,7 +1495,7 @@ _collect_union_signatures_buf :: proc(
 			}
 		}
 		if all_matched {
-			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:uniq_n], true); ok {
 				_sig_buf_push(out, synth, c.heap_alloc)
 				found_any = true
 			}
@@ -1350,41 +1505,48 @@ _collect_union_signatures_buf :: proc(
 		return
 	}
 
-	// Pass 2: combine signatures when at most one constituent is overloaded (`tsgo`).
+	// Pass 2: combine signatures when at most one unique constituent is overloaded (`tsgo`).
 	if count_over_one <= 1 {
-		master := _sig_buf_slice(&lists[idx_over_one])
+		master := _sig_buf_slice(&lists[uniq_idx[idx_over_one]])
 		for msig in master {
-			for i in 0 ..< n {
-				if i == idx_over_one {
-					match_buf[i] = msig
+			for ui in 0 ..< uniq_n {
+				if ui == idx_over_one {
+					match_buf[ui] = msig
 				} else {
-					match_buf[i] = _sig_buf_slice(&lists[i])[0]
+					match_buf[ui] = _sig_buf_slice(&lists[uniq_idx[ui]])[0]
 				}
 			}
-			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:uniq_n], true); ok {
 				_sig_buf_push(out, synth, c.heap_alloc)
 			}
 		}
 		return
 	}
 
-	// Pass 2b: when all constituents have the same overload count, combine pairwise by index
-	// (e.g. union of generic builders `SelectQueryBuilder<DB1> | SelectQueryBuilder<DB2>`!).
-	same_count := true
-	first_len := len(first_list)
-	for i in 1 ..< n {
-		if len(_sig_buf_slice(&lists[i])) != first_len {
-			same_count = false
-			break
+	// Pass 2b: when all overloaded constituents share the same overload count `multi_len`
+	// (while any remaining constituents have 1 signature), combine pairwise by overload index
+	// (e.g. `SelectQueryBuilder<DB1> | SelectQueryBuilder<DB2>` or `OverloadedA | OverloadedB | SingleC`).
+	multi_len := 0
+	compat_multi := true
+	for ui in 0 ..< uniq_n {
+		ln := len(_sig_buf_slice(&lists[uniq_idx[ui]]))
+		if ln > 1 {
+			if multi_len == 0 {
+				multi_len = ln
+			} else if ln != multi_len {
+				compat_multi = false
+				break
+			}
 		}
 	}
-	if same_count && first_len > 1 {
+	if compat_multi && multi_len > 1 {
 		any_pair := false
-		for oi in 0 ..< first_len {
-			for i in 0 ..< n {
-				match_buf[i] = _sig_buf_slice(&lists[i])[oi]
+		for oi in 0 ..< multi_len {
+			for ui in 0 ..< uniq_n {
+				ls := _sig_buf_slice(&lists[uniq_idx[ui]])
+				match_buf[ui] = ls[oi] if len(ls) == multi_len else ls[0]
 			}
-			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:uniq_n], true); ok {
 				_sig_buf_push(out, synth, c.heap_alloc)
 				any_pair = true
 			}
@@ -1394,11 +1556,11 @@ _collect_union_signatures_buf :: proc(
 		}
 	}
 
-	for i in 0 ..< n {
-		ls := _sig_buf_slice(&lists[i])
-		match_buf[i] = ls[len(ls) - 1]
+	for ui in 0 ..< uniq_n {
+		ls := _sig_buf_slice(&lists[uniq_idx[ui]])
+		match_buf[ui] = ls[len(ls) - 1]
 	}
-	if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+	if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:uniq_n], true); ok {
 		_sig_buf_push(out, synth, c.heap_alloc)
 	}
 }

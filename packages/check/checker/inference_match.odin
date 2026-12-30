@@ -519,9 +519,25 @@ _infer_from_types :: proc(
 				defer if m_heap {
 					delete(m_copy, c.heap_alloc)
 				}
+				// Symmetric to `_infer_to_union`: if `target` is a nominal class/interface `.Object`
+				// and at least one union constituent `m` nominally matches `target`'s declaration
+				// (e.g. `Ok<A, E> | Err<A, E>` vs `Ok<T, E>`), infer only from matching/derived
+				// constituents so disjoint sibling classes cannot pollute inference structurally!
+				has_nom_match := false
+				if t_kind == .Object && len(m_copy) > 1 {
+					for m in m_copy {
+						if _object_matches_target_decl(c, m, target) {
+							has_nom_match = true
+							break
+						}
+					}
+				}
 				for m in m_copy {
 					if state.hit_depth_limit {
 						break
+					}
+					if has_nom_match && !_object_matches_or_extends_target_decl(c, m, target) {
+						continue
 					}
 					_infer_from_types(c, state, m, target)
 				}
@@ -756,6 +772,39 @@ _object_matches_target_decl :: proc(c: ^Checker, source, target: ct.Type_Id) -> 
 	s_can := binder.get_canonical_symbol(c.pb, s_sym)
 	t_can := binder.get_canonical_symbol(c.pb, t_sym)
 	return s_can != binder.SYMBOL_ID_NONE && s_can == t_can
+}
+
+// Return true iff `source` nominally matches `target`'s declaration or derives from it via `extends`.
+@(private = "file", require_results)
+_object_matches_or_extends_target_decl :: proc(c: ^Checker, source, target: ct.Type_Id) -> bool {
+	if _object_matches_target_decl(c, source, target) {
+		return true
+	}
+	if source < ct.TYPE_FIRST_DYNAMIC || target < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	sh := ct.store_header(&c.store, source)
+	th := ct.store_header(&c.store, target)
+	if sh == nil || th == nil || sh.kind != .Object || th.kind != .Object {
+		return false
+	}
+	tobj := ct.store_object(&c.store, target)
+	if tobj == nil {
+		return false
+	}
+	t_is_ref := .Reference in th.object_flags
+	t_target := tobj.target if t_is_ref else (target if th.symbol != binder.SYMBOL_ID_NONE else ct.TYPE_NONE)
+	t_sym := th.symbol
+	if t_sym == binder.SYMBOL_ID_NONE && t_target != ct.TYPE_NONE {
+		if tth := ct.store_header(&c.store, t_target); tth != nil {
+			t_sym = tth.symbol
+		}
+	}
+	if t_sym == binder.SYMBOL_ID_NONE && t_target == ct.TYPE_NONE {
+		return false
+	}
+	t_can := binder.get_canonical_symbol(c.pb, t_sym) if t_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
+	return _has_uninstantiated_base_or_implements_decl(c, source, t_target, t_can)
 }
 
 // =============================================================================
@@ -2649,7 +2698,9 @@ _infer_to_object :: proc(
 // Look up the index value type of `source` for `key_type` during generic inference,
 // including numeric index signatures of `.Tuple` types (e.g. `as const` tuples against
 // `ArrayLike<T>` / `{ [n: number]: T }` / `Record<number, T>`), tuple-constrained
-// `Type_Parameter`s (preserving `T[number]`), and intersections/unions containing tuples.
+// `Type_Parameter`s (preserving `T[number]`), branded/template string indexers whose
+// `key_type` is assignable to `key_type` (including on named interfaces), and
+// intersections/unions containing them.
 @(private = "file", require_results)
 _infer_index_value_of_source :: proc(
 	c: ^Checker,
@@ -2658,10 +2709,147 @@ _infer_index_value_of_source :: proc(
 	if s_val, has_idx := get_index_value_of_type(c, source, key_type); has_idx {
 		return s_val, true
 	}
-	if key_type != ct.TYPE_NUMBER {
+	if key_type == ct.TYPE_NUMBER {
+		if s_val, ok := _infer_tuple_number_index_value(c, source, 0); ok {
+			return s_val, true
+		}
+	}
+	return _infer_assignable_index_value(c, source, key_type, 0)
+}
+
+// Collect index signature values from `source` whose key type is assignable to `key_type`
+// (e.g. branded string keys `string & { __tag: 'event' }` or template literal keys against
+// `{ [s: string]: T }`, including on named interfaces like `AdjacencyMap`).
+@(private = "file", require_results)
+_infer_assignable_index_value :: proc(
+	c: ^Checker,
+	source, key_type: ct.Type_Id,
+	depth: int,
+) -> (ct.Type_Id, bool) {
+	if depth >= 8 || source == ct.TYPE_NONE || key_type == ct.TYPE_NONE {
 		return ct.TYPE_NONE, false
 	}
-	return _infer_tuple_number_index_value(c, source, 0)
+	h := ct.store_header(&c.store, source)
+	if h == nil {
+		return ct.TYPE_NONE, false
+	}
+	#partial switch h.kind {
+	case .Object:
+		s_owner, s_lazy := _obj_shape_owner(c, source)
+		ensure_object_members_resolved(c, s_owner)
+		sobj := ct.store_object(&c.store, s_owner)
+		if sobj == nil {
+			return ct.TYPE_NONE, false
+		}
+		s_idx_n := len(ct.object_index_infos(&c.store, sobj))
+		if s_idx_n == 0 {
+			return ct.TYPE_NONE, false
+		}
+		// For anonymous objects with both regular properties and branded/template indexers,
+		// defer to `_infer_object_or_mapped_props_to_string_index` so regular properties are
+		// unioned alongside the assignable-key indexers!
+		if key_type == ct.TYPE_STRING && !_is_named_interface_object(c, s_owner) && len(ct.object_props(&c.store, sobj)) > 0 {
+			return ct.TYPE_NONE, false
+		}
+		vals_stack: [8]ct.Type_Id = ---
+		vals_n := 0
+		vals_dyn: [dynamic]ct.Type_Id
+		defer if vals_dyn.allocator.procedure != nil {
+			delete(vals_dyn)
+		}
+		s_ref_mapper := ct.MAPPER_ID_NONE
+		for ii in 0 ..< s_idx_n {
+			s_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, s_owner))[ii]
+			if s_lazy {
+				if s_ref_mapper == ct.MAPPER_ID_NONE {
+					s_ref_mapper = _build_base_ref_mapper(c, source, s_owner)
+				}
+				if s_ref_mapper != ct.MAPPER_ID_NONE {
+					s_idx.key_type = instantiate_type(c, s_idx.key_type, s_ref_mapper)
+					s_idx.value_type = instantiate_type(c, s_idx.value_type, s_ref_mapper)
+				}
+			}
+			if s_idx.key_type == ct.TYPE_NONE || s_idx.key_type == ct.TYPE_NEVER ||
+				s_idx.key_type == ct.TYPE_ANY || s_idx.key_type == ct.TYPE_ERROR {
+				continue
+			}
+			if is_type_assignable_to(c, s_idx.key_type, key_type) {
+				if vals_dyn.allocator.procedure != nil {
+					_, _ = append(&vals_dyn, s_idx.value_type)
+				} else if vals_n < len(vals_stack) {
+					vals_stack[vals_n] = s_idx.value_type
+					vals_n += 1
+				} else {
+					vals_dyn, _ = make([dynamic]ct.Type_Id, 0, s_idx_n, c.heap_alloc)
+					_, _ = append(&vals_dyn, ..vals_stack[:vals_n])
+					_, _ = append(&vals_dyn, s_idx.value_type)
+				}
+			}
+		}
+		if vals_dyn.allocator.procedure != nil && len(vals_dyn) > 0 {
+			u, _ := ct.make_union(&c.store, vals_dyn[:])
+			return u, true
+		}
+		if vals_n == 1 {
+			return vals_stack[0], true
+		}
+		if vals_n > 1 {
+			u, _ := ct.make_union(&c.store, vals_stack[:vals_n])
+			return u, true
+		}
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, source)
+		if inter == nil || len(inter.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(m_copy, c.heap_alloc)
+		}
+		vals_stack: [16]ct.Type_Id = ---
+		vals_n := 0
+		for m in m_copy {
+			if vt, ok := _infer_assignable_index_value(c, m, key_type, depth + 1); ok && vals_n < len(vals_stack) {
+				vals_stack[vals_n] = vt
+				vals_n += 1
+			}
+		}
+		if vals_n == 1 {
+			return vals_stack[0], true
+		}
+		if vals_n > 1 {
+			u, _ := ct.make_union(&c.store, vals_stack[:vals_n])
+			return u, true
+		}
+	case .Mapped:
+		res := resolve_mapped_type(c, source)
+		if res != source && res != ct.TYPE_NONE {
+			return _infer_assignable_index_value(c, res, key_type, depth + 1)
+		}
+		if md := _ensure_mapped_template_populated(c, source); md != nil &&
+			md.template_type != ct.TYPE_NONE && md.name_type == ct.TYPE_NONE {
+			data := md^
+			con := data.constraint_type
+			if data.mapper != ct.MAPPER_ID_NONE && con != ct.TYPE_NONE {
+				con = instantiate_type(c, con, data.mapper)
+			}
+			if con != ct.TYPE_NONE && con != ct.TYPE_NEVER && con != ct.TYPE_ANY && con != ct.TYPE_ERROR &&
+				is_type_assignable_to(c, con, key_type) {
+				tmpl := instantiate_type(c, data.template_type, data.mapper) if data.mapper != ct.MAPPER_ID_NONE else data.template_type
+				if data.optional_mod == .Add && c.opts.strict_null_checks {
+					tmpl, _ = ct.make_union2(&c.store, tmpl, ct.TYPE_UNDEFINED)
+				}
+				return tmpl, true
+			}
+		}
+	case .Type_Parameter, .Substitution, .Conditional:
+		if con := get_base_constraint_type(c, source); con != ct.TYPE_NONE && con != source &&
+			con != ct.TYPE_UNKNOWN && con != ct.TYPE_ANY && con != ct.TYPE_ERROR && con != ct.TYPE_NEVER {
+			return _infer_assignable_index_value(c, con, key_type, depth + 1)
+		}
+	}
+	return ct.TYPE_NONE, false
 }
 
 @(private = "file", require_results)
@@ -2945,7 +3133,10 @@ _infer_object_or_mapped_props_to_string_index :: proc(
 				idx.value_type = instantiate_type(c, idx.value_type, s_ref_mapper)
 			}
 		}
-		if idx.key_type == ct.TYPE_STRING || idx.key_type == ct.TYPE_NUMBER {
+		if idx.key_type == ct.TYPE_STRING || idx.key_type == ct.TYPE_NUMBER ||
+			(idx.key_type != ct.TYPE_NONE && idx.key_type != ct.TYPE_NEVER &&
+				idx.key_type != ct.TYPE_ANY && idx.key_type != ct.TYPE_ERROR &&
+				is_type_assignable_to(c, idx.key_type, ct.TYPE_STRING)) {
 			_, _ = append(&vals, idx.value_type)
 		}
 	}
@@ -3125,8 +3316,17 @@ instantiate_generic_sig_for_target :: proc(
 	}
 
 	mapper, m_err := ct.make_array_mapper(&c.store, s_tps, inferred)
-	if m_err != nil || mapper == ct.MAPPER_ID_NONE {
+	if m_err != nil {
 		return src_sig_id, false
+	}
+	if mapper == ct.MAPPER_ID_NONE {
+		// Identity instantiation (e.g. a recursive generic function passed as a callback inside
+		// its own body where `inferred == s_tps`): use a shadow mapper so `instantiate_signature`
+		// still erases `type_params` instead of bailing out!
+		mapper, m_err = ct.make_shadow_array_mapper(&c.store, s_tps, inferred)
+		if m_err != nil || mapper == ct.MAPPER_ID_NONE {
+			return src_sig_id, false
+		}
 	}
 	inst_id := instantiate_signature(c, src_sig_id, mapper, true)
 	if ct.store_signature(&c.store, inst_id) == nil {
@@ -3193,6 +3393,8 @@ _infer_from_signature :: proc(
 	// Otherwise erase `s`'s local type params to their base constraints (or `unknown` when unconstrained).
 	s_instantiated := false
 	s_aligned_to_t := false
+	s_erased_to_base := false
+	orig_s := s
 	if s_orig_has_tps {
 		if !t_orig_has_tps {
 			// Only instantiate `s`'s local type params from `t`'s parameter types when `t`'s
@@ -3227,6 +3429,7 @@ _infer_from_signature :: proc(
 			if base_s_id := _erase_sig_to_base_constraints(c, s_sig_id); base_s_id != s_sig_id {
 				if base_s := ct.store_signature(&c.store, base_s_id); base_s != nil {
 					s = base_s^
+					s_erased_to_base = true
 				}
 			}
 		}
@@ -3295,7 +3498,12 @@ _infer_from_signature :: proc(
 	}
 
 	if s.this_param != ct.TYPE_NONE && t.this_param != ct.TYPE_NONE {
+		save_p := state.priority
+		if s_erased_to_base && orig_s.this_param != ct.TYPE_NONE && _type_mentions_any_tp_slice(c, orig_s.this_param, s_orig_tps) {
+			state.priority |= u16(Inference_Priority.No_Constraints)
+		}
 		_infer_from_types(c, state, s.this_param, t.this_param)
+		state.priority = save_p
 	}
 
 	t_fixed := len(t.params) - (1 if t.has_rest else 0)
@@ -3305,14 +3513,32 @@ _infer_from_signature :: proc(
 		sp_t, s_ok := _sig_param_type_at(c, &s, i)
 		tp_t, t_ok := _sig_param_type_at(c, &t, i)
 		if s_ok && t_ok {
+			save_p := state.priority
+			// When a generic callback's parameter depended on its own type parameters and was
+			// erased to base constraints (because `t` still has unfixed outer inference targets),
+			// demote its contravariant candidate to `No_Constraints` priority so it never
+			// overrides concrete covariant candidates from sibling arguments while still
+			// providing a fallback when no concrete candidate exists.
+			if s_erased_to_base {
+				if orig_sp_t, orig_ok := _sig_param_type_at(c, &orig_s, i); orig_ok && _type_mentions_any_tp_slice(c, orig_sp_t, s_orig_tps) {
+					state.priority |= u16(Inference_Priority.No_Constraints)
+				}
+			}
 			_infer_from_types(c, state, sp_t, tp_t)
+			state.priority = save_p
 		}
 	}
 	if t.has_rest && len(t.params) > 0 {
 		t_rest := t.params[len(t.params) - 1].type_id
 		if s.has_rest && len(s.params) > 0 && s_fixed <= t_fixed {
 			s_rest := s.params[len(s.params) - 1].type_id
+			save_p := state.priority
+			if s_erased_to_base && len(orig_s.params) > 0 &&
+				_type_mentions_any_tp_slice(c, orig_s.params[len(orig_s.params) - 1].type_id, s_orig_tps) {
+				state.priority |= u16(Inference_Priority.No_Constraints)
+			}
 			_infer_from_types(c, state, s_rest, t_rest)
+			state.priority = save_p
 		} else {
 			t_rest_k := ct.store_kind(&c.store, t_rest)
 			if t_rest_k == .Tuple || t_rest_k == .Type_Parameter {
@@ -3330,8 +3556,13 @@ _infer_from_signature :: proc(
 					}
 				}
 				if len(elems) == rem_n && len(flags) == rem_n {
+					rem_mentions_erased := false
 					for i in 0 ..< rem_n {
 						sp_p := s.params[t_fixed + i]
+						if s_erased_to_base && t_fixed + i < len(orig_s.params) &&
+							_type_mentions_any_tp_slice(c, orig_s.params[t_fixed + i].type_id, s_orig_tps) {
+							rem_mentions_erased = true
+						}
 						if sp_p.is_rest {
 							if arr_el, _, is_arr := get_array_element_type(c, sp_p.type_id); is_arr {
 								elems[i] = arr_el
@@ -3353,7 +3584,12 @@ _infer_from_signature :: proc(
 						}
 					}
 					s_rem_tup := eval_tuple_type(c, elems, flags, nil, false)
+					save_p := state.priority
+					if rem_mentions_erased {
+						state.priority |= u16(Inference_Priority.No_Constraints)
+					}
 					_infer_from_types(c, state, s_rem_tup, t_rest)
+					state.priority = save_p
 				}
 			}
 		}

@@ -2481,7 +2481,8 @@ _infer_non_sensitive_subexprs :: proc(
 				if in_const {
 					c.in_const_context = true
 				}
-				val_t := check_expr(c, file_id, op.value, prop_target if in_const else ct.TYPE_NONE)
+				prop_ctx := prop_target if (in_const || _prop_target_has_tuple_context(c, prop_target, op.value, 0)) else ct.TYPE_NONE
+				val_t := check_expr(c, file_id, op.value, prop_ctx)
 				c.in_const_context = save_const
 				_infer_types_entry(c, infos, val_t, prop_target, u16(Inference_Priority.Direct), false)
 			} else {
@@ -2708,6 +2709,89 @@ _build_non_sensitive_object_type :: proc(
 		member_builder_freeze(c, obj_id, mb_mark)
 	}
 	return obj_id, added > 0
+}
+
+@(private = "file", require_results)
+_prop_target_has_tuple_context :: proc(
+	c: ^Checker,
+	target: ct.Type_Id,
+	expr: ast.Expr,
+	depth: int,
+) -> bool {
+	if target == ct.TYPE_NONE || depth >= 4 {
+		return false
+	}
+	if depth == 0 && expr != nil {
+		#partial switch _ in ast.expr_without_parens(expr) {
+		case ^ast.Array_Expr, ^ast.Arrow_Function_Expr, ^ast.Function_Node, ^ast.Conditional_Expr, ^ast.Logical_Expr, ^ast.Object_Expr:
+		case:
+			return false
+		}
+	}
+	k := ct.store_kind(&c.store, target)
+	#partial switch k {
+	case .Tuple:
+		return true
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, target); sub != nil && sub.base_type != target {
+			return _prop_target_has_tuple_context(c, sub.base_type, nil, depth + 1)
+		}
+	case .Type_Parameter:
+		if con := get_type_param_constraint(c, target); con != ct.TYPE_NONE && con != target {
+			return _prop_target_has_tuple_context(c, con, nil, depth + 1)
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, target); u != nil {
+			for m in u.types {
+				if _prop_target_has_tuple_context(c, m, nil, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, target); inter != nil {
+			for m in inter.types {
+				if _prop_target_has_tuple_context(c, m, nil, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Object:
+		h := ct.store_header(&c.store, target)
+		if h == nil {
+			return false
+		}
+		if (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
+			if ref_obj := ct.store_object(&c.store, target); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+				ensure_object_members_resolved(c, ref_obj.target)
+				if tobj := ct.store_object(&c.store, ref_obj.target); tobj != nil && len(ct.object_call_sigs(&c.store, tobj)) == 0 {
+					return false
+				}
+			}
+		}
+		ensure_object_members_resolved(c, target)
+		obj := ct.store_object(&c.store, target)
+		if obj == nil {
+			return false
+		}
+		obj_calls := ct.object_call_sigs(&c.store, obj)
+		if len(obj_calls) == 0 {
+			return false
+		}
+		sigs_stack: [8]ct.Sig_Id = ---
+		call_sigs, sigs_heap := _stack_or_heap_copy(obj_calls, sigs_stack[:], c.heap_alloc)
+		defer if sigs_heap {
+			delete(call_sigs, c.heap_alloc)
+		}
+		for sid in call_sigs {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && sig.return_type != ct.TYPE_NONE {
+				if _prop_target_has_tuple_context(c, sig.return_type, nil, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

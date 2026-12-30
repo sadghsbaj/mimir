@@ -1118,9 +1118,9 @@ _find_common_failing_overload_arg_span :: proc(
 	return call_span
 }
 
-// Check argument assignability, elaborating object-literal property mismatches onto the
-// offending property's span so diagnostics and inline `// @ts-ignore`/`@ts-expect-error`
-// comments attach to the exact failing property line.
+// Check argument assignability, elaborating object-literal property mismatches and
+// tuple-literal element mismatches onto the offending member's span so diagnostics and
+// inline `// @ts-ignore`/`@ts-expect-error` comments attach to the exact failing line.
 @(private = "file", require_results)
 _check_arg_assignable_with_elaboration :: proc(
 	c: ^Checker,
@@ -1136,13 +1136,170 @@ _check_arg_assignable_with_elaboration :: proc(
 	}
 	m := c.relater.mismatch
 	err_span := ast.expr_span(arg_expr)
-	if obj_e, is_obj := ast.expr_without_parens(arg_expr).(^ast.Object_Expr); is_obj && obj_e != nil {
+	unwrapped := ast.expr_without_parens(arg_expr)
+	if obj_e, is_obj := unwrapped.(^ast.Object_Expr); is_obj && obj_e != nil {
 		// Deterministically scan `obj_e.properties` in source order (never relying on cache-dependent
 		// `c.relater.mismatch` fields) so elaboration spans are 100% invariant across 1 vs N workers!
 		err_span = _find_object_literal_failing_prop_span(c, file_id, obj_e, at, param_t, err_span)
+	} else if arr_e, is_arr := unwrapped.(^ast.Array_Expr); is_arr && arr_e != nil {
+		err_span = _find_tuple_literal_failing_elem_span(c, file_id, arr_e, at, param_t, err_span, 0)
 	}
 	_emit_assign_mismatch(c, at, param_t, m, file_id, err_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
 	return false
+}
+
+@(private = "file", require_results)
+_unwrap_tuple_for_elaboration :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	elem_count: int,
+	depth: int,
+) -> ct.Type_Id {
+	if t == ct.TYPE_NONE || depth >= 6 {
+		return ct.TYPE_NONE
+	}
+	k := ct.store_kind(&c.store, t)
+	#partial switch k {
+	case .Tuple:
+		return t
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, t); sub != nil && sub.base_type != t {
+			return _unwrap_tuple_for_elaboration(c, sub.base_type, elem_count, depth + 1)
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, t); u != nil {
+			matched := ct.TYPE_NONE
+			matched_n := 0
+			for m in u.types {
+				if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) != {} {
+					continue
+				}
+				if tup_id := _unwrap_tuple_for_elaboration(c, m, elem_count, depth + 1); tup_id != ct.TYPE_NONE {
+					if tup := ct.store_tuple(&c.store, tup_id); tup != nil {
+						has_var := (.Rest in tup.combined_flags) || (.Variadic in tup.combined_flags)
+						if elem_count >= int(tup.min_length) && (has_var || elem_count <= len(tup.elem_types)) {
+							matched = tup_id
+							matched_n += 1
+						}
+					}
+				}
+			}
+			if matched_n == 1 {
+				return matched
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if tup_id := _unwrap_tuple_for_elaboration(c, m, elem_count, depth + 1); tup_id != ct.TYPE_NONE {
+					return tup_id
+				}
+			}
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_find_tuple_literal_failing_elem_span :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	arr_e: ^ast.Array_Expr,
+	at, param_t: ct.Type_Id,
+	fallback: sp.Span,
+	depth: int,
+) -> sp.Span {
+	if arr_e == nil || depth >= 6 || len(arr_e.elements) == 0 {
+		return fallback
+	}
+	tgt_tup_id := _unwrap_tuple_for_elaboration(c, param_t, len(arr_e.elements), 0)
+	if tgt_tup_id == ct.TYPE_NONE {
+		return fallback
+	}
+	tgt_tup := ct.store_tuple(&c.store, tgt_tup_id)
+	if tgt_tup == nil {
+		return fallback
+	}
+	has_rest := .Rest in tgt_tup.combined_flags
+	has_var := .Variadic in tgt_tup.combined_flags
+	// Tuple length mismatch belongs on the whole `[...]` literal (matching `tsgo`).
+	if len(arr_e.elements) < int(tgt_tup.min_length) || (!has_rest && !has_var && len(arr_e.elements) > len(tgt_tup.elem_types)) {
+		return fallback
+	}
+	// Do not shift element indices past any spread or elided hole.
+	for raw_el in arr_e.elements {
+		if sub, is_expr := ast.array_elem_as_expr(raw_el); !is_expr || sub == nil {
+			return fallback
+		}
+	}
+
+	at_tup: ^ct.Tuple_Data = nil
+	if ct.store_kind(&c.store, at) == .Tuple {
+		if cand := ct.store_tuple(&c.store, at); cand != nil &&
+			(.Rest not_in cand.combined_flags) && (.Variadic not_in cand.combined_flags) &&
+			len(cand.elem_types) == len(arr_e.elements) {
+			at_tup = cand
+		}
+	}
+
+	for raw_el, i in arr_e.elements {
+		sub_expr, is_expr := ast.array_elem_as_expr(raw_el)
+		if !is_expr || sub_expr == nil {
+			break
+		}
+		// Re-fetch `tgt_tup` in case `is_type_assignable_to` grew the type store.
+		cur_tgt := ct.store_tuple(&c.store, tgt_tup_id)
+		if cur_tgt == nil {
+			break
+		}
+		tgt_el := ct.TYPE_NONE
+		if i < len(cur_tgt.elem_types) {
+			ef := cur_tgt.elem_flags[i]
+			if .Variadic in ef {
+				break
+			}
+			if .Rest in ef {
+				tgt_el = cur_tgt.elem_types[i]
+			} else {
+				tgt_el = cur_tgt.elem_types[i]
+				if (.Optional in ef) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					tgt_el, _ = ct.make_union2(&c.store, tgt_el, ct.TYPE_UNDEFINED)
+				}
+			}
+		} else if len(cur_tgt.elem_types) > 0 && (.Rest in cur_tgt.elem_flags[len(cur_tgt.elem_types) - 1]) {
+			tgt_el = cur_tgt.elem_types[len(cur_tgt.elem_types) - 1]
+		} else {
+			break
+		}
+		if tgt_el == ct.TYPE_NONE {
+			continue
+		}
+
+		src_el := ct.TYPE_NONE
+		if at_tup != nil {
+			if cur_at := ct.store_tuple(&c.store, at); cur_at != nil && i < len(cur_at.elem_types) {
+				src_el = cur_at.elem_types[i]
+			}
+		}
+		if src_el == ct.TYPE_NONE {
+			src_el = _get_cached_node_type(c, file_id, ast.expr_id(sub_expr))
+		}
+		if src_el == ct.TYPE_NONE {
+			continue
+		}
+		if !is_type_assignable_to(c, src_el, tgt_el) {
+			sub_span := ast.expr_span(sub_expr)
+			sub_unwrapped := ast.expr_without_parens(sub_expr)
+			if sub_obj, is_obj := sub_unwrapped.(^ast.Object_Expr); is_obj && sub_obj != nil {
+				return _find_object_literal_failing_prop_span(c, file_id, sub_obj, src_el, tgt_el, sub_span)
+			}
+			if sub_arr, is_arr := sub_unwrapped.(^ast.Array_Expr); is_arr && sub_arr != nil {
+				return _find_tuple_literal_failing_elem_span(c, file_id, sub_arr, src_el, tgt_el, sub_span, depth + 1)
+			}
+			return sub_span
+		}
+	}
+	return fallback
 }
 
 @(private = "file", require_results)
@@ -1203,7 +1360,7 @@ _find_object_literal_failing_prop_span :: proc(
 // rest param, or has a pure fixed/optional tuple rest param.
 // Also returns `fixed_param_count`: the number of fixed leading parameters before the
 // non-array rest slice (matching `tsgo` `getParameterCount(sig) - 1`).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_non_array_rest_type :: proc(c: ^Checker, sig: ^ct.Signature) -> (rest_t: ct.Type_Id, fixed_param_count: int) {
 	if !sig.has_rest || len(sig.params) == 0 {
 		return ct.TYPE_NONE, len(sig.params)
