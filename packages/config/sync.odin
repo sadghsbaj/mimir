@@ -2012,7 +2012,7 @@ _build_missing_section_block :: proc(
 					continue
 				}
 			}
-			if !f.required && spec.name != "map" && spec.name != "test" {
+			if !f.required && spec.name != "map" && spec.name != "test" && spec.name != "skill" {
 				continue
 			}
 			if def, ok := _schema_default_toml(spec.name, f.name); ok {
@@ -2229,7 +2229,7 @@ _find_rank_in_fields :: proc "contextless" (
 
 // Compute canonical schema rank for any section or subtable path directly from REGISTERED_SECTIONS:
 // workspace < check < fmt < lint < lint.rules < lint.complexity < map < test < test.mutate <
-// test.fuzz < test.e2e < test.e2e.chaos < overrides < boundaries < unknown.
+// test.fuzz < test.e2e < test.e2e.chaos < skill < overrides < boundaries < unknown.
 @(private = "file", require_results)
 _canonical_section_rank :: proc "contextless" (path: string) -> int {
 	cur_rank := 0

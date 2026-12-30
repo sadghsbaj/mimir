@@ -2965,19 +2965,20 @@ foo = "bar"
 
 	// Missing_Required: workspace.threads, fmt.css_order (2)
 	testing.expect_value(t, d.missing_required_count, 2)
-	// Missing_Optional: workspace.cache_dir, [check], [lint.complexity], [map], [test] (5)
-	testing.expect_value(t, d.missing_optional_count, 5)
+	// Missing_Optional: workspace.cache_dir, [check], [lint.complexity], [map], [test], [skill] (6)
+	testing.expect_value(t, d.missing_optional_count, 6)
 	// Unknown_Or_Deprecated: fmt.old_removed_opt, lint.rules.bogus/nonexistent-rule, [legacy_section] (3)
 	testing.expect_value(t, d.unknown_count, 3)
 	// Customized: workspace.include, fmt.line_width, fmt.quotes, lint.rules.no-explicit-any, overrides[0] (5)
 	testing.expect_value(t, d.customized_count, 5)
 
-	// Verify deterministic ordering: workspace -> check -> fmt -> lint -> map -> test -> overrides -> legacy_section.
+	// Verify deterministic ordering: workspace -> check -> fmt -> lint -> map -> test -> skill -> overrides -> legacy_section.
 	saw_ws_threads := false
 	saw_fmt_css_order := false
 	saw_missing_check := false
 	saw_missing_map := false
 	saw_missing_test := false
+	saw_missing_skill := false
 	saw_unknown_fmt := false
 	saw_unknown_rule := false
 	saw_unknown_sec := false
@@ -2998,10 +2999,12 @@ foo = "bar"
 			sec_rank = 4
 		case "test", "test.mutate", "test.fuzz", "test.e2e", "test.e2e.chaos":
 			sec_rank = 5
-		case "overrides":
+		case "skill":
 			sec_rank = 6
-		case "legacy_section":
+		case "overrides":
 			sec_rank = 7
+		case "legacy_section":
+			sec_rank = 8
 		}
 		testing.expectf(t, sec_rank >= last_order, "expected deterministic schema section ordering, got %s after rank %d", it.section, last_order)
 		last_order = sec_rank
@@ -3027,6 +3030,10 @@ foo = "bar"
 			testing.expect(t, strings.contains(it.default_val, "[test.fuzz]"))
 			testing.expect(t, strings.contains(it.default_val, "[test.e2e]"))
 		}
+		if it.category == .Missing_Optional && it.section == "skill" && it.is_section {
+			saw_missing_skill = true
+			testing.expect(t, strings.contains(it.default_val, "[skill]"))
+		}
 		if it.category == .Unknown_Or_Deprecated && it.section == "fmt" && it.key == "old_removed_opt" {
 			saw_unknown_fmt = true
 		}
@@ -3046,6 +3053,7 @@ foo = "bar"
 	testing.expect(t, saw_missing_check)
 	testing.expect(t, saw_missing_map)
 	testing.expect(t, saw_missing_test)
+	testing.expect(t, saw_missing_skill)
 	testing.expect(t, saw_unknown_fmt)
 	testing.expect(t, saw_unknown_rule)
 	testing.expect(t, saw_unknown_sec)
@@ -3117,6 +3125,7 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 		testing.expect(t, !mres.validated_cfg.has_check, "--required-only must NOT add optional [check]")
 		testing.expect(t, !mres.validated_cfg.has_map, "--required-only must NOT add optional [map]")
 		testing.expect(t, !mres.validated_cfg.has_test, "--required-only must NOT add optional [test]")
+		testing.expect(t, !mres.validated_cfg.has_skill, "--required-only must NOT add optional [skill]")
 
 		// Verify comments, inline comments, and overrides preserved verbatim.
 		testing.expect(t, strings.contains(mres.merged, "# Top project header comment"))
@@ -3141,18 +3150,19 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 		testing.expect_value(t, mres2.added_sections, 0)
 	}
 
-	// 2. Full additive merge: inserts missing keys AND missing `[check]` + `[map]` + `[test]` BEFORE `# Custom test overrides` + `[[overrides]]`.
+	// 2. Full additive merge: inserts missing keys AND missing `[check]` + `[lint.complexity]` + `[map]` + `[test]` + `[skill]` BEFORE `# Custom test overrides` + `[[overrides]]`.
 	{
 		mres := merge_config_with_template("mimir.toml", user_cfg, tpl_with_map, Config_Merge_Options{required_only = false}, alloc)
 		defer config_merge_result_destroy(&mres)
 
 		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
 		testing.expect_value(t, mres.added_keys, 4)
-		testing.expect_value(t, mres.added_sections, 4)
+		testing.expect_value(t, mres.added_sections, 5)
 		testing.expect(t, mres.validated_cfg.valid)
 		testing.expect(t, mres.validated_cfg.has_check)
 		testing.expect(t, mres.validated_cfg.has_map)
 		testing.expect(t, mres.validated_cfg.has_test)
+		testing.expect(t, mres.validated_cfg.has_skill)
 		testing.expect(t, mres.validated_cfg.test.has_mutate)
 		testing.expect(t, mres.validated_cfg.test.has_fuzz)
 		testing.expect(t, mres.validated_cfg.test.has_e2e)
@@ -3160,16 +3170,17 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 		testing.expect_value(t, len(mres.validated_cfg.overrides), 1)
 		testing.expect_value(t, mres.validated_cfg.fmt.line_width, 120)
 
-		// Verify inserted sections (including [test.mutate], [test.fuzz], [test.e2e]) appear BEFORE `# Custom test overrides` and `[[overrides]]`.
+		// Verify inserted sections (including [test.mutate], [test.fuzz], [test.e2e], [skill]) appear BEFORE `# Custom test overrides` and `[[overrides]]`.
 		check_idx := strings.index(mres.merged, "[check]")
 		map_idx := strings.index(mres.merged, "[map]")
 		test_idx := strings.index(mres.merged, "[test]")
 		mut_idx := strings.index(mres.merged, "[test.mutate]")
 		fuzz_idx := strings.index(mres.merged, "[test.fuzz]")
 		e2e_idx := strings.index(mres.merged, "[test.e2e]")
+		skill_idx := strings.index(mres.merged, "[skill]")
 		ov_comment_idx := strings.index(mres.merged, "# Custom test overrides")
 		ov_idx := strings.index(mres.merged, "[[overrides]]")
-		testing.expect(t, check_idx >= 0 && map_idx > check_idx && test_idx > map_idx && mut_idx > test_idx && fuzz_idx > mut_idx && e2e_idx > fuzz_idx && ov_comment_idx > e2e_idx && ov_idx > ov_comment_idx)
+		testing.expect(t, check_idx >= 0 && map_idx > check_idx && test_idx > map_idx && mut_idx > test_idx && fuzz_idx > mut_idx && e2e_idx > fuzz_idx && skill_idx > e2e_idx && ov_comment_idx > skill_idx && ov_idx > ov_comment_idx)
 
 		// Idempotency: second full merge is a strict no-op!
 		mres2 := merge_config_with_template("mimir.toml", mres.merged, tpl_with_map, Config_Merge_Options{required_only = false}, alloc)
@@ -4380,17 +4391,18 @@ test_test_subtables_diff_and_sync_roundtrip :: proc(t: ^testing.T) {
 		d := compute_config_diff(legacy_proj, emb, {}, alloc)
 		defer config_diff_destroy(&d)
 		testing.expect_value(t, d.missing_required_count, 0)
-		testing.expect_value(t, d.missing_optional_count, 3)
+		testing.expect_value(t, d.missing_optional_count, 4)
 		testing.expect_value(t, d.unknown_count, 0)
 		testing.expect_value(t, d.customized_count, 1)
 
 		m1 := merge_config_with_template("mimir.toml", legacy_proj, emb, {}, alloc)
 		defer config_merge_result_destroy(&m1)
 		testing.expect_value(t, m1.status, Config_Merge_Status.Ok)
-		testing.expect_value(t, m1.added_sections, 3)
+		testing.expect_value(t, m1.added_sections, 4)
 		testing.expect(t, m1.validated_cfg.valid)
 		testing.expect_value(t, m1.validated_cfg.test.coverage_provider, Test_Coverage_Provider.Auto)
 		testing.expect(t, m1.validated_cfg.test.has_mutate && m1.validated_cfg.test.has_fuzz && m1.validated_cfg.test.has_e2e)
+		testing.expect(t, m1.validated_cfg.has_skill)
 
 		d_after := compute_config_diff(m1.merged, emb, {}, alloc)
 		defer config_diff_destroy(&d_after)
@@ -4445,10 +4457,11 @@ test_test_subtables_diff_and_sync_roundtrip :: proc(t: ^testing.T) {
 		m1 := merge_config_with_template("mimir.toml", legacy_with_tail, emb, {}, alloc)
 		defer config_merge_result_destroy(&m1)
 		testing.expect_value(t, m1.status, Config_Merge_Status.Ok)
-		testing.expect_value(t, m1.added_sections, 3)
+		testing.expect_value(t, m1.added_sections, 4)
 		testing.expect(t, m1.validated_cfg.valid)
 		testing.expect_value(t, m1.validated_cfg.test.coverage_provider, Test_Coverage_Provider.Auto)
 		testing.expect(t, m1.validated_cfg.test.has_mutate && m1.validated_cfg.test.has_fuzz && m1.validated_cfg.test.has_e2e)
+		testing.expect(t, m1.validated_cfg.has_skill)
 		testing.expect_value(t, len(m1.validated_cfg.boundaries), 1)
 		testing.expect_value(t, len(m1.validated_cfg.overrides), 1)
 		testing.expect(t, strings.contains(m1.merged, "# Keep boundary comment!\n[[boundaries]]"))
@@ -4457,9 +4470,10 @@ test_test_subtables_diff_and_sync_roundtrip :: proc(t: ^testing.T) {
 		idx_mut := strings.index(m1.merged, "[test.mutate]")
 		idx_fuzz := strings.index(m1.merged, "[test.fuzz]")
 		idx_e2e := strings.index(m1.merged, "[test.e2e]")
+		idx_skill := strings.index(m1.merged, "[skill]")
 		idx_bd := strings.index(m1.merged, "# Keep boundary comment!")
 		idx_ov := strings.index(m1.merged, "# Keep override comment!")
-		testing.expect(t, idx_mut > 0 && idx_fuzz > idx_mut && idx_e2e > idx_fuzz && idx_bd > idx_e2e && idx_ov > idx_bd)
+		testing.expect(t, idx_mut > 0 && idx_fuzz > idx_mut && idx_e2e > idx_fuzz && idx_skill > idx_e2e && idx_bd > idx_skill && idx_ov > idx_bd)
 
 		d_after := compute_config_diff(m1.merged, emb, {}, alloc)
 		defer config_diff_destroy(&d_after)
@@ -5689,6 +5703,7 @@ test_canonical_template_includes_all_schema_sections_and_subtables :: proc(t: ^t
 	testing.expect(t, cfg.valid)
 	testing.expect(t, cfg.lint.has_complexity, "templates/mimir.toml must include [lint.complexity]")
 	testing.expect(t, cfg.test.e2e.has_chaos, "templates/mimir.toml must include [test.e2e.chaos]")
+	testing.expect(t, cfg.has_skill, "templates/mimir.toml must include [skill]")
 
 	// 2. Every registered section & fixed-schema subtable (and every non-map key inside)
 	//    must be explicitly present in templates/mimir.toml (enforces AGENTS.md discoverability rule).
@@ -6363,5 +6378,228 @@ test_e2e_cwd_validation_and_defaults :: proc(t: ^testing.T) {
 			st,
 			len(cfg.diags.items),
 		)
+	}
+}
+
+@(test)
+test_skill_config_validation_schema_diff_and_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Omitted [skill] -> valid == true, has_skill == false, canonical defaults.
+	{
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)string(VALID_WORKSPACE_ONLY), alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, !cfg.has_skill)
+		testing.expect_value(t, cfg.skill.dir, DEFAULT_SKILL_DIR)
+		testing.expect_value(t, len(cfg.skill.packs), 2)
+		testing.expect_value(t, cfg.skill.packs[0], "mimir")
+		testing.expect_value(t, cfg.skill.packs[1], "odin-modern")
+	}
+
+	// 2. Empty [skill] table -> valid == true, has_skill == true, canonical defaults preserved.
+	{
+		src := VALID_WORKSPACE_ONLY + "\n[skill]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_skill)
+		testing.expect_value(t, cfg.skill.dir, DEFAULT_SKILL_DIR)
+		testing.expect_value(t, len(cfg.skill.packs), 2)
+		testing.expect_value(t, cfg.skill.packs[0], "mimir")
+		testing.expect_value(t, cfg.skill.packs[1], "odin-modern")
+	}
+
+	// 3. Custom [skill] with custom relative dir & single pack (plus trailing slash normalization).
+	{
+		src := VALID_WORKSPACE_ONLY + "\n[skill]\ndir = \"specs/skills\"\npacks = [\"mimir\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_skill)
+		testing.expect_value(t, cfg.skill.dir, "specs/skills")
+		testing.expect_value(t, len(cfg.skill.packs), 1)
+		testing.expect_value(t, cfg.skill.packs[0], "mimir")
+	}
+	{
+		src := VALID_WORKSPACE_ONLY + "\n[skill]\ndir = \"specs/skills/\"\npacks = [\"odin-modern\", \"mimir\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, cfg.skill.dir, "specs/skills")
+		testing.expect_value(t, len(cfg.skill.packs), 2)
+		testing.expect_value(t, cfg.skill.packs[0], "odin-modern")
+		testing.expect_value(t, cfg.skill.packs[1], "mimir")
+	}
+
+	// 4. Empty packs = [] accepted cleanly (explicitly disables all embedded packs).
+	{
+		src := VALID_WORKSPACE_ONLY + "\n[skill]\npacks = []\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_skill)
+		testing.expect_value(t, cfg.skill.dir, DEFAULT_SKILL_DIR)
+		testing.expect_value(t, len(cfg.skill.packs), 0)
+	}
+
+	// 5. Invalid dir, unknown/duplicate packs, wrong types, unknown keys, and overrides rejection.
+	{
+		Bad_Case :: struct {
+			name: string,
+			body: string,
+			code: diag.Diag_Code,
+		}
+		bad_cases := []Bad_Case{
+			{"empty_dir", "[skill]\ndir = \"\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"abs_posix_dir", "[skill]\ndir = \"/abs/path\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"abs_win_dir", "[skill]\ndir = \"\\\\abs\\\\path\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"drive_dir", "[skill]\ndir = \"C:skills\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"drive_slash_dir", "[skill]\ndir = \"C:/skills\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"dotdot_escape", "[skill]\ndir = \"../escape\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"dotdot_nested", "[skill]\ndir = \"a/../b\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"dot_root", "[skill]\ndir = \".\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"dot_leading", "[skill]\ndir = \"./skills\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"dot_nested", "[skill]\ndir = \"a/./b\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"backslash_sep", "[skill]\ndir = \"bad\\\\slash\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"nul_byte_dir", "[skill]\ndir = \"skills/\\u0000bad\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"git_dir", "[skill]\ndir = \".git/skills\"\n", DIAG_X_CFG_INVALID_PATH},
+			{"dir_not_string", "[skill]\ndir = 42\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"packs_not_array", "[skill]\npacks = \"mimir\"\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"pack_not_string", "[skill]\npacks = [123]\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"unknown_pack", "[skill]\npacks = [\"unknown\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"duplicate_pack", "[skill]\npacks = [\"mimir\", \"mimir\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"unknown_key", "[skill]\nextra = true\n", DIAG_X_CFG_UNKNOWN_KEY},
+			{"override_skill", "[[overrides]]\nfiles = [\"src/**\"]\n[overrides.skill]\ndir = \"other\"\n", DIAG_X_CFG_INVALID_OVERRIDE},
+		}
+		for tc in bad_cases {
+			src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", tc.body}, alloc)
+			defer delete(src, alloc)
+			cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+			defer config_destroy(&cfg)
+			testing.expectf(
+				t,
+				st == .Invalid && !cfg.valid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == tc.code,
+				"skill case '%s': expected %v, got status=%v diags=%d",
+				tc.name,
+				tc.code,
+				st,
+				len(cfg.diags.items),
+			)
+			if tc.name == "unknown_pack" && len(cfg.diags.items) >= 1 {
+				testing.expect_value(t, cfg.diags.items[0].expected, `"mimir" | "odin-modern"`)
+			}
+		}
+
+		// Top-level non-table `skill = true` (must precede [workspace] to sit in root table).
+		{
+			src := "skill = true\n" + VALID_WORKSPACE_ONLY
+			cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+			defer config_destroy(&cfg)
+			testing.expect_value(t, st, Load_Status.Invalid)
+			testing.expect(t, !cfg.valid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_TYPE_MISMATCH)
+		}
+	}
+
+	// 6. Schema lookup and write_schema(..., "skill").
+	{
+		skill_spec, skill_found := find_section_spec("skill")
+		testing.expect(t, skill_found && skill_spec != nil && !skill_spec.required && !skill_spec.allow_in_override)
+
+		sb_skill: strings.Builder
+		strings.builder_init(&sb_skill, alloc)
+		defer strings.builder_destroy(&sb_skill)
+		ok_s, err_s := write_schema(strings.to_writer(&sb_skill), "skill")
+		testing.expect(t, ok_s && err_s == .None)
+		s_text := strings.to_string(sb_skill)
+		testing.expect(t, strings.contains(s_text, "[skill] (optional) - Embedded agent skill sync settings"))
+		testing.expect(t, strings.contains(s_text, `dir: string (optional, non-empty) - skills dir (def ".agents/skills")`))
+		testing.expect(t, strings.contains(s_text, "packs: string[] (optional) - packs: mimir, odin-modern"))
+		testing.expect(t, !strings.contains(s_text, "[workspace]"))
+
+		sb_all: strings.Builder
+		strings.builder_init(&sb_all, alloc)
+		defer strings.builder_destroy(&sb_all)
+		ok_all, err_all := write_schema(strings.to_writer(&sb_all))
+		testing.expect(t, ok_all && err_all == .None)
+		all_text := strings.to_string(sb_all)
+		testing.expect(t, strings.contains(all_text, "[skill] (optional)"))
+		testing.expect(t, !strings.contains(all_text, "skill: table (optional) - override fields from [skill]"))
+		testing.expectf(t, len(all_text) < 7900, "full schema must stay < 7900 bytes, got %d", len(all_text))
+	}
+
+	// 7. Diff & sync --merge add missing [skill] cleanly and preserve custom [skill].
+	{
+		emb := default_mimir_config_template()
+
+		// 7a. Missing [skill] detected as Missing_Optional and inserted by sync --merge.
+		d_missing := compute_config_diff(VALID_WORKSPACE_ONLY, emb, {}, alloc)
+		defer config_diff_destroy(&d_missing)
+		saw_missing_skill := false
+		for it in d_missing.items {
+			if it.category == .Missing_Optional && it.section == "skill" && it.is_section {
+				saw_missing_skill = true
+				testing.expect(t, strings.contains(it.default_val, `dir = ".agents/skills"`))
+				testing.expect(t, strings.contains(it.default_val, `packs = ["mimir", "odin-modern"]`))
+			}
+		}
+		testing.expect(t, saw_missing_skill, "diff must report missing optional [skill]")
+
+		m_add := merge_config_with_template("mimir.toml", VALID_WORKSPACE_ONLY, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_add)
+		testing.expect_value(t, m_add.status, Config_Merge_Status.Ok)
+		testing.expect(t, m_add.validated_cfg.valid)
+		testing.expect(t, m_add.validated_cfg.has_skill)
+		testing.expect_value(t, m_add.validated_cfg.skill.dir, DEFAULT_SKILL_DIR)
+		testing.expect_value(t, len(m_add.validated_cfg.skill.packs), 2)
+
+		// Second merge is strictly idempotent.
+		m_add2 := merge_config_with_template("mimir.toml", m_add.merged, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_add2)
+		testing.expect_value(t, m_add2.status, Config_Merge_Status.No_Changes)
+
+		// 7b. Custom [skill] (dir + packs = []) preserved across sync --merge and classified as Customized.
+		custom_proj := VALID_WORKSPACE_ONLY + "\n[skill]\ndir = \"specs/skills\"\npacks = []\n"
+		d_custom := compute_config_diff(custom_proj, emb, {}, alloc)
+		defer config_diff_destroy(&d_custom)
+		testing.expect_value(t, d_custom.unknown_count, 0)
+		testing.expect(t, !d_custom.has_schema_errors)
+		saw_custom_dir := false
+		saw_custom_packs := false
+		for it in d_custom.items {
+			if it.category == .Customized && it.section == "skill" && it.key == "dir" {
+				saw_custom_dir = true
+				testing.expect_value(t, it.current_val, `"specs/skills"`)
+			}
+			if it.category == .Customized && it.section == "skill" && it.key == "packs" {
+				saw_custom_packs = true
+				testing.expect_value(t, it.current_val, "[]")
+			}
+		}
+		testing.expect(t, saw_custom_dir && saw_custom_packs, "diff must report customized skill.dir and skill.packs")
+
+		m_keep := merge_config_with_template("mimir.toml", custom_proj, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_keep)
+		testing.expect_value(t, m_keep.status, Config_Merge_Status.Ok)
+		testing.expect(t, m_keep.validated_cfg.valid)
+		testing.expect(t, m_keep.validated_cfg.has_skill)
+		testing.expect_value(t, m_keep.validated_cfg.skill.dir, "specs/skills")
+		testing.expect_value(t, len(m_keep.validated_cfg.skill.packs), 0)
+
+		// 7c. Partial [skill] (only dir set) merges missing packs key cleanly without overwriting dir.
+		partial_proj := VALID_WORKSPACE_ONLY + "\n[skill]\ndir = \"custom/skills\"\n"
+		m_partial := merge_config_with_template("mimir.toml", partial_proj, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_partial)
+		testing.expect_value(t, m_partial.status, Config_Merge_Status.Ok)
+		testing.expect(t, m_partial.validated_cfg.valid)
+		testing.expect_value(t, m_partial.validated_cfg.skill.dir, "custom/skills")
+		testing.expect_value(t, len(m_partial.validated_cfg.skill.packs), 2)
+		testing.expect_value(t, m_partial.validated_cfg.skill.packs[0], "mimir")
+		testing.expect_value(t, m_partial.validated_cfg.skill.packs[1], "odin-modern")
 	}
 }

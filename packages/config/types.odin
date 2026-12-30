@@ -165,6 +165,15 @@ DEFAULT_TEST_E2E_CHAOS_PROFILES := [4]string{
 	"input-edge",
 }
 
+// Embedded agent skill sync configuration defaults and allowed pack names ([skill]).
+DEFAULT_SKILL_DIR :: ".agents/skills"
+
+@(rodata)
+DEFAULT_SKILL_PACKS := [2]string{"mimir", "odin-modern"}
+
+@(rodata)
+ALLOWED_SKILL_PACKS := [2]string{"mimir", "odin-modern"}
+
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
 CONFIG_DIAG_CODE_MIN :: diag.Diag_Code(9100)
 CONFIG_DIAG_CODE_MAX :: diag.Diag_Code(9199)
@@ -616,6 +625,21 @@ default_test_config :: proc "contextless" () -> Test_Config {
 	}
 }
 
+// Optional [skill] configuration section controlling embedded agent skill sync.
+Skill_Config :: struct {
+	dir:   string,
+	packs: []string,
+}
+
+// Return canonical zero-allocation defaults for [skill].
+@(require_results)
+default_skill_config :: proc "contextless" () -> Skill_Config {
+	return Skill_Config{
+		dir   = DEFAULT_SKILL_DIR,
+		packs = DEFAULT_SKILL_PACKS[:],
+	}
+}
+
 // Single [[overrides]] rule matching file globs with optional tool override tables.
 Override_Rule :: struct {
 	files:     []string,
@@ -661,6 +685,8 @@ Config :: struct {
 	has_map:       bool,
 	test:          Test_Config,
 	has_test:      bool,
+	skill:         Skill_Config,
+	has_skill:     bool,
 	overrides:     []Override_Rule,
 	boundaries:    []Boundary_Rule,
 	sf:            source.Source_File,

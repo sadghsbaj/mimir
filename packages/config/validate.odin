@@ -21,7 +21,7 @@ MAX_SUGGESTION_KEY_LEN :: 64
 
 @(private = "file")
 @(rodata)
-TOP_LEVEL_KEYS := [8]string{"workspace", "check", "fmt", "lint", "map", "test", "overrides", "boundaries"}
+TOP_LEVEL_KEYS := [9]string{"workspace", "check", "fmt", "lint", "map", "test", "skill", "overrides", "boundaries"}
 
 @(private = "file")
 @(rodata)
@@ -193,6 +193,13 @@ TEST_E2E_CHAOS_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
+SKILL_KEYS := [2]string{
+	"dir",
+	"packs",
+}
+
+@(private = "file")
+@(rodata)
 OVERRIDE_ENTRY_KEYS := [4]string{"files", "check", "fmt", "lint"}
 
 @(private = "file")
@@ -227,6 +234,7 @@ parse_and_validate_bytes :: proc(
 	cfg.workspace.cache_dir = DEFAULT_WORKSPACE_CACHE_DIR
 	cfg.map_cfg = default_map_config()
 	cfg.test = default_test_config()
+	cfg.skill = default_skill_config()
 	cfg.lint.complexity = default_lint_complexity_config()
 
 	if bag_err := diag.bag_init(&cfg.diags, {}, allocator); bag_err != .None {
@@ -419,6 +427,22 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 			cfg.has_test = true
 			_validate_test(cfg, entry.value.table)
 
+		case "skill":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [skill]",
+					_toml_kind_name(entry.value.kind),
+					"[skill] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_skill = true
+			_validate_skill(cfg, entry.value.table)
+
 		case "overrides":
 			if entry.value.kind != .Array {
 				_emit_error(
@@ -455,7 +479,7 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_SECTION,
 				entry.key_span,
 				"config.unknown_section",
-				"workspace | check | fmt | lint | map | test | overrides | boundaries",
+				"workspace | check | fmt | lint | map | test | skill | overrides | boundaries",
 				entry.key,
 				TOP_LEVEL_KEYS[:],
 			)
@@ -1739,6 +1763,233 @@ _validate_e2e_chaos_profiles_array :: proc(cfg: ^Config, val: ^toml.Value) -> ([
 }
 
 @(private = "file")
+_validate_skill :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "dir":
+			if dir, ok := _expect_skill_dir(cfg, &entry.value); ok {
+				cfg.skill.dir = dir
+			}
+
+		case "packs":
+			if packs, ok := _validate_skill_packs(cfg, &entry.value); ok {
+				cfg.skill.packs = packs
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"dir | packs",
+				entry.key,
+				SKILL_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_validate_skill_dir :: proc "contextless" (
+	raw: string,
+) -> (
+	out_len: int,
+	needs_rewrite: bool,
+	ok: bool,
+	reason: string,
+) {
+	n := len(raw)
+	if n == 0 {
+		return 0, false, false, "skill.dir must not be empty"
+	}
+	for i in 0 ..< n {
+		c := raw[i]
+		if c == 0 {
+			return 0, false, false, "NUL byte in skill.dir"
+		}
+		if c < 0x20 || c == 0x7F {
+			return 0, false, false, "control character in skill.dir"
+		}
+		if c == '\\' {
+			return 0, false, false, "skill.dir must use '/' separators, not '\\'"
+		}
+	}
+	if raw[0] == '/' {
+		return 0, false, false, "skill.dir must be relative, not absolute"
+	}
+	if n >= 2 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' {
+		return 0, false, false, "skill.dir must be relative, not drive-qualified"
+	}
+
+	seg_count := 0
+	seg_start := 0
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 {
+				needs_rewrite = true
+				continue
+			}
+			if seg == "." {
+				return 0, false, false, "skill.dir must not contain '.' segment"
+			}
+			if seg == ".." {
+				return 0, false, false, "skill.dir must not contain '..' traversal segment"
+			}
+			if _eq_ascii_ci(seg, ".git") {
+				return 0, false, false, "skill.dir must not contain '.git' segment"
+			}
+			if seg_count > 0 {
+				out_len += 1
+			}
+			out_len += len(seg)
+			seg_count += 1
+		}
+	}
+
+	if seg_count == 0 {
+		return 0, false, false, "skill.dir must be a non-empty relative path inside project root"
+	}
+	if out_len != n {
+		needs_rewrite = true
+	}
+	return out_len, needs_rewrite, true, ""
+}
+
+@(private = "file", require_results)
+_expect_skill_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string (relative directory path)",
+			_toml_kind_name(val.kind),
+			"skill.dir must be a relative directory path inside project root",
+		)
+		return "", false
+	}
+
+	raw := val.str_val
+	out_len, needs_rewrite, valid, reason := _validate_skill_dir(raw)
+	if !valid {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"relative directory path inside project root",
+			raw,
+			reason,
+		)
+		return "", false
+	}
+	if !needs_rewrite {
+		return raw, true
+	}
+
+	buf, alloc_err := arena.alloc_slice(&cfg.arena, u8, out_len)
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return "", false
+	}
+
+	pos := 0
+	seg_count := 0
+	seg_start := 0
+	n := len(raw)
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 {
+				continue
+			}
+			if seg_count > 0 {
+				buf[pos] = '/'
+				pos += 1
+			}
+			copy(buf[pos:], seg)
+			pos += len(seg)
+			seg_count += 1
+		}
+	}
+
+	return string(buf[:pos]), true
+}
+
+@(private = "file", require_results)
+_validate_skill_packs :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, bool) {
+	if val.kind != .Array {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			"skill.packs must be an array of skill pack names",
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	PACK_EXPECTED :: `"mimir" | "odin-modern"`
+	all_ok := true
+	valid_n := 0
+	for &elem in val.array {
+		idx, ok := _expect_enum(
+			cfg,
+			&elem,
+			"skill.packs",
+			PACK_EXPECTED,
+			ALLOWED_SKILL_PACKS[:],
+		)
+		if !ok {
+			all_ok = false
+			continue
+		}
+		pack := ALLOWED_SKILL_PACKS[idx]
+		is_dup := false
+		for prev in out[:valid_n] {
+			if prev == pack {
+				is_dup = true
+				break
+			}
+		}
+		if is_dup {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				elem.span,
+				"config.value_out_of_range",
+				"unique pack name",
+				elem.str_val,
+				"duplicate pack in skill.packs",
+			)
+			all_ok = false
+			continue
+		}
+		out[valid_n] = pack
+		valid_n += 1
+	}
+
+	return out[:valid_n], all_ok
+}
+
+@(private = "file")
 _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 	items := root_entry.value.array
 	if len(items) == 0 {
@@ -1845,6 +2096,17 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 					"files | check | fmt | lint",
 					sub.key,
 					"section [test] is project-wide and cannot be overridden per file",
+				)
+
+			case "skill":
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_INVALID_OVERRIDE,
+					sub.key_span,
+					"config.invalid_override",
+					"files | check | fmt | lint",
+					sub.key,
+					"section [skill] is project-wide and cannot be overridden per file",
 				)
 
 			case "boundaries":

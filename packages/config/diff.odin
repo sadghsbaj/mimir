@@ -1196,6 +1196,13 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		case "ignore_duplicate_post_urls":
 			return "[]", true
 		}
+	case "skill":
+		switch key {
+		case "dir":
+			return `".agents/skills"`, true
+		case "packs":
+			return `["mimir", "odin-modern"]`, true
+		}
 	}
 	return "", false
 }
@@ -1258,7 +1265,7 @@ _get_template_or_schema_section_block :: proc(
 				_write_toml_value(&sb, &entry.value)
 				continue
 			}
-			if !f.required && spec.name != "map" && spec.name != "test" {
+			if !f.required && spec.name != "map" && spec.name != "test" && spec.name != "skill" {
 				continue
 			}
 			if def, ok := _schema_default_toml(spec.name, f.name); ok {
@@ -1392,7 +1399,7 @@ _synthesize_schema_section_block :: proc(
 		if f.kind == .Table {
 			continue
 		}
-		if !f.required && spec.name != "map" && spec.name != "test" {
+		if !f.required && spec.name != "map" && spec.name != "test" && spec.name != "skill" {
 			continue
 		}
 		if def, ok := _schema_default_toml(spec.name, f.name); ok {

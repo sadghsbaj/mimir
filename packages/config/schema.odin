@@ -635,20 +635,20 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `E2E spec dir (def "tests/e2e")`,
+		desc      = `spec dir (def "tests/e2e")`,
 	},
 	{
 		name     = "pattern",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = `spec globs (def *.e2e.toml)`,
+		desc     = `globs (def *.e2e.toml)`,
 	},
 	{
 		name      = "url",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `URL|"auto" (def "http://127.0.0.1:5173")`,
+		desc      = `URL|"auto" (def :5173)`,
 	},
 	{
 		name     = "start_command",
@@ -660,20 +660,20 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		name     = "cwd",
 		kind     = .String,
 		required = false,
-		desc     = `server cwd rel to root (def "")`,
+		desc     = `rel cwd (def "")`,
 	},
 	{
 		name      = "ready_path",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `ready path (def "/")`,
+		desc      = `path (def "/")`,
 	},
 	{
 		name     = "ready_contains",
 		kind     = .String,
 		required = false,
-		desc     = `ready substr (def "")`,
+		desc     = `substr (def "")`,
 	},
 	{
 		name     = "ready_url_pattern",
@@ -688,38 +688,38 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_READY_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_READY_TIMEOUT_MS,
-		desc      = "ready wait ms (def 30000)",
+		desc      = "ms (def 30000)",
 	},
 	{
 		name     = "reuse_existing_server",
 		kind     = .Bool,
 		required = false,
-		desc     = "reuse (def false)",
+		desc     = "def false",
 	},
 	{
 		name     = "browser",
 		kind     = .String,
 		required = false,
-		desc     = `Chrome path (def ""=auto)`,
+		desc     = `path (def ""=auto)`,
 	},
 	{
 		name     = "chrome_args",
 		kind     = .String_Array,
 		required = false,
-		desc     = "Chrome flags (def [])",
+		desc     = "flags (def [])",
 	},
 	{
 		name     = "headless",
 		kind     = .Bool,
 		required = false,
-		desc     = "headless (def true)",
+		desc     = "def true",
 	},
 	{
 		name     = "no_sandbox",
 		kind     = .Enum,
 		required = false,
 		allowed  = TEST_E2E_NO_SANDBOX_VALUES[:],
-		desc     = `sandbox (def "auto")`,
+		desc     = `def "auto"`,
 	},
 	{
 		name      = "viewport",
@@ -733,7 +733,7 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `test ID attr (def "data-testid")`,
+		desc      = `attr (def "data-testid")`,
 	},
 	{
 		name      = "action_timeout_ms",
@@ -742,7 +742,7 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_ACTION_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_ACTION_TIMEOUT_MS,
-		desc      = "action ms (def 5000)",
+		desc      = "ms (def 5000)",
 	},
 	{
 		name      = "expect_timeout_ms",
@@ -751,7 +751,7 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_EXPECT_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_EXPECT_TIMEOUT_MS,
-		desc      = "expect ms (def 5000)",
+		desc      = "ms (def 5000)",
 	},
 	{
 		name      = "navigation_timeout_ms",
@@ -760,7 +760,7 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_NAVIGATION_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS,
-		desc      = "nav ms (def 30000)",
+		desc      = "ms (def 30000)",
 	},
 	{
 		name      = "launch_timeout_ms",
@@ -769,37 +769,37 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_LAUNCH_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_LAUNCH_TIMEOUT_MS,
-		desc      = "launch ms (def 15000)",
+		desc      = "ms (def 15000)",
 	},
 	{
 		name     = "fail_on_console_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail console (def true)",
+		desc     = "def true",
 	},
 	{
 		name     = "fail_on_network_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail HTTP (def false)",
+		desc     = "def false",
 	},
 	{
 		name     = "ignore_console_errors",
 		kind     = .String_Array,
 		required = false,
-		desc     = "ignore console (def [])",
+		desc     = "def []",
 	},
 	{
 		name     = "ignore_network_urls",
 		kind     = .String_Array,
 		required = false,
-		desc     = "ignore network (def [])",
+		desc     = "def []",
 	},
 	{
 		name     = "screenshot_on_failure",
 		kind     = .Bool,
 		required = false,
-		desc     = "screenshot (def true)",
+		desc     = "def true",
 	},
 	{
 		name      = "max_runs",
@@ -808,7 +808,7 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_MAX_RUNS,
 		max_val   = MAX_TEST_E2E_MAX_RUNS,
-		desc      = "kept runs (def 20)",
+		desc      = "def 20",
 	},
 	{
 		name      = "idle_timeout_s",
@@ -817,7 +817,7 @@ TEST_E2E_FIELDS := [28]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_IDLE_TIMEOUT_S,
 		max_val   = MAX_TEST_E2E_IDLE_TIMEOUT_S,
-		desc      = "idle s (def 900)",
+		desc      = "s (def 900)",
 	},
 	{
 		name        = "chaos",
@@ -898,9 +898,27 @@ TEST_FIELDS := [9]Field_Spec{
 	},
 }
 
+@(private = "file")
+SKILL_FIELDS := [2]Field_Spec{
+	{
+		name      = "dir",
+		kind      = .String,
+		required  = false,
+		non_empty = true,
+		desc      = `skills dir (def ".agents/skills")`,
+	},
+	{
+		name     = "packs",
+		kind     = .String_Array,
+		required = false,
+		allowed  = ALLOWED_SKILL_PACKS[:],
+		desc     = "packs: mimir, odin-modern",
+	},
+}
+
 // Single Source of Truth for registered mimir.toml sections.
 // Future tool sections (e.g. "build") register here.
-REGISTERED_SECTIONS := [6]Section_Spec{
+REGISTERED_SECTIONS := [7]Section_Spec{
 	{
 		name              = "workspace",
 		required          = true,
@@ -942,6 +960,13 @@ REGISTERED_SECTIONS := [6]Section_Spec{
 		allow_in_override = false,
 		desc              = "Test runner, coverage, mutation, fuzzing, and native CDP E2E",
 		fields            = TEST_FIELDS[:],
+	},
+	{
+		name              = "skill",
+		required          = false,
+		allow_in_override = false,
+		desc              = "Embedded agent skill sync settings",
+		fields            = SKILL_FIELDS[:],
 	},
 }
 

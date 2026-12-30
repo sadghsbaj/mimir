@@ -111,3 +111,7 @@ duplicate_post = "error"
 duplicate_post_window_ms = 1000
 ignore_selectors = []
 ignore_duplicate_post_urls = []
+
+[skill]
+dir = ".agents/skills"
+packs = ["mimir", "odin-modern"]
