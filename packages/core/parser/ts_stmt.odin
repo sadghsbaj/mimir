@@ -269,6 +269,11 @@ parse_ts_type_alias_declaration :: proc "contextless" (
 	_ = expect(p, .Type)
 	prev := ctx_with(p, {}, {.Await})
 	defer ctx_restore(p, prev)
+	// Keep type-alias RHS bodies (e.g. `Awaited<T>`, `FlatArray<Arr, D>`) eagerly parsed so
+	// conditional `infer` scans and recursive type-literal detection observe full member ASTs.
+	saved_lazy := p.opts.lazy_dts_bodies
+	p.opts.lazy_dts_bodies = false
+	defer p.opts.lazy_dts_bodies = saved_lazy
 
 	name := parse_ts_type_binding_identifier(p, "type_alias")
 	type_params := parse_ts_type_parameters(p, true, false)
@@ -457,10 +462,40 @@ _parse_invalid_interface_heritage_expr :: proc "contextless" (p: ^Parser) -> ast
 _parse_ts_interface_body :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Interface_Body {
 	start := cur_start(p)
 	open_span := lexer.token_span(p.cur_tok)
+	if p.opts.lazy_dts_bodies && p.is_dts_flag && !p.opts.retain_tokens && !p.opts.attach_comments && at(p, .L_Curly) {
+		start_local := open_span.end - p.base_offset
+		if close_end, is_empty, ok := lexer.skip_balanced_curly_body_from(&p.lex, start_local); ok {
+			close_tok := lexer.Token{kind = .R_Curly, start = close_end - 1, end = close_end}
+			p.cur_tok = close_tok
+			p.lex.trivia.previous_token = close_tok
+			advance(p)
+			return alloc_node(p, ast.Ts_Interface_Body{
+				span = sp.from_bounds(open_span.start, close_end),
+				lazy = !is_empty,
+			}, .Ts_Interface_Body)
+		}
+	}
 	if !expect(p, .L_Curly) {
 		return alloc_node(p, ast.Ts_Interface_Body{span = end_span(p, start)}, .Ts_Interface_Body)
 	}
 
+	body_slice := parse_ts_signature_list(p, open_span)
+	span := end_span(p, start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		for m in body_slice {
+			if m != nil {
+				span = enclose_span(span, ast.ts_signature_span(m))
+			}
+		}
+	}
+	return alloc_node(p, ast.Ts_Interface_Body{
+		span = span,
+		body = body_slice,
+	}, .Ts_Interface_Body)
+}
+
+@(require_results)
+parse_ts_signature_list :: proc "contextless" (p: ^Parser, open_span: sp.Span) -> []ast.Ts_Signature {
 	members: Small_Buf(ast.Ts_Signature, 8) = ---
 	small_buf_init(&members)
 	for !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -475,21 +510,8 @@ _parse_ts_interface_body :: proc "contextless" (p: ^Parser) -> ^ast.Ts_Interface
 			bump_any(p)
 		}
 	}
-
 	_ = expect_closing(p, .R_Curly, open_span)
-	body_slice := small_buf_finish(p, &members)
-	span := end_span(p, start)
-	if intrinsics.unlikely(has_any_error(p)) {
-		for m in body_slice {
-			if m != nil {
-				span = enclose_span(span, ast.ts_signature_span(m))
-			}
-		}
-	}
-	return alloc_node(p, ast.Ts_Interface_Body{
-		span = span,
-		body = body_slice,
-	}, .Ts_Interface_Body)
+	return small_buf_finish(p, &members)
 }
 
 // --- Enum ---

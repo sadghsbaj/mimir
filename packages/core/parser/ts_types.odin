@@ -2495,6 +2495,19 @@ _parse_type_literal_member_checked :: #force_inline proc "contextless" (p: ^Pars
 
 @(private = "file", require_results)
 _parse_type_literal :: #force_no_inline proc "contextless" (p: ^Parser, open_span: sp.Span) -> ast.Ts_Type {
+	if p.opts.lazy_dts_bodies && p.is_dts_flag && !p.opts.retain_tokens && !p.opts.attach_comments && !at(p, .R_Curly) {
+		start_local := open_span.end - p.base_offset
+		if close_end, is_empty, ok := lexer.skip_balanced_curly_body_from(&p.lex, start_local); ok {
+			close_tok := lexer.Token{kind = .R_Curly, start = close_end - 1, end = close_end}
+			p.cur_tok = close_tok
+			p.lex.trivia.previous_token = close_tok
+			advance(p)
+			return alloc_node(p, ast.Ts_Type_Literal{
+				span = sp.from_bounds(open_span.start, close_end),
+				lazy = !is_empty,
+			}, .Ts_Type_Literal)
+		}
+	}
 	member_slice: []ast.Ts_Signature
 
 	if !at(p, .R_Curly) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {

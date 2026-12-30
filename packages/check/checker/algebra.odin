@@ -532,7 +532,14 @@ _collect_live_resolving_object_ast_keys :: proc(
 	if _has_real_decl(obj.decl) {
 		if f := binder.get_file(c.pb, obj.decl.file); f != nil && int(obj.decl.node) < len(f.nodes) {
 			if tl, is_tl := f.nodes[obj.decl.node].(^ast.Ts_Type_Literal); is_tl && tl != nil {
-				_collect_ts_signature_ast_keys(c, obj.decl.file, tl.members, mapper, keys)
+				tl_members := _get_type_literal_members(c, obj.decl.file, tl)
+				if tl.lazy {
+					_lazy_lib_enter(c, obj.decl.file, tl.id)
+				}
+				_collect_ts_signature_ast_keys(c, obj.decl.file, tl_members, mapper, keys)
+				if tl.lazy {
+					_lazy_lib_exit(c)
+				}
 				return
 			}
 		}
@@ -546,7 +553,14 @@ _collect_live_resolving_object_ast_keys :: proc(
 					continue
 				}
 				if iface, is_if := f.nodes[ref.node].(^ast.Ts_Interface_Declaration); is_if && iface != nil && iface.body != nil {
-					_collect_ts_signature_ast_keys(c, ref.file, iface.body.body, mapper, keys)
+					body_members := _get_interface_body_members(c, ref.file, iface.body)
+					if iface.body.lazy {
+						_lazy_lib_enter(c, ref.file, iface.id)
+					}
+					_collect_ts_signature_ast_keys(c, ref.file, body_members, mapper, keys)
+					if iface.body.lazy {
+						_lazy_lib_exit(c)
+					}
 				}
 			}
 		}

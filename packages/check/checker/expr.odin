@@ -749,13 +749,14 @@ _check_ident_ref :: proc(
 		return ct.TYPE_ERROR
 	}
 
-	sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+	ctx_node := _lazy_lib_resolve_context(c, file_id, ref.id)
+	sym_id := binder.resolve_name(c.pb, file_id, ctx_node, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 	if sym_id == binder.SYMBOL_ID_NONE {
 		if args_t, ok := _resolve_implicit_arguments_type(c, file_id, ref); ok {
 			return args_t
 		}
 		// Check if it exists as a type-only symbol!
-		type_sym := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_TYPE_MASK | {.Alias})
+		type_sym := binder.resolve_name(c.pb, file_id, ctx_node, atom, binder.SYMBOL_TYPE_MASK | {.Alias})
 		if type_sym != binder.SYMBOL_ID_NONE {
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ONLY_VALUE, "type_only_as_value", "value", ref.name)
 			return ct.TYPE_ERROR

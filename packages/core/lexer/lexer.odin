@@ -3360,3 +3360,244 @@ _bh_pip :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 _bh_uni :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 	return _read_unicode_char(l)
 }
+
+@(private = "file", rodata)
+_SKIP_CURLY_LUT := [256]u8{
+	'{'  = 1,
+	'}'  = 2,
+	'\'' = 3,
+	'"'  = 4,
+	'`'  = 5,
+	'/'  = 6,
+}
+
+// Fast spec-accurate brace-balanced body scanner for lazy `.d.ts` interface/type-literal skipping.
+// Scans from local byte offset `start_pos` (immediately after opening `{`) to its matching `}`,
+// skipping strings (`'...'`, `"..."`), template literals (including nested `${...}`), and comments
+// (`//...`, `/*...*/`). On success advances `l.pos` past the closing `}` and returns the host byte
+// end offset, whether the body contained only whitespace/comments, and `ok = true`.
+// On unbalanced input or excessive template nesting, leaves `l` untouched and returns `ok = false`.
+@(require_results)
+skip_balanced_curly_body_from :: proc "contextless" (
+	l: ^Lexer,
+	start_pos: u32,
+) -> (
+	close_end_host: u32,
+	is_empty: bool,
+	ok: bool,
+) #no_bounds_check {
+	bytes := l.bytes
+	n := u32(len(bytes))
+	if start_pos >= n {
+		return 0, false, false
+	}
+	raw := raw_data(bytes)
+
+	// Fast empty `{}` check (most common empty interface / empty type literal).
+	if raw[start_pos] == '}' {
+		end := start_pos + 1
+		l.pos = end
+		l.token_start = start_pos
+		l.pending = {}
+		return l.base_offset + end, true, true
+	}
+
+	// Skip leading whitespace/comments to detect `{ /* comment */ }` cleanly without slowing main loop.
+	i := start_pos
+	for i < n {
+		b := raw[i]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			i += 1
+			continue
+		}
+		if b == '/' && i + 1 < n {
+			nb := raw[i + 1]
+			if nb == '/' {
+				i += 2
+				for i < n && raw[i] != '\n' {
+					i += 1
+				}
+				continue
+			}
+			if nb == '*' {
+				i += 2
+				closed := false
+				for i + 1 < n {
+					if raw[i] == '*' && raw[i + 1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i += 1
+				}
+				if !closed {
+					return 0, false, false
+				}
+				continue
+			}
+		}
+		break
+	}
+	if i >= n {
+		return 0, false, false
+	}
+	if raw[i] == '}' {
+		end := i + 1
+		l.pos = end
+		l.token_start = i
+		l.pending = {}
+		return l.base_offset + end, true, true
+	}
+
+	// Main tight SIMD + LUT-driven scan for non-empty balanced `{ ... }` body.
+	depth: u32 = 1
+	tmpl_depths: [32]u32 = ---
+	tmpl_sp := 0
+	in_template := false
+
+	V_LCURLY :: simd.u8x16{'{', '{', '{', '{', '{', '{', '{', '{', '{', '{', '{', '{', '{', '{', '{', '{'}
+	V_RCURLY :: simd.u8x16{'}', '}', '}', '}', '}', '}', '}', '}', '}', '}', '}', '}', '}', '}', '}', '}'}
+	V_SQUOTE :: simd.u8x16{'\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\'', '\''}
+	V_DQUOTE :: simd.u8x16{'"', '"', '"', '"', '"', '"', '"', '"', '"', '"', '"', '"', '"', '"', '"', '"'}
+	V_BTICK  :: simd.u8x16{'`', '`', '`', '`', '`', '`', '`', '`', '`', '`', '`', '`', '`', '`', '`', '`'}
+	V_SLASH  :: simd.u8x16{'/', '/', '/', '/', '/', '/', '/', '/', '/', '/', '/', '/', '/', '/', '/', '/'}
+	V_STAR   :: simd.u8x16{'*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*', '*'}
+	V_NL     :: simd.u8x16{'\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n', '\n'}
+
+	for i < n {
+		if in_template {
+			b := raw[i]
+			if b == '\\' {
+				i += 2
+				continue
+			}
+			if b == '`' {
+				in_template = false
+				i += 1
+				continue
+			}
+			if b == '$' && i + 1 < n && raw[i + 1] == '{' {
+				if tmpl_sp >= len(tmpl_depths) {
+					return 0, false, false
+				}
+				depth += 1
+				tmpl_depths[tmpl_sp] = depth
+				tmpl_sp += 1
+				in_template = false
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+
+		// Inner hot SIMD loop: skip 16 bytes at a time until any `{`, `}`, `'`, `"`, `` ` ``, or `/`.
+		for i + 16 <= n {
+			chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+			hit := simd.lanes_eq(chunk, V_LCURLY) |
+			       simd.lanes_eq(chunk, V_RCURLY) |
+			       simd.lanes_eq(chunk, V_SQUOTE) |
+			       simd.lanes_eq(chunk, V_DQUOTE) |
+			       simd.lanes_eq(chunk, V_BTICK) |
+			       simd.lanes_eq(chunk, V_SLASH)
+			if simd.reduce_or(hit) != 0 {
+				break
+			}
+			i += 16
+		}
+		for i < n && _SKIP_CURLY_LUT[raw[i]] == 0 {
+			i += 1
+		}
+		if i >= n {
+			return 0, false, false
+		}
+
+		switch _SKIP_CURLY_LUT[raw[i]] {
+		case 1: // `{`
+			depth += 1
+			i += 1
+		case 2: // `}`
+			if tmpl_sp > 0 && depth == tmpl_depths[tmpl_sp - 1] {
+				tmpl_sp -= 1
+				depth -= 1
+				in_template = true
+				i += 1
+			} else {
+				depth -= 1
+				if depth == 0 {
+					end := i + 1
+					l.pos = end
+					l.token_start = i
+					l.pending = {}
+					return l.base_offset + end, false, true
+				}
+				i += 1
+			}
+		case 3, 4: // `'` or `"`
+			quote := raw[i]
+			i += 1
+			for i < n {
+				sb := raw[i]
+				if sb == '\\' {
+					i += 2
+					continue
+				}
+				if sb == quote {
+					i += 1
+					break
+				}
+				if sb == '\n' || sb == '\r' {
+					return 0, false, false
+				}
+				i += 1
+			}
+		case 5: // `` ` ``
+			in_template = true
+			i += 1
+		case 6: // `/`
+			if i + 1 < n {
+				nb := raw[i + 1]
+				if nb == '/' {
+					i += 2
+					for i + 16 <= n {
+						chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+						if simd.reduce_or(simd.lanes_eq(chunk, V_NL)) != 0 {
+							break
+						}
+						i += 16
+					}
+					for i < n && raw[i] != '\n' {
+						i += 1
+					}
+					continue
+				}
+				if nb == '*' {
+					i += 2
+					closed := false
+					for i + 1 < n {
+						for i + 16 < n {
+							chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+							if simd.reduce_or(simd.lanes_eq(chunk, V_STAR)) != 0 {
+								break
+							}
+							i += 16
+						}
+						if raw[i] == '*' && raw[i + 1] == '/' {
+							i += 2
+							closed = true
+							break
+						}
+						i += 1
+					}
+					if !closed {
+						return 0, false, false
+					}
+					continue
+				}
+			}
+			i += 1
+		}
+	}
+
+	return 0, false, false
+}

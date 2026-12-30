@@ -42,6 +42,7 @@ Parse_Options :: struct {
 	attach_comments:               bool,
 	skip_module_record:            bool,
 	skip_regex_validation:         bool,
+	lazy_dts_bodies:               bool,
 	allow_return_outside_function: bool,
 	allow_v8_intrinsics:           bool,
 	recovery_mode:                 Recovery_Mode,
@@ -357,6 +358,65 @@ parse_section :: proc(
 		id   = host_sf.id if host_sf != nil else sp.SOURCE_ID_NONE,
 	}
 	return parse(a, &sec_sf, bag, opts)
+}
+
+// Parse a lazily skipped `{ ... }` TypeScript interface body or type literal `[body_span.start, body_span.end)`
+// from `host_sf` into `a`, preserving original host byte offsets while assigning `NODE_ID_NONE` to every
+// parsed node so on-demand worker ASTs never collide with immutable bound file `Node_Id`s.
+// 100% thread-safe: reads `host_sf` immutably and allocates exclusively from `a`.
+@(require_results)
+parse_lazy_ts_signatures :: proc(
+	a: ^arena.Arena,
+	host_sf: ^source.Source_File,
+	body_span: sp.Span,
+) -> (
+	members: []ast.Ts_Signature,
+	has_errors: bool,
+) {
+	if a == nil || host_sf == nil || body_span.end <= body_span.start {
+		return nil, false
+	}
+	host_base := host_sf.desc.base_offset
+	host_text := host_sf.text
+	text_len := u32(len(host_text))
+
+	local_start: u32 = 0
+	if body_span.start > host_base {
+		local_start = min(body_span.start - host_base, text_len)
+	}
+	local_end: u32 = 0
+	if body_span.end > host_base {
+		local_end = min(body_span.end - host_base, text_len)
+	}
+	if local_end <= local_start {
+		return nil, false
+	}
+
+	desc := host_sf.desc
+	desc.base_offset = host_base + local_start
+	sec_sf := source.Source_File{
+		text = host_text[local_start:local_end],
+		path = host_sf.path,
+		desc = desc,
+		id   = host_sf.id,
+	}
+
+	p: Parser = ---
+	_parser_init(&p, a, &sec_sf, nil, Parse_Options{
+		skip_module_record = true,
+		lazy_dts_bodies    = false,
+		recovery_mode      = .Sync_Statements,
+	}, {})
+	p.next_node_id = u32(syntax.NODE_ID_NONE)
+	p.ctx += {.Ambient}
+	p.cur_tok = lexer.first_token_without_hashbang(&p.lex)
+	if !at(&p, .L_Curly) {
+		return nil, true
+	}
+	open_span := lexer.token_span(p.cur_tok)
+	bump_any(&p)
+	members = parse_ts_signature_list(&p, open_span)
+	return members, p.fatal_error_set || p.oom_hit
 }
 
 // Parse an embedded expression starting at host byte start_offset until a stop_set delimiter or EOF.

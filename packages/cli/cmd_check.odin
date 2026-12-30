@@ -1426,6 +1426,7 @@ _lib_cache_pool_get :: proc(
 	if libs.cache_init(c, libs.Lib_Cache_Options{
 		lib_dir           = lib_dir,
 		use_embedded_libs = use_embedded_libs,
+		lazy_dts_bodies   = true,
 	}, pool.allocator) != nil {
 		free(c, pool.allocator)
 		return nil

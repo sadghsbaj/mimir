@@ -29,6 +29,7 @@ Lib_Cache_Options :: struct {
 	reader:            Lib_Reader,
 	user_data:         rawptr,
 	use_embedded_libs: bool, // Load official embedded Microsoft `lib.*.d.ts` bundle when lib_dir == "" and reader == nil, or as per-file fallback when a lib file is missing in `lib_dir`.
+	lazy_dts_bodies:   bool, // Skip interface/type-literal bodies during initial lib parse; materialized on-demand by Checker.
 	reserve_size:      uint, // Initial growing arena reserve size (defaults to 16 MiB).
 }
 
@@ -70,6 +71,7 @@ Lib_Cache :: struct {
 	user_data:         rawptr,
 	use_embedded:      bool, // true when embedded bundle is the primary lib source (no disk lib_dir / reader)
 	embedded_fallback: bool, // true when missing files in disk lib_dir fall back per-file to embedded bundle
+	lazy_dts_bodies:   bool, // true when interface/type-literal bodies are lazily skipped during initial parse
 	next_source_id:    u32,
 	initialized:       bool,
 }
@@ -191,8 +193,12 @@ cache_init :: proc(
 		reserve_size = reserve,
 	}
 	if len(effective_lib_dir) > 0 || use_embedded {
-		arena_opts.commit_size = 256 * mem.Kilobyte
-		arena_opts.advise_huge_pages = true
+		if opts.lazy_dts_bodies {
+			arena_opts.commit_size = 64 * mem.Kilobyte
+		} else {
+			arena_opts.commit_size = 256 * mem.Kilobyte
+			arena_opts.advise_huge_pages = true
+		}
 	}
 	arena_err := arena.init(&c.arena, arena_opts)
 	if arena_err != nil {
@@ -221,6 +227,7 @@ cache_init :: proc(
 	c.lib_dir = cloned_dir
 	c.use_embedded = use_embedded
 	c.embedded_fallback = embedded_fallback
+	c.lazy_dts_bodies = opts.lazy_dts_bodies
 	c.reader = embedded_lib_reader if use_embedded else opts.reader
 	c.user_data = nil if use_embedded else opts.user_data
 	c.next_source_id = LIB_SOURCE_ID_BASE
@@ -478,8 +485,9 @@ VISIT_DONE :: u8(2)
 
 @(private = "file")
 _Lib_Parse_Shared :: struct {
-	units:    []^Lib_Unit,
-	next_idx: i32,
+	units:           []^Lib_Unit,
+	next_idx:        i32,
+	lazy_dts_bodies: bool,
 }
 
 @(private = "file")
@@ -495,6 +503,7 @@ _materialize_and_parse_unit :: proc(
 	unit: ^Lib_Unit,
 	target_arena: ^arena.Arena,
 	bag: ^diag.Diag_Bag,
+	lazy_dts_bodies: bool,
 ) -> bool {
 	if unit == nil {
 		return false
@@ -524,6 +533,7 @@ _materialize_and_parse_unit :: proc(
 
 	parse_res := parser.parse(target_arena, &unit.sf, bag, parser.Parse_Options{
 		skip_module_record = true,
+		lazy_dts_bodies    = lazy_dts_bodies,
 	})
 	unit.program = parse_res.program
 	unit.has_errors = parse_res.has_errors
@@ -541,7 +551,7 @@ _lib_parse_worker :: proc(raw: rawptr) {
 			break
 		}
 		unit := sh.units[idx]
-		if _materialize_and_parse_unit(unit, slot.arena, &slot.diags) {
+		if _materialize_and_parse_unit(unit, slot.arena, &slot.diags, sh.lazy_dts_bodies) {
 			slot.has_err = true
 		}
 	}
@@ -743,7 +753,7 @@ parse_pending_lib_units :: proc(
 	if len(pending) < 4 || w_count < 2 {
 		any_err := false
 		for unit in pending {
-			if _materialize_and_parse_unit(unit, &c.arena, bag) {
+			if _materialize_and_parse_unit(unit, &c.arena, bag, c.lazy_dts_bodies) {
 				any_err = true
 			}
 		}
@@ -755,7 +765,7 @@ parse_pending_lib_units :: proc(
 	if o_err != .None {
 		any_err := false
 		for unit in pending {
-			if _materialize_and_parse_unit(unit, &c.arena, bag) {
+			if _materialize_and_parse_unit(unit, &c.arena, bag, c.lazy_dts_bodies) {
 				any_err = true
 			}
 		}
@@ -779,9 +789,14 @@ parse_pending_lib_units :: proc(
 			reserve_size = 4 * mem.Megabyte,
 		}
 		if len(c.lib_dir) > 0 || c.use_embedded {
-			wa_opts.reserve_size = 8 * mem.Megabyte
-			wa_opts.commit_size = 256 * mem.Kilobyte
-			wa_opts.advise_huge_pages = true
+			if c.lazy_dts_bodies {
+				wa_opts.reserve_size = 4 * mem.Megabyte
+				wa_opts.commit_size = 64 * mem.Kilobyte
+			} else {
+				wa_opts.reserve_size = 8 * mem.Megabyte
+				wa_opts.commit_size = 256 * mem.Kilobyte
+				wa_opts.advise_huge_pages = true
+			}
 		}
 		if arena.init(&wa, wa_opts) != nil {
 			break
@@ -793,7 +808,7 @@ parse_pending_lib_units :: proc(
 	if actual_w < 2 {
 		any_err := false
 		for unit in ordered {
-			if _materialize_and_parse_unit(unit, &c.arena, bag) {
+			if _materialize_and_parse_unit(unit, &c.arena, bag, c.lazy_dts_bodies) {
 				any_err = true
 			}
 		}
@@ -801,7 +816,8 @@ parse_pending_lib_units :: proc(
 	}
 
 	shared := _Lib_Parse_Shared{
-		units = ordered,
+		units           = ordered,
+		lazy_dts_bodies = c.lazy_dts_bodies,
 	}
 	slots: [MAX_LIB_PARSE_WORKERS]_Lib_Parse_Slot
 	threads: [MAX_LIB_PARSE_WORKERS - 1]^thread.Thread
@@ -861,6 +877,7 @@ parse_and_cache_unit :: proc(
 
 	parse_res := parser.parse(&c.arena, &sf, bag, parser.Parse_Options{
 		skip_module_record = true,
+		lazy_dts_bodies    = c.lazy_dts_bodies,
 	})
 
 	refs := extract_reference_libs(&sf, parse_res.program, &c.arena)

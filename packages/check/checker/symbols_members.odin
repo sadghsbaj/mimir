@@ -737,10 +737,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			if d != nil {
 				mb_mark := member_builder_push(c, type_id)
 				defer member_builder_pop(c, mb_mark)
-				_populate_ts_signatures(c, decl_file, mb_mark, d.members)
-				if c.diags != nil {
-					_check_ts_signature_list_rules(c, decl_file, d.members)
-				}
+				_populate_type_literal_signatures(c, decl_file, mb_mark, d, true)
 				member_builder_freeze(c, type_id, mb_mark)
 			}
 		case ^ast.Ts_Function_Type:
@@ -864,10 +861,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		if _should_suppress_diags_for_file(c, ref.file) {
 			c.diags = nil
 		}
-		_populate_ts_signatures(c, ref.file, mb_mark, d.body.body)
-		if c.diags != nil {
-			_check_ts_signature_list_rules(c, ref.file, d.body.body)
-		}
+		_populate_interface_body_signatures(c, ref.file, mb_mark, d)
 		c.diags = save_diags
 	}
 
@@ -1094,7 +1088,11 @@ _check_merged_interface_property_conflicts :: proc(c: ^Checker, sym: ^binder.Che
 		if _should_suppress_diags_for_file(c, ref.file) {
 			c.diags = nil
 		}
-		for mem_sig in d.body.body {
+		body_members := _get_interface_body_members(c, ref.file, d.body)
+		if d.body.lazy {
+			_lazy_lib_enter(c, ref.file, d.id)
+		}
+		for mem_sig in body_members {
 			s, is_prop := mem_sig.(^ast.Ts_Property_Signature)
 			if !is_prop || s == nil {
 				continue
@@ -1137,6 +1135,9 @@ _check_merged_interface_property_conflicts :: proc(c: ^Checker, sym: ^binder.Che
 					optional = s.optional,
 				}
 			}
+		}
+		if d.body.lazy {
+			_lazy_lib_exit(c)
 		}
 		c.diags = save_diags
 	}
@@ -1914,7 +1915,7 @@ _collect_enclosing_type_params :: proc(
 
 // Validate TS7010 (implicit any return on signature), TS2386 (method overload optionality mismatch),
 // and TS2371 (parameter initializers on non-implementation signatures) across interface / type-literal members.
-@(private = "file")
+@(private = "package")
 _check_ts_signature_list_rules :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -2051,7 +2052,11 @@ _check_merged_class_interface_modifier_conflicts :: proc(
 		if !is_iface || d == nil || d.body == nil || _should_suppress_diags_for_file(c, ref.file) {
 			continue
 		}
-		for mem_sig in d.body.body {
+		body_members := _get_interface_body_members(c, ref.file, d.body)
+		if d.body.lazy {
+			_lazy_lib_enter(c, ref.file, d.id)
+		}
+		for mem_sig in body_members {
 			key_atom := str.ATOM_NONE
 			key_ok := false
 			err_span := sp.SPAN_NONE
@@ -2076,6 +2081,9 @@ _check_merged_class_interface_modifier_conflicts :: proc(
 					break
 				}
 			}
+		}
+		if d.body.lazy {
+			_lazy_lib_exit(c)
 		}
 	}
 }

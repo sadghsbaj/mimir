@@ -1623,6 +1623,7 @@ _load_files_internal :: proc(
 			reader            = vfs_lib_reader,
 			user_data         = vfs_lib_ud,
 			use_embedded_libs = use_embedded,
+			lazy_dts_bodies   = true,
 		}
 		if c_err := libs.cache_init(&p.owned_lib_cache, cache_opts, allocator); c_err == nil {
 			p.has_owned_lib_cache = true
@@ -2464,6 +2465,7 @@ _load_files_internal :: proc(
 			reader            = vfs_lib_reader,
 			user_data         = vfs_lib_ud,
 			use_embedded_libs = use_embedded,
+			lazy_dts_bodies   = true,
 		}
 		if c_err := libs.cache_init(&p.owned_lib_cache, cache_opts, allocator); c_err != nil {
 			program_destroy(p)

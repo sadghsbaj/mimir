@@ -52,13 +52,27 @@ _build_conditional_from_ast :: proc(
 	check_unwrapped := _unwrap_algebra_wrapper(c, check_t)
 	is_dist := ct.store_kind(&c.store, check_unwrapped) == .Type_Parameter && _is_naked_type_param_ast(n.check_type)
 
+	true_t := ct.TYPE_NONE
+	false_t := ct.TYPE_NONE
+	if n.id == syntax.NODE_ID_NONE && _lazy_lib_is_active(c, file_id) {
+		tp_mark := _lazy_lib_tp_mark(c)
+		for tp_id in infer_buf {
+			if tpd := ct.store_type_param(&c.store, tp_id); tpd != nil && tpd.name != str.ATOM_NONE {
+				_lazy_lib_push_type_param(c, atom_str(c, tpd.name), tp_id)
+			}
+		}
+		true_t = get_type_from_type_node(c, file_id, n.true_type)
+		_lazy_lib_tp_restore(c, tp_mark)
+		false_t = get_type_from_type_node(c, file_id, n.false_type)
+	}
+
 	cond_id, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
 		infer_params    = infer_buf[:],
 		decl            = binder.Node_Ref{file = file_id, node = n.id},
 		check_type      = check_t,
 		extends_type    = extends_t,
-		true_type       = ct.TYPE_NONE, // resolved lazily from `decl` on demand!
-		false_type      = ct.TYPE_NONE, // resolved lazily from `decl` on demand!
+		true_type       = true_t,  // resolved lazily from `decl` on demand (eager for lazy `.Lib` nodes)!
+		false_type      = false_t, // resolved lazily from `decl` on demand (eager for lazy `.Lib` nodes)!
 		mapper          = mapper,
 		is_distributive = is_dist,
 	})

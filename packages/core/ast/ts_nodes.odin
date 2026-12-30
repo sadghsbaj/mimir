@@ -100,7 +100,8 @@ Ts_Interface_Declaration :: struct {
 Ts_Interface_Body :: struct {
 	span: sp.Span,
 	id:   syntax.Node_Id,
-	_pad: u32,
+	lazy: bool,
+	_pad: [3]u8,
 	body: []Ts_Signature,
 }
 
@@ -540,7 +541,8 @@ Ts_Tuple_Type :: struct {
 Ts_Type_Literal :: struct {
 	span:    sp.Span,
 	id:      syntax.Node_Id,
-	_pad:    u32,
+	lazy:    bool,
+	_pad:    [3]u8,
 	members: []Ts_Signature,
 }
 

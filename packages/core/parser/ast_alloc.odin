@@ -227,8 +227,13 @@ small_buf_finish :: #force_inline proc "contextless" (p: ^Parser, b: ^Small_Buf(
 }
 
 // Allocate the next dense parser Node_Id (Program is 0; all subsequent nodes are 1..node_count-1).
+// When `p.next_node_id == u32(NODE_ID_NONE)` (used by `parse_lazy_ts_signatures`), returns
+// `NODE_ID_NONE` for every node so on-demand lazy bodies never collide with bound file `Node_Id`s.
 @(require_results)
 next_id :: #force_inline proc "contextless" (p: ^Parser) -> syntax.Node_Id {
+	if intrinsics.unlikely(p.next_node_id == u32(syntax.NODE_ID_NONE)) {
+		return syntax.NODE_ID_NONE
+	}
 	id := syntax.Node_Id(p.next_node_id)
 	p.next_node_id += 1
 	return id

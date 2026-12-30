@@ -576,7 +576,7 @@ _type_from_type_literal :: proc(
 	if n == nil {
 		return ct.TYPE_EMPTY_OBJECT
 	}
-	if len(n.members) == 0 {
+	if len(n.members) == 0 && !n.lazy {
 		return ct.TYPE_EMPTY_OBJECT
 	}
 
@@ -605,7 +605,7 @@ _type_from_type_literal :: proc(
 	ct.store_object(&c.store, obj_id).decl = binder.Node_Ref{file = file_id, node = n.id}
 	mb_mark := member_builder_push(c)
 	defer member_builder_pop(c, mb_mark)
-	_populate_ts_signatures(c, file_id, mb_mark, n.members)
+	_populate_type_literal_signatures(c, file_id, mb_mark, n)
 	member_builder_freeze(c, obj_id, mb_mark)
 	return obj_id
 }
@@ -1072,6 +1072,9 @@ _build_signature_from_parts :: proc(
 	is_abstract: bool,
 	is_bodyless_sig: bool = false,
 ) -> ct.Sig_Id {
+	tp_lazy_mark := _lazy_lib_tp_mark(c)
+	defer _lazy_lib_tp_restore(c, tp_lazy_mark)
+
 	tp_stack: [8]ct.Type_Id = ---
 	tparams, tp_heap := _resolve_type_param_list_buf(c, file_id, type_params_decl, tp_stack[:])
 	defer if tp_heap {
@@ -1275,11 +1278,15 @@ _resolve_type_param_list_buf :: proc(
 	}
 	// First pass: register all type parameter shells so forward/mutual references (`<T, U extends T>`) resolve!
 	any_created := false
+	lazy_active := _lazy_lib_is_active(c, file_id)
 	for &tp, i in decl.params {
 		id, created := _get_or_make_type_param_shell(c, file_id, &tp)
 		out[i] = id
 		if created {
 			any_created = true
+		}
+		if lazy_active && tp.id == syntax.NODE_ID_NONE && tp.name != nil {
+			_lazy_lib_push_type_param(c, tp.name.name, id)
 		}
 	}
 	if any_created && c.diags != nil && len(decl.params) >= 2 {
@@ -2008,7 +2015,7 @@ _property_key_atom_or_type :: proc(
 					}
 					if root_ident != nil {
 						if pb_atom, in_pb := lookup_pb_atom(c, root_ident.name); in_pb {
-							if sym_id := binder.resolve_name(c.pb, file_id, root_ident.id, pb_atom, binder.SYMBOL_VALUE_MASK | {.Alias}); sym_id != binder.SYMBOL_ID_NONE {
+							if sym_id := binder.resolve_name(c.pb, file_id, _lazy_lib_resolve_context(c, file_id, root_ident.id), pb_atom, binder.SYMBOL_VALUE_MASK | {.Alias}); sym_id != binder.SYMBOL_ID_NONE {
 								if sym := binder.get_symbol(c.pb, sym_id); sym != nil && (.Alias in sym.flags) && binder.symbol_is_type_only_alias(sym) {
 									handled_type_only_sym = true
 									cur_t := ct.TYPE_ANY

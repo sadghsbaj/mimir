@@ -446,6 +446,9 @@ Checker :: struct {
 	cond_flow_substs:         [dynamic]Cond_Flow_Entry,
 	cond_flow_active_len:     int,
 	cond_flow_contravariant:  bool,
+
+	// Worker-private on-demand materialization state for lazy `.Lib` `.d.ts` bodies.
+	lazy_lib:                 Lazy_Lib_State,
 }
 
 // Result returned by `check_memory_files`. Caller MUST call `check_memory_result_destroy`.
@@ -660,6 +663,7 @@ checker_destroy :: proc(c: ^Checker) {
 	if c == nil {
 		return
 	}
+	_lazy_lib_destroy(&c.lazy_lib)
 	_variance_cache_destroy(&c.variance_cache)
 	_alias_inst_cache_destroy(&c.alias_inst_cache)
 	_steady_pair_map_destroy(&c.outer_params_cache)

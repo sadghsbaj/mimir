@@ -1532,7 +1532,7 @@ _empty_single_extends_interface_decl :: proc(
 		if !is_iface || d == nil {
 			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
 		}
-		if d.body != nil && len(d.body.body) > 0 {
+		if d.body != nil && (d.body.lazy || len(d.body.body) > 0) {
 			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
 		}
 		extends_count += len(d.extends)

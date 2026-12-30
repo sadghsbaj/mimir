@@ -25,6 +25,12 @@ _type_from_type_reference :: proc(
 		return ct.TYPE_ERROR
 	}
 
+	if ref.qualified == nil && ref.id == syntax.NODE_ID_NONE {
+		if lazy_tp, hit := _lazy_lib_lookup_type_param(c, file_id, ref.ident.name); hit {
+			return lazy_tp
+		}
+	}
+
 	sym_id, found := _resolve_type_name(c, file_id, ref.id, ast.ts_type_ref_name(ref))
 	if !found || sym_id == binder.SYMBOL_ID_NONE {
 		// Check if it exists as a value-only symbol for a crisp error code.
@@ -937,7 +943,7 @@ _resolve_type_name :: proc(
 		sym := binder.resolve_name(
 			c.pb,
 			file_id,
-			context_node,
+			_lazy_lib_resolve_context(c, file_id, context_node),
 			atom,
 			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
 		)
@@ -1014,10 +1020,11 @@ _type_from_type_query :: proc(
 			emit_diag(c, file_id, q.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_name", "value", q.name)
 			return ct.TYPE_ERROR
 		}
-		sym := binder.resolve_name(c.pb, file_id, n.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+		ctx_node := _lazy_lib_resolve_context(c, file_id, n.id)
+		sym := binder.resolve_name(c.pb, file_id, ctx_node, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 		if sym == binder.SYMBOL_ID_NONE {
 			// Check if it resolves to an uninstantiated (type-only) namespace -> emit TS2708!
-			ns_sym := binder.resolve_name(c.pb, file_id, n.id, atom, {.Namespace_Module, .Alias})
+			ns_sym := binder.resolve_name(c.pb, file_id, ctx_node, atom, {.Namespace_Module, .Alias})
 			if ns_sym != binder.SYMBOL_ID_NONE {
 				emit_diag(c, file_id, q.span, diag.DIAG_T_TYPE_ONLY_VALUE, "cannot_use_namespace_as_value", "value", q.name)
 				return ct.TYPE_ERROR
@@ -1293,7 +1300,7 @@ _type_from_qualified_value_query :: proc(
 	case ^ast.Ident_Ref:
 		if l != nil {
 			if atom, ok := lookup_pb_atom(c, l.name); ok {
-				sym := binder.resolve_name(c.pb, file_id, context_node, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				sym := binder.resolve_name(c.pb, file_id, _lazy_lib_resolve_context(c, file_id, context_node), atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 				if sym != binder.SYMBOL_ID_NONE {
 					base_t = get_type_of_symbol(c, sym)
 				} else if l.name == "globalThis" {
@@ -1527,7 +1534,8 @@ _type_from_conditional_type :: proc(
 	if n == nil {
 		return ct.TYPE_ERROR
 	}
-	can_cache := (c.diags != nil || !c.has_diag_bag || file_id != c.cur_file) &&
+	can_cache := n.id != syntax.NODE_ID_NONE &&
+		(c.diags != nil || !c.has_diag_bag || file_id != c.cur_file) &&
 		c.cond_flow_active_len == 0 &&
 		(c.cur_this_type == ct.TYPE_NONE || _is_top_level_type_alias_node(c, file_id, n.id))
 	if can_cache {
@@ -1670,7 +1678,8 @@ _type_from_mapped_type :: proc(
 	if n == nil || n.type_parameter == nil {
 		return ct.TYPE_ERROR
 	}
-	can_cache := (c.diags != nil || !c.has_diag_bag || file_id != c.cur_file) && c.resolving_type_alias_depth == 0 &&
+	can_cache := n.id != syntax.NODE_ID_NONE &&
+		(c.diags != nil || !c.has_diag_bag || file_id != c.cur_file) && c.resolving_type_alias_depth == 0 &&
 		c.cond_flow_active_len == 0 &&
 		(c.cur_this_type == ct.TYPE_NONE || _is_top_level_type_alias_node(c, file_id, n.id))
 	if can_cache {
@@ -1680,6 +1689,11 @@ _type_from_mapped_type :: proc(
 	}
 	hits_before := c.instantiation_limit_hits
 	tp_id := _get_or_make_type_param(c, file_id, n.type_parameter)
+	tp_lazy_mark := _lazy_lib_tp_mark(c)
+	if n.id == syntax.NODE_ID_NONE && _lazy_lib_is_active(c, file_id) && n.type_parameter.name != nil {
+		_lazy_lib_push_type_param(c, n.type_parameter.name.name, tp_id)
+	}
+	defer _lazy_lib_tp_restore(c, tp_lazy_mark)
 	constraint_t := ct.TYPE_NONE
 	homomorphic_src := ct.TYPE_NONE
 	direct_keyof := false
