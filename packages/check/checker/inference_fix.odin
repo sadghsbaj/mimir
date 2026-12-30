@@ -3461,8 +3461,30 @@ _type_mentions_any_info :: proc(
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, id); md != nil {
-			return _type_mentions_any_info(c, md.constraint_type, infos, depth + 1, v) ||
-				_type_mentions_any_info(c, md.template_type, infos, depth + 1, v)
+			md_val := md^
+			if md_val.mapper != ct.MAPPER_ID_NONE {
+				if _mapper_targets_mention_any_info(c, md_val.mapper, infos, depth + 1, v) {
+					return true
+				}
+				unbound_buf: [16]Inference_Info = ---
+				unbound_len := 0
+				for info in infos {
+					if _, bound := ct.mapper_lookup(&c.store, md_val.mapper, info.type_param); !bound {
+						if unbound_len < len(unbound_buf) {
+							unbound_buf[unbound_len] = info
+							unbound_len += 1
+						}
+					}
+				}
+				if unbound_len == 0 {
+					return false
+				}
+				unbound := unbound_buf[:unbound_len]
+				return _type_mentions_any_info(c, md_val.constraint_type, unbound, depth + 1, v) ||
+					_type_mentions_any_info(c, md_val.template_type, unbound, depth + 1, v)
+			}
+			return _type_mentions_any_info(c, md_val.constraint_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, md_val.template_type, infos, depth + 1, v)
 		}
 	case .Index:
 		if ix := ct.store_index_type(&c.store, id); ix != nil {
@@ -3484,30 +3506,51 @@ _type_mentions_any_info :: proc(
 	case .Conditional:
 		if cd := ct.store_conditional(&c.store, id); cd != nil {
 			cd_val := cd^
-			if _type_mentions_any_info(c, cd_val.check_type, infos, depth + 1, v) ||
-				_type_mentions_any_info(c, cd_val.extends_type, infos, depth + 1, v) ||
-				_type_mentions_any_info(c, cd_val.true_type, infos, depth + 1, v) ||
-				_type_mentions_any_info(c, cd_val.false_type, infos, depth + 1, v) ||
-				_type_mentions_any_info(c, cd_val.resolved_true, infos, depth + 1, v) ||
+			// Check already-instantiated branches and mapper targets against full `infos`.
+			if _type_mentions_any_info(c, cd_val.resolved_true, infos, depth + 1, v) ||
 				_type_mentions_any_info(c, cd_val.resolved_false, infos, depth + 1, v) ||
 				_mapper_targets_mention_any_info(c, cd_val.mapper, infos, depth + 1, v) {
 				return true
 			}
-			// Lazy conditional branches (`true_type` / `false_type` unresolved) may still
-			// reference an inference type parameter directly without appearing in `check_type`,
-			// `extends_type`, or `mapper`. Resolve silently with a depth guard.
-			if depth < 6 && (cd_val.resolved_true == ct.TYPE_NONE || cd_val.resolved_false == ct.TYPE_NONE) {
-				saved_diags := c.diags
-				c.diags = nil
-				defer c.diags = saved_diags
-				if cd_val.resolved_true == ct.TYPE_NONE {
-					if _type_mentions_any_info(c, get_conditional_true_type(c, id), infos, depth + 1, v) {
-						return true
+			// Raw uninstantiated fields (`check_type`, `extends_type`, `true_type`, `false_type`)
+			// must only be matched against `infos` NOT already shadowed/substituted by `cd_val.mapper`!
+			raw_infos := infos
+			unbound_buf: [16]Inference_Info = ---
+			if cd_val.mapper != ct.MAPPER_ID_NONE {
+				unbound_len := 0
+				for info in infos {
+					if _, bound := ct.mapper_lookup(&c.store, cd_val.mapper, info.type_param); !bound {
+						if unbound_len < len(unbound_buf) {
+							unbound_buf[unbound_len] = info
+							unbound_len += 1
+						}
 					}
 				}
-				if cd_val.resolved_false == ct.TYPE_NONE {
-					if _type_mentions_any_info(c, get_conditional_false_type(c, id), infos, depth + 1, v) {
-						return true
+				raw_infos = unbound_buf[:unbound_len]
+			}
+			if len(raw_infos) > 0 {
+				if _type_mentions_any_info(c, cd_val.check_type, raw_infos, depth + 1, v) ||
+					_type_mentions_any_info(c, cd_val.extends_type, raw_infos, depth + 1, v) ||
+					_type_mentions_any_info(c, cd_val.true_type, raw_infos, depth + 1, v) ||
+					_type_mentions_any_info(c, cd_val.false_type, raw_infos, depth + 1, v) {
+					return true
+				}
+				// Lazy conditional branches (`true_type` / `false_type` unresolved) may still
+				// reference an unbound outer inference type parameter directly without appearing in
+				// `check_type`, `extends_type`, or `mapper`. Resolve silently with a depth guard.
+				if depth < 6 && (cd_val.resolved_true == ct.TYPE_NONE || cd_val.resolved_false == ct.TYPE_NONE) {
+					saved_diags := c.diags
+					c.diags = nil
+					defer c.diags = saved_diags
+					if cd_val.resolved_true == ct.TYPE_NONE {
+						if _type_mentions_any_info(c, get_conditional_true_type(c, id), infos, depth + 1, v) {
+							return true
+						}
+					}
+					if cd_val.resolved_false == ct.TYPE_NONE {
+						if _type_mentions_any_info(c, get_conditional_false_type(c, id), infos, depth + 1, v) {
+							return true
+						}
 					}
 				}
 			}

@@ -1633,6 +1633,23 @@ infer_call_type_arguments :: proc(
 		}
 	}
 
+	// Snapshot Pass-0 contextual return-type candidates so that if a higher-priority
+	// argument inference (e.g. partial reverse-mapped `{ [K in keyof T]?: ... }`) fails
+	// the type parameter's constraint, constraint clamping can recover the valid contextual
+	// return type before falling back to the raw base constraint.
+	p0_ret_stack: [8]ct.Type_Id = ---
+	p0_ret_fallbacks, p0_ret_heap := _stack_or_heap_alloc(ct.Type_Id, p0_ret_stack[:], n_tp, c.heap_alloc)
+	defer if p0_ret_heap {
+		delete(p0_ret_fallbacks, c.heap_alloc)
+	}
+	for &info, i in infos {
+		if info.priority == u16(Inference_Priority.Return_Type) && _info_has_candidates(&info) {
+			p0_ret_fallbacks[i] = _resolve_inference_info(c, &info, sig, infos)
+		} else {
+			p0_ret_fallbacks[i] = ct.TYPE_NONE
+		}
+	}
+
 	// =========================================================================
 	// Pass 1: Non-Context-Sensitive Arguments & Non-Sensitive Object Properties
 	// =========================================================================
@@ -2255,6 +2272,11 @@ infer_call_type_arguments :: proc(
 					reg_fb := ct.get_regular_type(&c.store, fallbacks[i])
 					if _relate_types(c, reg_fb, inst_con, .Assignable, false) != .False {
 						clamped = fallbacks[i]
+					}
+				} else if i < len(p0_ret_fallbacks) && p0_ret_fallbacks[i] != ct.TYPE_NONE {
+					reg_p0 := ct.get_regular_type(&c.store, p0_ret_fallbacks[i])
+					if _relate_types(c, reg_p0, inst_con, .Assignable, false) != .False {
+						clamped = p0_ret_fallbacks[i]
 					}
 				}
 				inferred[i] = clamped
