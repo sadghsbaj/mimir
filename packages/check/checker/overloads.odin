@@ -14,9 +14,17 @@ import ct "mimir_check:types"
 // Overload Candidate Ordering (Literal / Specialized Signatures First)
 // =============================================================================
 
-// Reorder overload candidates so signatures with specialized literal / unit-union /
-// template-literal parameter types are tried before general signatures, strictly
-// preserving relative declaration order within each bucket (matching TS `reorderCandidates`).
+// Reorder overload candidates matching `tsgo`'s `reorderCandidates` (`checker.go:9047-9096`):
+//   1. When multiple signatures belong to the same function symbol across different declaration
+//      containers/files (e.g. `lib.dom.d.ts` + `@types/node/timers.d.ts` `setTimeout`), splice
+//      each later container's group at `cutoff_index` (ahead of earlier containers) while
+//      preserving declaration order within each container.
+//   2. Always hoist specialized signatures (syntactic literal parameter types) to the front
+//      (`specialized_index`), advancing `cutoff_index` so non-specialized signatures never
+//      precede specialized ones (TS GH#1133).
+//   3. Non-function signatures (interface/class methods, call/construct signatures, synthetic
+//      signatures) already arrive in final declaration-merge order from `symbols_members.odin`
+//      and preserve their relative order after `cutoff_index`.
 @(require_results)
 reorder_overload_candidates :: proc(
 	c: ^Checker,
@@ -35,22 +43,95 @@ reorder_overload_candidates :: proc(
 		return out
 	}
 
-	write_idx := 0
-	// Bucket 1: specialized signatures (at least one literal / unit-union / template-literal param).
+	last_sym := binder.SYMBOL_ID_NONE
+	last_parent := binder.NODE_REF_NONE
+	index := 0
+	cutoff_index := 0
+	specialized_index := -1
+	out_len := 0
+
 	for sid in sigs {
+		sym, parent := _sig_function_decl_group(c, sid)
+		if sym != binder.SYMBOL_ID_NONE && (out_len == 0 || sym == last_sym) {
+			if last_parent != binder.NODE_REF_NONE && parent == last_parent {
+				index += 1
+			} else {
+				last_parent = parent
+				index = cutoff_index
+			}
+		} else {
+			// Different symbol or non-function signature: advance `cutoff_index` so
+			// subsequent reorderings cannot move past already-placed signatures.
+			index = out_len
+			cutoff_index = out_len
+			last_parent = parent
+		}
+		last_sym = sym
+
+		splice_index: int
 		if _is_specialized_signature(c, sid) {
-			out[write_idx] = sid
-			write_idx += 1
+			specialized_index += 1
+			splice_index = specialized_index
+			cutoff_index += 1
+		} else {
+			splice_index = index
 		}
-	}
-	// Bucket 2: general signatures in original declaration order.
-	for sid in sigs {
-		if !_is_specialized_signature(c, sid) {
-			out[write_idx] = sid
-			write_idx += 1
+
+		if splice_index < out_len {
+			copy(out[splice_index + 1 : out_len + 1], out[splice_index : out_len])
 		}
+		out[splice_index] = sid
+		out_len += 1
 	}
 	return out
+}
+
+@(private = "file", require_results)
+_sig_function_decl_group :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> (sym: binder.Symbol_Id, parent: binder.Node_Ref) {
+	if c == nil || c.pb == nil {
+		return binder.SYMBOL_ID_NONE, binder.NODE_REF_NONE
+	}
+	decl := binder.NODE_REF_NONE
+	cur_id := sig_id
+	for _ in 0 ..< 4 {
+		sig := ct.store_signature(&c.store, cur_id)
+		if sig == nil {
+			break
+		}
+		if sig.decl != binder.NODE_REF_NONE {
+			decl = sig.decl
+			break
+		}
+		if sig.target == ct.SIG_ID_NONE || sig.target == cur_id {
+			break
+		}
+		cur_id = sig.target
+	}
+	if decl == binder.NODE_REF_NONE || decl.node == syntax.NODE_ID_NONE {
+		return binder.SYMBOL_ID_NONE, binder.NODE_REF_NONE
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f == nil || int(decl.node) >= len(f.nodes) {
+		return binder.SYMBOL_ID_NONE, binder.NODE_REF_NONE
+	}
+	fn, is_fn := f.nodes[decl.node].(^ast.Function_Node)
+	if !is_fn || fn == nil {
+		return binder.SYMBOL_ID_NONE, binder.NODE_REF_NONE
+	}
+	raw_sym := f.node_symbol[decl.node] if int(decl.node) < len(f.node_symbol) else binder.SYMBOL_ID_NONE
+	if raw_sym == binder.SYMBOL_ID_NONE {
+		return binder.SYMBOL_ID_NONE, binder.NODE_REF_NONE
+	}
+	can_sym := binder.get_canonical_symbol(c.pb, raw_sym)
+	p := f.parents[decl.node] if int(decl.node) < len(f.parents) else syntax.NODE_ID_NONE
+	// Unwrap `export declare function` / `export function` wrapper so sibling exported
+	// overloads in the same file/namespace share the same parent container.
+	if p != syntax.NODE_ID_NONE && int(p) < len(f.nodes) {
+		if _, is_exp := f.nodes[p].(^ast.Export_Declaration); is_exp && int(p) < len(f.parents) {
+			p = f.parents[p]
+		}
+	}
+	return can_sym, binder.Node_Ref{file = decl.file, node = p}
 }
 
 @(private = "file", require_results)

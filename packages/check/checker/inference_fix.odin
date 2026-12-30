@@ -3473,6 +3473,45 @@ _type_mentions_any_info :: proc(
 			return _type_mentions_any_info(c, ia.object_type, infos, depth + 1, v) ||
 				_type_mentions_any_info(c, ia.index_type, infos, depth + 1, v)
 		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			if sub.is_no_infer {
+				return false
+			}
+			return _type_mentions_any_info(c, sub.base_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, sub.constraint, infos, depth + 1, v)
+		}
+	case .Conditional:
+		if cd := ct.store_conditional(&c.store, id); cd != nil {
+			cd_val := cd^
+			if _type_mentions_any_info(c, cd_val.check_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, cd_val.extends_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, cd_val.true_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, cd_val.false_type, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, cd_val.resolved_true, infos, depth + 1, v) ||
+				_type_mentions_any_info(c, cd_val.resolved_false, infos, depth + 1, v) ||
+				_mapper_targets_mention_any_info(c, cd_val.mapper, infos, depth + 1, v) {
+				return true
+			}
+			// Lazy conditional branches (`true_type` / `false_type` unresolved) may still
+			// reference an inference type parameter directly without appearing in `check_type`,
+			// `extends_type`, or `mapper`. Resolve silently with a depth guard.
+			if depth < 6 && (cd_val.resolved_true == ct.TYPE_NONE || cd_val.resolved_false == ct.TYPE_NONE) {
+				saved_diags := c.diags
+				c.diags = nil
+				defer c.diags = saved_diags
+				if cd_val.resolved_true == ct.TYPE_NONE {
+					if _type_mentions_any_info(c, get_conditional_true_type(c, id), infos, depth + 1, v) {
+						return true
+					}
+				}
+				if cd_val.resolved_false == ct.TYPE_NONE {
+					if _type_mentions_any_info(c, get_conditional_false_type(c, id), infos, depth + 1, v) {
+						return true
+					}
+				}
+			}
+		}
 	case .Object:
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in ct.object_type_args(&c.store, obj) {

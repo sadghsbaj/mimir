@@ -859,7 +859,7 @@ _narrow_type_by_equality_type :: proc(
 	if assume_true {
 		// Narrow `unknown` or `{}` to compared primitive/unit value under strict `===`.
 		if !is_double && (t == ct.TYPE_UNKNOWN || _is_empty_anonymous_object(c, t)) {
-			if (vf & (ct.TYPE_FLAGS_PRIMITIVE | {.Non_Primitive})) != {} {
+			if (vf & (ct.TYPE_FLAGS_PRIMITIVE | {.Non_Primitive})) != {} || _is_empty_anonymous_object(c, reg_val) {
 				return reg_val
 			}
 			if .Object in vf {
@@ -930,6 +930,21 @@ _filter_and_refine_equality_true :: proc(
 		}
 		res, _ := ct.make_union(&c.store, kept_heap[:] if use_kept_heap else kept_stack[:kept_len])
 		return res
+	}
+
+	// Per-constituent narrowing of `unknown` or `{}` under strict `===` (e.g. `{} | null`
+	// narrowed by `x === "open"` -> `"open"`, matching top-level `unknown`/`{}` semantics
+	// while keeping `{}` disjoint from `null`/`undefined`).
+	if !is_double && (t == ct.TYPE_UNKNOWN || _is_empty_anonymous_object(c, t)) {
+		if (vf & ct.TYPE_FLAGS_NULLABLE) != {} {
+			return val_t if t == ct.TYPE_UNKNOWN else ct.TYPE_NEVER
+		}
+		if (vf & (ct.TYPE_FLAGS_PRIMITIVE | {.Non_Primitive})) != {} || _is_empty_anonymous_object(c, val_t) {
+			return val_t
+		}
+		if .Object in vf {
+			return ct.TYPE_NON_PRIMITIVE_OBJECT
+		}
 	}
 
 	// Single constituent check.
