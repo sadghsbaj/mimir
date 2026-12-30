@@ -2184,7 +2184,7 @@ _fn_parts_contain_conditional :: proc "contextless" (
 // Non-instantiating checker for AST nodes inside conditional `true_type` / `false_type` branches.
 // Checks type-argument arity & constraints, intrinsic string mappings, template literal placeholders,
 // and indexed accesses WITHOUT instantiating outer generic aliases or evaluating string/template transforms!
-@(private = "file")
+@(private = "package")
 _check_branch_type_node :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,

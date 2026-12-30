@@ -1562,7 +1562,7 @@ _queue_type_param_default_constraint :: proc(
 	})
 }
 
-@(private = "file")
+@(private = "package")
 _check_type_param_default_constraint :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,

@@ -74,8 +74,24 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 	case ^ast.Ts_Interface_Declaration:
 		if s != nil {
 			if sym_id := _node_symbol(c, file_id, s.id); sym_id != binder.SYMBOL_ID_NONE {
+				canon := binder.get_canonical_symbol(c.pb, sym_id)
+				prev_t := c.declared_types[canon] if canon != binder.SYMBOL_ID_NONE && int(canon) < len(c.declared_types) else ct.TYPE_NONE
+				was_resolved := prev_t != ct.TYPE_NONE
+				was_members_resolved := was_resolved && (.Members_Resolved in ct.store_object_flags(&c.store, prev_t))
 				t := get_declared_type_of_symbol(c, sym_id)
 				ensure_object_members_resolved(c, t)
+				if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+					if was_resolved && s.type_parameters != nil {
+						_revalidate_cross_file_type_params(c, file_id, s.type_parameters)
+					}
+					if was_members_resolved {
+						for ext in s.extends {
+							if ext != nil {
+								_ = _resolve_heritage_expr_as_type(c, file_id, ext.id, ext.expression, ext.type_arguments, sym_id, ext.span)
+							}
+						}
+					}
+				}
 				_check_object_index_signature_compat(c, file_id, t, s.span)
 				_check_extends_member_compat(c, file_id, t, s.span, false, sym_id)
 			}
@@ -84,9 +100,20 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 	case ^ast.Ts_Type_Alias_Declaration:
 		if s != nil {
 			if sym_id := _node_symbol(c, file_id, s.id); sym_id != binder.SYMBOL_ID_NONE {
+				canon := binder.get_canonical_symbol(c.pb, sym_id)
+				was_resolved := canon != binder.SYMBOL_ID_NONE && int(canon) < len(c.declared_types) && c.declared_types[canon] != ct.TYPE_NONE
 				_ = get_declared_type_of_symbol(c, sym_id)
-				if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) && s.type_annotation != nil {
-					_check_deferred_conditional_branches(c, file_id, s.type_annotation)
+				if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+					if was_resolved {
+						if s.type_parameters != nil {
+							_revalidate_cross_file_type_params(c, file_id, s.type_parameters)
+						}
+						if s.type_annotation != nil {
+							_check_branch_type_node(c, file_id, s.type_annotation)
+						}
+					} else if s.type_annotation != nil {
+						_check_deferred_conditional_branches(c, file_id, s.type_annotation)
+					}
 				}
 			}
 		}
@@ -4048,5 +4075,38 @@ _symbol_has_decl_in_file :: proc(c: ^Checker, sym_id: binder.Symbol_Id, file_id:
 		}
 	}
 	return false
+}
+
+// Re-validate declaration-site type-parameter constraints and defaults when a type alias or
+// interface was already resolved cross-file (`file_id != c.cur_file`), ensuring 100% thread-order
+// determinism regardless of which worker resolved the symbol first.
+@(private = "file")
+_revalidate_cross_file_type_params :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tp_decl: ^ast.Ts_Type_Parameter_Declaration,
+) {
+	if c == nil || c.diags == nil || tp_decl == nil {
+		return
+	}
+	for &tp in tp_decl.params {
+		if tp.constraint != nil {
+			_check_branch_type_node(c, file_id, tp.constraint)
+		}
+		if tp.default_type != nil {
+			_check_branch_type_node(c, file_id, tp.default_type)
+		}
+		if tp.constraint != nil && tp.default_type != nil && tp.name != nil {
+			if tp_sym := _node_symbol(c, file_id, tp.name.id); tp_sym != binder.SYMBOL_ID_NONE {
+				canon := binder.get_canonical_symbol(c.pb, tp_sym)
+				if canon != binder.SYMBOL_ID_NONE && int(canon) < len(c.declared_types) {
+					tp_id := c.declared_types[canon]
+					if tp_id != ct.TYPE_NONE && tp_id != ct.TYPE_ERROR {
+						_check_type_param_default_constraint(c, file_id, &tp, tp_id)
+					}
+				}
+			}
+		}
+	}
 }
 
