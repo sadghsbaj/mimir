@@ -533,9 +533,10 @@ _lookup_property_access :: proc(
 		}
 	}
 
-	// Type parameter constrained to `any` or `error` (e.g. from an unresolved import): allow property access without cascading error.
+	// Type parameter constrained to `error` (e.g. from an unresolved import): allow property access without cascading error.
+	// Note: `<T extends any>` MUST still report TS2339 on missing properties (matches `tsgo`)!
 	if ct.store_kind(&c.store, obj_t) == .Type_Parameter {
-		if bc := get_base_constraint_type(c, obj_t); bc == ct.TYPE_ANY || bc == ct.TYPE_ERROR {
+		if bc := get_base_constraint_type(c, obj_t); bc == ct.TYPE_ERROR {
 			return bc
 		}
 	}
@@ -969,16 +970,54 @@ _lookup_element_access_inner :: proc(
 		return res, true
 	}
 
-	// 5a. Constrained Type_Parameter / Substitution indexed by `number` or key valid on its base
-	// constraint (e.g. `T extends [ZodTypeAny, ...] | []` indexed by `number` -> `T[number]`!).
-	if obj_k := ct.store_kind(&c.store, obj_t); obj_k == .Type_Parameter || obj_k == .Substitution {
+	// 5a. Constrained Type_Parameter / Substitution / instantiable Intersection indexed by `number`
+	// or key valid on its base constraint (e.g. `T extends [ZodTypeAny, ...] | []` or `(TType & {})[idx]`
+	// after `v is NonNullable<TType>` -> `T[number]` / `(TType & {})[number]`!).
+	if obj_k := ct.store_kind(&c.store, obj_t); obj_k == .Type_Parameter || obj_k == .Substitution ||
+		(obj_k == .Intersection && _is_instantiable_type(c, obj_t)) {
 		if base := get_base_constraint_type(c, obj_t); base != ct.TYPE_NONE && base != obj_t && base != ct.TYPE_UNKNOWN {
-			if _, ok := _lookup_element_access_inner(c, file_id, span, base, idx_t, idx_expr, access_node, false); ok {
+			if base_el, ok := _lookup_element_access_inner(c, file_id, span, base, idx_t, idx_expr, access_node, false); ok {
 				reg_idx := ct.get_regular_type(&c.store, idx_t)
 				res := get_indexed_access_type(c, obj_t, reg_idx)
+				if obj_k == .Intersection && ct.store_kind(&c.store, res) == .Indexed_Access {
+					if ia_base := get_indexed_access_base_constraint(c, res); ia_base == res || ct.store_kind(&c.store, ia_base) == .Indexed_Access {
+						res = base_el
+					}
+				}
 				if c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
 					res, _ = ct.make_union2(&c.store, res, ct.TYPE_UNDEFINED)
 				}
+				return res, true
+			}
+		}
+	}
+
+	// 5a-2. Concrete Intersection containing a Tuple / Array / indexable constituent
+	// (e.g. `[string, ...number[]] & {}` from reducing `(TType & {})`'s base constraint, or `string[] & { tag: 1 }`).
+	if ct.store_kind(&c.store, obj_t) == .Intersection {
+		if inter := ct.store_intersection(&c.store, obj_t); inter != nil && len(inter.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(m_copy, c.heap_alloc)
+			}
+			parts_stack: [16]ct.Type_Id = ---
+			parts, parts_heap := _stack_or_heap_alloc(ct.Type_Id, parts_stack[:], len(m_copy), c.heap_alloc)
+			defer if parts_heap {
+				delete(parts, c.heap_alloc)
+			}
+			pn := 0
+			for m in m_copy {
+				if part, ok := _lookup_element_access_inner(c, file_id, span, m, idx_t, idx_expr, access_node, false); ok && pn < len(parts) {
+					parts[pn] = part
+					pn += 1
+				}
+			}
+			if pn == 1 {
+				return parts[0], true
+			}
+			if pn > 1 {
+				res, _ := ct.make_intersection(&c.store, parts[:pn])
 				return res, true
 			}
 		}

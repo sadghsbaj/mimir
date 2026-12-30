@@ -839,9 +839,13 @@ _check_ident_ref :: proc(
 					dref := csym.value_declaration
 					if df := binder.get_file(c.pb, dref.file); df != nil && dref.node != syntax.NODE_ID_NONE && int(dref.node) < len(df.nodes) {
 						if vd_node, is_vd := df.nodes[dref.node].(^ast.Variable_Declarator); is_vd && vd_node != nil && vd_node.type_annotation == nil && vd_node.init != nil {
-							if call_init, is_call_init := ast.expr_without_parens(vd_node.init).(^ast.Call_Expr); is_call_init &&
-								_call_init_callee_is_generic(c, dref.file, call_init) {
-								emit_diag(c, file_id, ref.span, diag.DIAG_T_IMPLICIT_ANY, "circular_var_initializer_implicit_any", "type annotation", ref.name)
+							in_void_cb := c.cur_return_type == ct.TYPE_VOID && f_cur != nil && dref.file == file_id &&
+								_node_in_callback_inside_node(f_cur, ref.id, vd_node.id)
+							if !in_void_cb {
+								if call_init, is_call_init := ast.expr_without_parens(vd_node.init).(^ast.Call_Expr); is_call_init &&
+									_call_init_callee_is_generic(c, dref.file, call_init) {
+									emit_diag(c, file_id, ref.span, diag.DIAG_T_IMPLICIT_ANY, "circular_var_initializer_implicit_any", "type annotation", ref.name)
+								}
 							}
 						}
 					}
@@ -1635,7 +1639,7 @@ _is_all_number_or_bigint_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_all_string_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
 	if depth >= 8 {
 		return false
@@ -1762,6 +1766,17 @@ _check_logical_expr :: proc(
 	case .Coalesce:
 		if c.diags != nil && _is_always_non_nullish_syntax(e.left) {
 			emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "coalesce_left_never_nullish", "nullable expression", type_string(c, lt))
+		}
+		if c.opts.strict_null_checks && _is_instantiable_type(c, lt) {
+			if !_type_can_be_nullish(c, lt) {
+				return lt
+			}
+			nn_l := _get_non_nullable_coalesce_lhs(c, lt)
+			if nn_l == ct.TYPE_NEVER {
+				return rt
+			}
+			u, _ := ct.make_union2(&c.store, nn_l, rt)
+			return u
 		}
 		nn_l, _ := ct.get_non_nullable_type(&c.store, lt)
 		if nn_l == ct.TYPE_NEVER {
@@ -1950,7 +1965,7 @@ _check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.A
 	case ^ast.Invalid_Expr:
 		return ct.TYPE_ERROR
 	case ^ast.Ident_Ref:
-		return _check_assign_ident_ref(c, file_id, t, is_write_only)
+		return _check_assign_ident_ref(c, file_id, t, is_write_only, out_write_t)
 	case ^ast.Static_Member_Expr:
 		return _check_assign_static_member(c, file_id, t, is_write_only, out_obj_t, out_write_t)
 	case ^ast.Computed_Member_Expr:
@@ -2027,13 +2042,22 @@ _check_non_null_assign_const_readonly :: proc(c: ^Checker, file_id: binder.File_
 }
 
 @(private = "package", require_results)
-_check_assign_ident_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.Ident_Ref, is_write_only: bool) -> ct.Type_Id {
+_check_assign_ident_ref :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ref: ^ast.Ident_Ref,
+	is_write_only: bool,
+	out_write_t: ^ct.Type_Id = nil,
+) -> ct.Type_Id {
 	t := _check_ident_ref(c, file_id, ref, !is_write_only)
 	if ref == nil {
 		return t
 	}
 	if atom, ok := lookup_pb_atom(c, ref.name); ok {
 		sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+		if sym_id != binder.SYMBOL_ID_NONE && !is_write_only && out_write_t != nil {
+			out_write_t^ = get_type_of_symbol(c, sym_id)
+		}
 		if sym := binder.get_symbol(c.pb, sym_id); sym != nil {
 			if .Const_Variable in sym.flags {
 				emit_diag(c, file_id, ref.span, diag.DIAG_T_READONLY_ASSIGN, "assign_to_const", "mutable variable", ref.name)
@@ -3080,6 +3104,130 @@ _get_syntactic_truthy_semantics :: proc(c: ^Checker, file_id: binder.File_Id, ex
 		}
 	}
 	return .Sometimes
+}
+
+@(private = "file", require_results)
+_node_in_callback_inside_node :: proc "contextless" (
+	f: ^binder.File_Bind_Result,
+	node_id: syntax.Node_Id,
+	ancestor_id: syntax.Node_Id,
+) -> bool {
+	if f == nil || node_id == syntax.NODE_ID_NONE || ancestor_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.parents) {
+		return false
+	}
+	saw_cb := false
+	cur := f.parents[node_id]
+	for _ in 0 ..< 128 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		if cur == ancestor_id {
+			return saw_cb
+		}
+		#partial switch _ in f.nodes[cur] {
+		case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
+			saw_cb = true
+		}
+		if int(cur) >= len(f.parents) {
+			return false
+		}
+		cur = f.parents[cur]
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_can_be_nullish :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if t == ct.TYPE_NONE || depth >= 6 {
+		return false
+	}
+	if t == ct.TYPE_ANY || t == ct.TYPE_UNKNOWN || ct.is_nullable_type(&c.store, t) {
+		return true
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if _type_can_be_nullish(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if tk == .Intersection {
+		if inter := ct.store_intersection(&c.store, t); inter != nil && len(inter.types) > 0 {
+			for m in inter.types {
+				if !_type_can_be_nullish(c, m, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	if tk == .Type_Parameter || tk == .Substitution || tk == .Indexed_Access || tk == .Conditional {
+		base := get_base_constraint_type(c, t)
+		if base == ct.TYPE_NONE || base == t || base == ct.TYPE_UNKNOWN || base == ct.TYPE_ANY {
+			return true
+		}
+		return _type_can_be_nullish(c, base, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_get_non_nullable_coalesce_lhs :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if t == ct.TYPE_NONE || depth >= 6 {
+		return t
+	}
+	if (ct.store_flags(&c.store, t) & ct.TYPE_FLAGS_NULLABLE) != {} {
+		return ct.TYPE_NEVER
+	}
+	if t == ct.TYPE_UNKNOWN {
+		return ct.TYPE_EMPTY_OBJECT
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NEVER
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		out_stack: [16]ct.Type_Id = ---
+		out_buf, out_heap := _stack_or_heap_alloc(ct.Type_Id, out_stack[:], len(members), c.heap_alloc)
+		defer if out_heap {
+			delete(out_buf, c.heap_alloc)
+		}
+		out_len := 0
+		for m in members {
+			nm := _get_non_nullable_coalesce_lhs(c, m, depth + 1)
+			if nm != ct.TYPE_NEVER && out_len < len(out_buf) {
+				out_buf[out_len] = nm
+				out_len += 1
+			}
+		}
+		res, _ := ct.make_union(&c.store, out_buf[:out_len])
+		return res
+	}
+	if tk == .Type_Parameter || tk == .Substitution || tk == .Indexed_Access || tk == .Conditional {
+		if !_type_can_be_nullish(c, t) {
+			return t
+		}
+		if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN && base != ct.TYPE_ANY {
+			if nn_base, _ := ct.get_non_nullable_type(&c.store, base); nn_base == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+		}
+		inter, _ := ct.make_intersection2(&c.store, t, ct.TYPE_EMPTY_OBJECT)
+		return inter
+	}
+	nn, _ := ct.get_non_nullable_type(&c.store, t)
+	return nn
 }
 
 @(private = "file", require_results)
@@ -4364,7 +4512,7 @@ _widen_single_literal_to_primitive :: proc "contextless" (c: ^Checker, t: ct.Typ
 	return t
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _widen_non_fresh_literals_to_primitives :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
 	k := ct.store_kind(&c.store, t)
 	if k == .Literal {

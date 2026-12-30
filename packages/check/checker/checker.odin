@@ -15,12 +15,21 @@ import program "mimir_check:program"
 import tsconfig "mimir_check:tsconfig"
 import ct "mimir_check:types"
 
-MAX_EVAL_DEPTH             :: 64
-INSTANTIATION_COUNT_BUDGET :: 400_000
-FILE_INSTANTIATION_BUDGET  :: 2_000_000
-FILE_RELATION_BUDGET       :: 5_000_000
-STMT_OVERLOAD_PROBE_BUDGET :: 10_000
-FILE_OVERLOAD_PROBE_BUDGET :: 200_000
+MAX_EVAL_DEPTH                  :: 64
+INSTANTIATION_COUNT_BUDGET      :: 400_000
+FILE_INSTANTIATION_BUDGET       :: 2_000_000
+CROSS_FILE_INSTANTIATION_BUDGET :: 2_000_000
+FILE_RELATION_BUDGET            :: 5_000_000
+CROSS_FILE_RELATION_BUDGET      :: 5_000_000
+STMT_OVERLOAD_PROBE_BUDGET      :: 10_000
+FILE_OVERLOAD_PROBE_BUDGET      :: 200_000
+
+Cross_File_Budget_Guard :: struct {
+	active:               bool,
+	saved_inst_count:     int,
+	saved_file_inst:      int,
+	saved_file_rel_steps: int,
+}
 
 Resolution_Kind :: enum u8 {
 	Symbol_Value        = 0,
@@ -49,6 +58,7 @@ Pending_Constraint_Check :: struct {
 	mapper:         ct.Mapper_Id,
 	code:           diag.Diag_Code,
 	tag:            string,
+	to_decl_diags:  bool,
 }
 
 Cond_Flow_Check_Kind :: enum u8 {
@@ -311,10 +321,12 @@ Checker :: struct {
 	member_builder:   Member_Builder_Stack,   // reusable re-entrant builder stack for Structured_Members (heap_alloc)
 	scratch_walk_ctx: ast.Walk_Ctx,           // reusable non-reentrant AST walk scratch (avoids 1 KiB stack memset + heap init)
 
-	prog:  ^program.Program,
-	pb:    ^binder.Program_Binder,
-	opts:  tsconfig.Compiler_Options,
-	diags: ^diag.Diag_Bag,
+	prog:           ^program.Program,
+	pb:             ^binder.Program_Binder,
+	opts:           tsconfig.Compiler_Options,
+	diags:          ^diag.Diag_Bag,
+	decl_diags:     diag.Diag_Bag, // permanent side-bag for module-level declaration diagnostics (immune to speculative c.diags=nil & bag_rewind)
+	has_decl_diags: bool,
 
 	// Flat direct-indexed caches (allocated in c.arena).
 	node_types:         [][]ct.Type_Id, // [file_id][node_id] (lazily allocated per file)
@@ -327,8 +339,9 @@ Checker :: struct {
 	resolution_stack:           [dynamic]Resolution_Entry,
 	members_resolving_depth:    int,
 	resolving_type_alias_depth: int,
-	pending_heritage_merges:    [dynamic]Pending_Heritage_Merge,
-	pending_constraint_checks:  [dynamic]Pending_Constraint_Check,
+	pending_heritage_merges:        [dynamic]Pending_Heritage_Merge,
+	pending_ref_rematerializations: [dynamic]ct.Type_Id,
+	pending_constraint_checks:      [dynamic]Pending_Constraint_Check,
 	pending_deferred_types:     [dynamic]Pending_Deferred_Type,
 	draining_deferred_batches:  [8][]Pending_Deferred_Type,
 	draining_deferred_depth:    int,
@@ -420,9 +433,12 @@ Checker :: struct {
 	contextual_type:          ct.Type_Id,
 	instantiation_depth:      int,
 	structural_inst_depth:    int,
-	instantiation_count:      int,
-	file_instantiation_count: int,
-	file_relation_steps:      int,
+	instantiation_count:            int,
+	file_instantiation_count:       int,
+	file_relation_steps:            int,
+	cross_file_instantiation_count: int,
+	cross_file_relation_steps:      int,
+	cross_file_budget_depth:        int,
 	stmt_overload_probes:     int,
 	file_overload_probes:     int,
 	overload_probe_depth:     int,
@@ -482,6 +498,11 @@ checker_init :: proc(
 	c.opts = prog.options
 	c.diags = diags
 	c.has_diag_bag = diags != nil
+	if diags != nil {
+		if diag.bag_init(&c.decl_diags, diag.Bag_Options{unlimited = true}, allocator) == .None {
+			c.has_decl_diags = true
+		}
+	}
 	c.cur_file = binder.FILE_ID_NONE
 
 	user_file_count := 0
@@ -603,6 +624,7 @@ checker_init :: proc(
 	}
 	c.resolution_stack = res_stack
 	c.pending_heritage_merges, _ = make([dynamic]Pending_Heritage_Merge, 0, 8, allocator)
+	c.pending_ref_rematerializations, _ = make([dynamic]ct.Type_Id, 0, 8, allocator)
 	c.pending_constraint_checks, _ = make([dynamic]Pending_Constraint_Check, 0, 8, allocator)
 	c.pending_deferred_types, _ = make([dynamic]Pending_Deferred_Type, 0, 8, allocator)
 	c.instantiating_objects, _ = make([dynamic]Instantiating_Object_Entry, 0, 8, allocator)
@@ -694,11 +716,15 @@ checker_destroy :: proc(c: ^Checker) {
 	delete(c.template_str_buf)
 	delete(c.resolution_stack)
 	delete(c.pending_heritage_merges)
+	delete(c.pending_ref_rematerializations)
 	delete(c.pending_constraint_checks)
 	delete(c.pending_deferred_types)
 	delete(c.instantiating_objects)
 	delete(c.active_alias_insts)
 	delete(c.cond_flow_substs)
+	if c.has_decl_diags {
+		diag.bag_destroy(&c.decl_diags)
+	}
 	// CRITICAL: destroy pool_alloc-backed Type_Store & Relation_Caches BEFORE arena.destroy(&c.arena)!
 	ct.relation_caches_destroy(&c.relations)
 	ct.store_destroy(&c.store)
@@ -750,6 +776,10 @@ checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
 	total += uint(cap(c.member_builder.index_infos)) * size_of(ct.Index_Info)
 	total += uint(cap(c.member_builder.base_types)) * size_of(ct.Type_Id)
 	total += uint(cap(c.member_builder.frames)) * size_of(Member_Builder_Frame)
+	total += uint(cap(c.pending_ref_rematerializations)) * size_of(ct.Type_Id)
+	if c.has_decl_diags {
+		total += uint(cap(c.decl_diags.items)) * size_of(diag.Diagnostic)
+	}
 	return total
 }
 
@@ -1057,6 +1087,9 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 	// Reset monotonic per-file complexity budgets ONCE per file (NEVER per stmt/expr).
 	c.file_instantiation_count = 0
 	c.file_relation_steps = 0
+	c.cross_file_instantiation_count = 0
+	c.cross_file_relation_steps = 0
+	c.cross_file_budget_depth = 0
 	c.file_overload_probes = 0
 	c.file_aborted = false
 	c.file_abort_diag_emitted = false
@@ -1077,6 +1110,7 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 	if _can_drain_pending_constraint_checks(c) {
 		_drain_pending_constraint_checks(c)
 	}
+	_flush_decl_diags(c)
 
 	if !_is_declaration_file(c, file_id) && _is_cjs_module_file(c, file_id) {
 		if (.Has_Top_Level_Await in f.program.flags) || _stmts_have_top_level_await(f.program.body) {
@@ -1429,6 +1463,8 @@ check_memory_files :: proc(
 
 	// Clear borrowed pointer to stack-local `local_bag` before returning.
 	chk.diags = nil
+	chk.has_decl_diags = false
+	diag.bag_destroy(&chk.decl_diags)
 	_ = diag.bag_merge_cloned(&res.diags, &prog.diags)
 	_ = diag.bag_merge_cloned(&res.diags, &local_bag)
 	diag.bag_sort_and_dedup(&res.diags)
@@ -2448,6 +2484,106 @@ _should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: bin
 		}
 	}
 	return false
+}
+
+@(private = "package", require_results)
+_enter_cross_file_budget :: proc "contextless" (c: ^Checker, decl_file: binder.File_Id) -> Cross_File_Budget_Guard {
+	if c == nil || decl_file == binder.FILE_ID_NONE || c.cur_file == binder.FILE_ID_NONE || decl_file == c.cur_file {
+		return {}
+	}
+	if c.cross_file_budget_depth > 0 {
+		return {}
+	}
+	if c.cross_file_instantiation_count >= CROSS_FILE_INSTANTIATION_BUDGET ||
+		c.cross_file_relation_steps >= CROSS_FILE_RELATION_BUDGET {
+		return {}
+	}
+	guard := Cross_File_Budget_Guard{
+		active               = true,
+		saved_inst_count     = c.instantiation_count,
+		saved_file_inst      = c.file_instantiation_count,
+		saved_file_rel_steps = c.file_relation_steps,
+	}
+	c.cross_file_budget_depth += 1
+	c.instantiation_count = 0
+	c.file_instantiation_count = c.cross_file_instantiation_count
+	c.file_relation_steps = c.cross_file_relation_steps
+	return guard
+}
+
+@(private = "package")
+_exit_cross_file_budget :: proc "contextless" (c: ^Checker, guard: Cross_File_Budget_Guard) {
+	if !guard.active || c == nil {
+		return
+	}
+	c.cross_file_budget_depth -= 1
+	c.cross_file_instantiation_count = c.file_instantiation_count
+	c.cross_file_relation_steps = c.file_relation_steps
+	c.instantiation_count = guard.saved_inst_count
+	c.file_instantiation_count = guard.saved_file_inst
+	c.file_relation_steps = guard.saved_file_rel_steps
+}
+
+// Return true iff `ref` is a module/global/namespace-level declaration (or declared in another file),
+// whose own declaration-level diagnostics are invariant under speculative caller probes (`c.diags = nil`).
+@(private = "package", require_results)
+_is_module_level_decl :: proc(c: ^Checker, ref: binder.Node_Ref) -> bool {
+	if c == nil || ref.file == binder.FILE_ID_NONE {
+		return false
+	}
+	if c.cur_file != binder.FILE_ID_NONE && ref.file != c.cur_file {
+		return true
+	}
+	f := binder.get_file(c.pb, ref.file)
+	if f == nil || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.parents) {
+		return false
+	}
+	cur := f.parents[ref.node]
+	for _ in 0 ..< 8 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch _ in f.nodes[cur] {
+		case ^ast.Program, ^ast.Ts_Module_Block:
+			return true
+		case ^ast.Export_Declaration, ^ast.Export_Default_Declaration, ^ast.Variable_Declaration,
+		     ^ast.Ts_Type_Parameter_Declaration, ^ast.Ts_Type_Parameter, ^ast.Ts_Interface_Body,
+		     ^ast.Ts_Module_Declaration, ^ast.Ts_Type_Alias_Declaration,
+		     ^ast.Ts_Interface_Declaration, ^ast.Class_Node, ^ast.Function_Node:
+			cur = f.parents[cur]
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// Choose the diagnostic bag to use while lazily resolving a declaration `ref`:
+// - Always `nil` when `ref.file` is suppressed (`.Lib`, `.d.ts` under `skipLibCheck`, `@ts-nocheck`, unchecked JS).
+// - Routes module-level / cross-file declarations into `c.decl_diags` so neither speculative
+//   `c.diags = nil` probes nor `overloads.odin`/`inference.odin` `diag.bag_rewind` checkpoints can
+//   drop declaration errors OR falsely reject overloads due to lazy first-time declaration resolution.
+// - Preserves active `c.diags` for local declarations inside function/callback bodies.
+@(private = "package", require_results)
+_decl_diags_for_file :: proc(c: ^Checker, ref: binder.Node_Ref) -> ^diag.Diag_Bag {
+	if c == nil || _should_suppress_diags_for_file(c, ref.file) {
+		return nil
+	}
+	if c.has_decl_diags && _is_module_level_decl(c, ref) {
+		return &c.decl_diags
+	}
+	return c.diags
+}
+
+@(private = "package")
+_flush_decl_diags :: proc(c: ^Checker) {
+	if c == nil || !c.has_decl_diags || c.diags == nil || len(c.decl_diags.items) == 0 {
+		return
+	}
+	for d in c.decl_diags.items {
+		diag.bag_push(c.diags, d)
+	}
+	diag.bag_rewind(&c.decl_diags, 0)
 }
 
 @(private = "package")

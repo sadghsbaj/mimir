@@ -1447,11 +1447,19 @@ infer_call_type_arguments :: proc(
 					// Bypass memo pre-pass so Pass 0 contextual return type flows into 0-param
 					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
 					can_memo = false
-				} else if (has_concrete_return_ctx || _sig_param_ast_is_generic_type_ref(c, sig, idx)) && _expr_is_unparameterized_call_or_new(a) {
-					// Bypass memo pre-pass so Pass 0 contextual return type / generic type-alias parameter context
-					// flows into nested unparameterized generic calls like `andFilter<Row>(notFilter(fieldFilter("id", "u1")))`
-					// or `create<State>()(persist(...))`!
-					can_memo = false
+				} else if _expr_is_unparameterized_call_or_new(a) {
+					if has_concrete_return_ctx || _sig_param_ast_is_generic_type_ref(c, sig, idx) {
+						// Bypass memo pre-pass so Pass 0 contextual return type / generic type-alias parameter context
+						// flows into nested unparameterized generic calls like `andFilter<Row>(notFilter(fieldFilter("id", "u1")))`
+						// or `create<State>()(persist(...))`!
+						can_memo = false
+					} else if idx > 0 {
+						if pt_m, has_pm := _sig_param_type_at(c, sig, idx); has_pm && could_contain_type_variables(c, pt_m) {
+							// Bypass memo pre-pass so earlier Pass-1 inferred outer candidates can
+							// contextually type inline generic `new`/call arguments (e.g. `new Proxy(x, new MyHandler())`).
+							can_memo = false
+						}
+					}
 				} else if has_concrete_return_ctx && (_expr_is_compound_literal(a) || _expr_is_call_with_contextual_arg(a)) {
 					if _expr_is_empty_compound_literal(a) {
 						// Always bypass memo for empty `[]` / `{}` under a concrete return context
@@ -1782,6 +1790,30 @@ infer_call_type_arguments :: proc(
 										pass1_ctx = p0_from_ctx
 										used_p0_ctx = true
 									}
+								}
+							}
+						}
+					}
+					if !used_p0_ctx && _expr_is_unparameterized_call_or_new(a) && could_contain_type_variables(c, pt) {
+						// Pool D8: If earlier Pass-1 arguments (or `this`) have already inferred candidates for
+						// outer inference variables mentioned in `pt` (e.g. `new Proxy(x, new MyHandler())` after
+						// arg 0 already inferred `T = Subquery`), instantiate `pt` with those candidates and pass
+						// it as the contextual type for this inline generic `new`/call argument (only when no
+						// uninstantiated outer inference variables remain in the instantiated contextual type).
+						has_ready_tp := false
+						for &info in infos {
+							if (info.inferred_type != ct.TYPE_NONE || _info_has_candidates(&info)) &&
+								_type_mentions_target_tp(c, pt, info.type_param, 0) {
+								has_ready_tp = true
+								break
+							}
+						}
+						if has_ready_tp {
+							p1_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
+							if p1_mapper != ct.MAPPER_ID_NONE {
+								p1_pt := instantiate_type(c, pt, p1_mapper)
+								if p1_pt != pt && p1_pt != ct.TYPE_NONE && !_type_mentions_any_info(c, p1_pt, infos, 0) {
+									pass1_ctx = p1_pt
 								}
 							}
 						}
@@ -2136,16 +2168,50 @@ infer_call_type_arguments :: proc(
 			} else {
 				resolved = ct.TYPE_UNKNOWN
 			}
-		} else {
-			// If inferred solely from low-priority Return_Type and fails constraint, fall back to constraint.
-			if con := get_type_param_constraint(c, info.type_param); con != ct.TYPE_NONE && info.priority == u16(Inference_Priority.Return_Type) {
-				con_inst := con
+		} else if info.priority == u16(Inference_Priority.Return_Type) {
+			// When inferred solely from low-priority `Return_Type`, check both the instantiated
+			// constraint and any type-parameter default:
+			// 1. If the Return_Type candidate fails its constraint, prefer the instantiated default
+			//    (when valid) before falling back to the constraint (e.g. `startW(setW(date, 1))`
+			//    where `R extends Date = D` received `Date | number | string`).
+			// 2. If the type parameter has a strictly more specific instantiated default (and appeared
+			//    only covariantly in the return type), prefer the default over a wider constraint/union
+			//    contextual return type (e.g. `D <: Date` in `setW<D, R = D>(date, 1)`), while still
+			//    preserving concrete contextual annotations like `SubDate` or `Result<number, string>`.
+			tp := info.type_param
+			tpd := ct.store_type_param(&c.store, tp)
+			con := get_type_param_constraint(c, tp)
+			con_inst := ct.TYPE_NONE
+			if con != ct.TYPE_NONE {
+				con_inst = con
 				if i > 0 {
 					cm, _ := ct.make_array_mapper(&c.store, tparams[:i], inferred[:i])
 					con_inst = instantiate_type(c, con, cm)
 				}
-				if !is_type_assignable_to(c, ct.get_regular_type(&c.store, resolved), con_inst) {
+			}
+			def_inst := ct.TYPE_NONE
+			if tpd != nil && tpd.default_type != ct.TYPE_NONE {
+				def_inst = tpd.default_type
+				if i > 0 {
+					dm, _ := ct.make_array_mapper(&c.store, tparams[:i], inferred[:i])
+					def_inst = instantiate_type(c, def_inst, dm)
+				}
+			}
+			reg_res := ct.get_regular_type(&c.store, resolved)
+			if con_inst != ct.TYPE_NONE && !is_type_assignable_to(c, reg_res, con_inst) {
+				if def_inst != ct.TYPE_NONE && is_type_assignable_to(c, ct.get_regular_type(&c.store, def_inst), con_inst) {
+					resolved = def_inst
+				} else {
 					resolved = con_inst
+				}
+			} else if def_inst != ct.TYPE_NONE && len(info.contra_candidates) == 0 {
+				reg_def := ct.get_regular_type(&c.store, def_inst)
+				def_ok := con_inst == ct.TYPE_NONE || is_type_assignable_to(c, reg_def, con_inst)
+				if def_ok &&
+					(def_inst != ct.TYPE_NEVER || resolved == ct.TYPE_UNKNOWN) &&
+					is_type_assignable_to(c, reg_def, reg_res) &&
+					!is_type_assignable_to(c, reg_res, reg_def) {
+					resolved = def_inst
 				}
 			}
 		}

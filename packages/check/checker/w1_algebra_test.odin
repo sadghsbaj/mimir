@@ -514,7 +514,7 @@ test_w1_pool_p10_branded_mapped_index_keys :: proc(t: ^testing.T) {
 		_w1_expect_ok(t, &res, "pool_p10_branded_record_positive")
 	}
 
-	// Negative (soundness): wrong property value type in `Record<TimerId, number>` MUST fail!
+	// Negative (soundness): plain string property in `Record<TimerId, number>` MUST fail with excess property (TS2353)!
 	{
 		res := _w1_check(`
 			type TimerId = string & { readonly __timerId: never };
@@ -523,7 +523,7 @@ test_w1_pool_p10_branded_mapped_index_keys :: proc(t: ^testing.T) {
 			void bad;
 		`)
 		defer check_memory_result_destroy(&res)
-		_w1_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "pool_p10_branded_record_negative")
+		_w1_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY, "pool_p10_branded_record_negative")
 	}
 }
 

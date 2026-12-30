@@ -1251,6 +1251,10 @@ _register_type_param_shells_buf :: proc(
 	if decl == nil || len(decl.params) == 0 {
 		return nil, false
 	}
+	save_tp_diags := c.diags
+	c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = file_id, node = decl.id})
+	defer c.diags = save_tp_diags
+
 	out, on_heap = _stack_or_heap_alloc(ct.Type_Id, stack_buf, len(decl.params), c.heap_alloc)
 	if len(out) != len(decl.params) {
 		return nil, false
@@ -1272,6 +1276,10 @@ _resolve_type_param_list_buf :: proc(
 	if decl == nil || len(decl.params) == 0 {
 		return nil, false
 	}
+	save_tp_diags := c.diags
+	c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = file_id, node = decl.id})
+	defer c.diags = save_tp_diags
+
 	out, on_heap = _stack_or_heap_alloc(ct.Type_Id, stack_buf, len(decl.params), c.heap_alloc)
 	if len(out) != len(decl.params) {
 		return nil, false
@@ -1550,11 +1558,40 @@ get_type_param_default :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id {
 		decl_ref := tp.decl
 		if f := binder.get_file(c.pb, decl_ref.file); f != nil && int(decl_ref.node) < len(f.nodes) {
 			if tp_ast, ok := f.nodes[decl_ref.node].(^ast.Ts_Type_Parameter); ok && tp_ast != nil && tp_ast.default_type != nil {
+				save_diags := c.diags
+				c.diags = _decl_diags_for_file(c, decl_ref)
+				defer c.diags = save_diags
 				// Guard against self-recursion while resolving the default.
 				tp.default_type = ct.TYPE_ANY
 				def := get_type_from_type_node(c, decl_ref.file, tp_ast.default_type)
 				if d := ct.store_type_param(&c.store, tp_id); d != nil {
 					d.default_type = def
+					// Validate TS2344 (`default_type` vs `constraint`) consistently whether
+					// the default was resolved lazily here or eagerly in `_resolve_type_param_list_buf`.
+					if c.diags != nil && tp_ast.constraint != nil && def != ct.TYPE_NONE && def != ct.TYPE_ERROR {
+						if d.constraint == ct.TYPE_NONE {
+							_, _ = _resolve_type_param_bounds(c, decl_ref.file, tp_ast, tp_id, true, false)
+						}
+						if d2 := ct.store_type_param(&c.store, tp_id); d2 != nil && d2.constraint != ct.TYPE_NONE && d2.constraint != ct.TYPE_ERROR && d2.constraint != def {
+							if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 || len(c.pending_heritage_merges) > 0 {
+								con_m := ct.MAPPER_ID_NONE
+								if could_contain_type_variables(c, d2.constraint) {
+									con_m, _ = ct.make_simple_mapper(&c.store, tp_id, def)
+								}
+								_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
+									file_id        = decl_ref.file,
+									span           = ast.ts_type_span(tp_ast.default_type),
+									arg            = def,
+									constraint     = ct.TYPE_NONE,
+									raw_constraint = d2.constraint,
+									mapper         = con_m,
+									to_decl_diags  = c.has_decl_diags && c.diags == &c.decl_diags,
+								})
+							} else {
+								_check_type_param_default_constraint(c, decl_ref.file, tp_ast, tp_id)
+							}
+						}
+					}
 				}
 				return def
 			}
@@ -1592,6 +1629,9 @@ _resolve_type_param_bounds :: proc(
 	if data == nil {
 		return false, false
 	}
+	save_tp_diags := c.diags
+	c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = file_id, node = tp.id})
+	defer c.diags = save_tp_diags
 	// Resolving type-parameter bounds must never bake an outer conditional branch's
 	// flow-narrowing `Substitution` permanently into `Type_Param_Data.constraint`.
 	saved_cond_flow_len := c.cond_flow_active_len
@@ -1663,12 +1703,13 @@ get_base_constraint_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
 	return _get_base_constraint_type_depth(c, id, 0, &hit_cutoff)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int, hit_cutoff: ^bool) -> ct.Type_Id {
 	if id == ct.TYPE_NONE {
 		return id
 	}
 	if depth >= 8 {
+		c.base_constraint_cycle_epoch += 1
 		if hit_cutoff != nil {
 			hit_cutoff^ = true
 		}
@@ -1701,6 +1742,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int,
 		}
 		for i in 0 ..< c.base_constraint_active_len {
 			if c.base_constraint_active[i] == id {
+				c.base_constraint_cycle_epoch += 1
 				if hit_cutoff != nil {
 					hit_cutoff^ = true
 				}
@@ -1708,6 +1750,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int,
 			}
 		}
 		if c.base_constraint_active_len >= len(c.base_constraint_active) {
+			c.base_constraint_cycle_epoch += 1
 			if hit_cutoff != nil {
 				hit_cutoff^ = true
 			}

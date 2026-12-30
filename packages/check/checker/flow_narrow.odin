@@ -1953,6 +1953,7 @@ _narrow_by_array_is_array :: proc(
 	c: ^Checker,
 	t: ct.Type_Id,
 	assume_true: bool,
+	allow_obj_inter: bool = true,
 ) -> ct.Type_Id {
 	if !assume_true {
 		if ct.store_kind(&c.store, t) == .Union {
@@ -1985,9 +1986,31 @@ _narrow_by_array_is_array :: proc(
 		}
 		tk_f := ct.store_kind(&c.store, t)
 		if tk_f == .Type_Parameter || tk_f == .Substitution {
+			base_tp := t
+			if tk_f == .Substitution {
+				if sub := ct.store_substitution(&c.store, t); sub != nil {
+					base_tp = sub.base_type
+				}
+			}
 			if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
-				if _narrow_by_array_is_array(c, base, false) == ct.TYPE_NEVER {
+				narrowed_base := _narrow_by_array_is_array(c, base, false)
+				if narrowed_base == ct.TYPE_NEVER {
 					return ct.TYPE_NEVER
+				}
+				if narrowed_base != base {
+					sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_base, false)
+					return sub_t
+				}
+			}
+		} else if tk_f == .Indexed_Access || tk_f == .Conditional {
+			if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
+				narrowed_base := _narrow_by_array_is_array(c, base, false)
+				if narrowed_base == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+				if narrowed_base != base {
+					inter, _ := ct.make_intersection2(&c.store, t, narrowed_base)
+					return inter
 				}
 			}
 		}
@@ -2015,12 +2038,24 @@ _narrow_by_array_is_array :: proc(
 		defer if kept_heap {
 			delete(kept_buf, c.heap_alloc)
 		}
+		// Pass 1: strict array/tuple/supertype constituents (so `{ a: 1 } | string[]` narrows to `string[]`).
 		kept_len := 0
 		for m in snap {
-			nm := _narrow_by_array_is_array(c, m, true)
+			nm := _narrow_by_array_is_array(c, m, true, false)
 			if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
 				kept_buf[kept_len] = nm
 				kept_len += 1
+			}
+		}
+		// Pass 2: if no member strictly matched and object-intersection fallback is enabled,
+		// intersect non-primitive object members with `any[]` (e.g. `Record<string, unknown> | undefined` -> `Record<string, unknown> & any[]`).
+		if kept_len == 0 && allow_obj_inter {
+			for m in snap {
+				nm := _narrow_by_array_is_array(c, m, true, true)
+				if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+					kept_buf[kept_len] = nm
+					kept_len += 1
+				}
 			}
 		}
 		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
@@ -2039,7 +2074,7 @@ _narrow_by_array_is_array :: proc(
 			}
 		}
 		if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
-			narrowed_base := _narrow_by_array_is_array(c, base, true)
+			narrowed_base := _narrow_by_array_is_array(c, base, true, allow_obj_inter)
 			if narrowed_base == ct.TYPE_NEVER {
 				return ct.TYPE_NEVER
 			}
@@ -2054,8 +2089,30 @@ _narrow_by_array_is_array :: proc(
 		inter, _ := ct.make_intersection2(&c.store, t, any_arr)
 		return inter
 	}
+	if tk_t == .Indexed_Access || tk_t == .Conditional {
+		if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
+			narrowed_base := _narrow_by_array_is_array(c, base, true, allow_obj_inter)
+			if narrowed_base == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if narrowed_base == base {
+				return t
+			}
+			inter, _ := ct.make_intersection2(&c.store, t, narrowed_base)
+			return inter
+		}
+		inter, _ := ct.make_intersection2(&c.store, t, any_arr)
+		return inter
+	}
 	if t == ct.TYPE_NON_PRIMITIVE_OBJECT || _is_empty_anonymous_object(c, t) || is_type_subtype_of(c, any_arr, t) {
 		return any_arr
+	}
+	// Non-primitive object/intersection/mapped types (e.g. `Record<string, unknown>`) may still
+	// be arrays at runtime: narrow to `t & any[]` (matching `tsgo` `narrowTypeByTypePredicate`),
+	// while keeping primitives, `null`, `undefined`, and `void` as `never`.
+	if allow_obj_inter && (tk_t == .Object || tk_t == .Intersection || tk_t == .Mapped) {
+		inter, _ := ct.make_intersection2(&c.store, t, any_arr)
+		return inter
 	}
 	return ct.TYPE_NEVER
 }
@@ -2090,9 +2147,21 @@ _narrow_by_discriminant_array :: proc(
 		if !found {
 			prop_t = ct.TYPE_UNDEFINED
 		}
-		if _narrow_by_array_is_array(c, prop_t, assume_true) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+		if _narrow_by_array_is_array(c, prop_t, assume_true, false) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
 			kept_buf[kept_len] = m
 			kept_len += 1
+		}
+	}
+	if kept_len == 0 && assume_true {
+		for m in snap {
+			prop_t, found := _lookup_prop_chain_on_type(c, m, props)
+			if !found {
+				prop_t = ct.TYPE_UNDEFINED
+			}
+			if _narrow_by_array_is_array(c, prop_t, true, true) != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+				kept_buf[kept_len] = m
+				kept_len += 1
+			}
 		}
 	}
 	res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
@@ -2289,13 +2358,15 @@ _get_narrowed_type :: proc(
 			delete(kept_buf, c.heap_alloc)
 		}
 		kept_len := 0
-		cand_is_empty_obj := _is_empty_anonymous_object(c, candidate)
+		cand_is_empty_obj := _is_empty_anonymous_object(c, candidate) || candidate == ct.TYPE_NON_PRIMITIVE_OBJECT
 		for m in snap {
 			m_sub_cand := _is_type_derived_or_subtype(c, m, candidate, check_derived)
 			cand_sub_m := _is_type_derived_or_subtype(c, candidate, m, check_derived)
-			// Favor the asserted predicate type when narrowing an empty `{}` to a non-empty weak/index type
-			// (e.g. `{} | undefined` narrowed by `is Partial<User>` or `is Record<string, unknown>`).
-			if m_sub_cand && !(cand_sub_m && !cand_is_empty_obj && _is_empty_anonymous_object(c, m)) {
+			// Favor the asserted predicate type when narrowing an empty `{}` or `object` to a non-empty
+			// weak/index/property object type (e.g. `object` narrowed by `is { id?: string }`, or
+			// `{} | undefined` narrowed by `is Partial<User>` or `is Record<string, unknown>`).
+			m_is_empty_or_non_prim := _is_empty_anonymous_object(c, m) || m == ct.TYPE_NON_PRIMITIVE_OBJECT
+			if m_sub_cand && !(cand_sub_m && !cand_is_empty_obj && m_is_empty_or_non_prim) {
 				if kept_len < len(kept_buf) {
 					kept_buf[kept_len] = m
 					kept_len += 1
@@ -2314,7 +2385,9 @@ _get_narrowed_type :: proc(
 	} else {
 		t_sub_cand := _is_type_derived_or_subtype(c, t, candidate, check_derived)
 		cand_sub_t := _is_type_derived_or_subtype(c, candidate, t, check_derived)
-		if t_sub_cand && !(cand_sub_t && !_is_empty_anonymous_object(c, candidate) && _is_empty_anonymous_object(c, t)) {
+		t_is_empty_or_non_prim := _is_empty_anonymous_object(c, t) || t == ct.TYPE_NON_PRIMITIVE_OBJECT
+		cand_is_empty_or_non_prim := _is_empty_anonymous_object(c, candidate) || candidate == ct.TYPE_NON_PRIMITIVE_OBJECT
+		if t_sub_cand && !(cand_sub_t && !cand_is_empty_or_non_prim && t_is_empty_or_non_prim) {
 			return t
 		}
 		if cand_sub_t {
@@ -2358,9 +2431,11 @@ _is_excluded_in_false_branch :: proc(
 				eff_t = resolved
 			}
 		}
-		if ct.store_kind(&c.store, eff_t) == .Object {
+		if ct.store_kind(&c.store, eff_t) == .Object && !_is_global_object_interface(c, eff_t) {
 			ensure_object_members_resolved(c, eff_t)
-			if tobj := ct.store_object(&c.store, eff_t); tobj != nil && len(ct.object_index_infos(&c.store, tobj)) > 0 {
+			if tobj := ct.store_object(&c.store, eff_t); tobj != nil &&
+				(len(ct.object_index_infos(&c.store, tobj)) > 0 || len(ct.object_props(&c.store, tobj)) > 0 ||
+					len(ct.object_call_sigs(&c.store, tobj)) > 0 || len(ct.object_construct_sigs(&c.store, tobj)) > 0) {
 				return false
 			}
 		}

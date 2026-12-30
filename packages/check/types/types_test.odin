@@ -1820,3 +1820,56 @@ test_intersection_front_cache_order_and_unresolved_soundness :: proc(t: ^testing
 	testing.expect_value(t, u_members[0], lit_a)
 	testing.expect_value(t, u_members[1], lit_b)
 }
+
+@(test)
+test_intersection_front_cache_nested_unresolved_object_in_union :: proc(t: ^testing.T) {
+	// Red-Team M9 regression: `((I1 & I2) | I3) & B` where `I1` is an unresolved Object shell
+	// nested inside an `.Intersection` inside a `.Union` MUST NOT poison `intersection_front_cache`
+	// before `I1` resolves its members!
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
+
+	atom_kind, _ := str.interner_intern_slice(&it, "kind")
+	atom_a, _ := str.interner_intern_slice(&it, "a")
+	atom_b, _ := str.interner_intern_slice(&it, "b")
+	lit_a, _ := make_string_literal(&s, atom_a, "a")
+	lit_b, _ := make_string_literal(&s, atom_b, "b")
+
+	// I1 is unresolved initially; I2, I3, B are resolved.
+	i1, _ := make_object_type(&s, {.Anonymous})
+	i2, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	i3, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	b_obj, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+
+	_ = object_add_prop(&s, i3, Prop_Info{name = atom_kind, type_id = lit_a})
+	_ = object_add_prop(&s, b_obj, Prop_Info{name = atom_kind, type_id = lit_b})
+
+	i1_and_i2, err1 := make_intersection2(&s, i1, i2)
+	testing.expect_value(t, err1, nil)
+	u_nested, err2 := make_union2(&s, i1_and_i2, i3)
+	testing.expect_value(t, err2, nil)
+
+	// Before I1 resolves: `((I1 & I2) | I3) & B` distributes to `(I1 & I2 & B) | never` = `I1 & I2 & B` (not never).
+	before, err3 := make_intersection2(&s, u_nested, b_obj)
+	testing.expect_value(t, err3, nil)
+	testing.expect(t, before != TYPE_NEVER, "before I1 resolves, (I1 & I2 & B) cannot be proven disjoint")
+
+	// Now resolve I1 with conflicting discriminant `kind: "a"` (disjoint with B's `kind: "b"`).
+	_ = object_add_prop(&s, i1, Prop_Info{name = atom_kind, type_id = lit_a})
+	store_header(&s, i1).object_flags += {.Members_Resolved, .Base_Types_Resolved}
+
+	// Next `make_intersection2(u_nested, b_obj)` MUST NOT hit a stale front-cache entry and MUST reduce to NEVER!
+	after, err4 := make_intersection2(&s, u_nested, b_obj)
+	testing.expect_value(t, err4, nil)
+	testing.expect_value(t, after, TYPE_NEVER)
+}

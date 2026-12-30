@@ -161,9 +161,13 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 	if h.kind == .Mapped {
 		// Per TypeScript (`getIndexTypeForMappedType`): `keyof { [P in C]: V }` (without `as` remapping)
 		// simplifies directly via `C` even if `resolved_object` was already materialized — preserving
-		// `keyof Record<string, V> == string` and `keyof Readonly<Record<string, V>> == string`!
+		// `keyof Record<string, V> == string`, `keyof Readonly<Record<string, V>> == string`,
+		// and `keyof Record<any, any> == any`!
 		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE && md.constraint_type != ct.TYPE_NONE {
 			data := md^
+			if data.constraint_type == ct.TYPE_ANY {
+				return ct.TYPE_ANY
+			}
 			if idx := ct.store_index_type(&c.store, data.constraint_type); idx != nil {
 				hs := _unwrap_algebra_wrapper(c, _mapped_resolve_index_target(c, data, idx.target))
 				hk := ct.store_kind(&c.store, hs)
@@ -185,9 +189,7 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE && md.constraint_type != ct.TYPE_NONE {
 			con := md.constraint_type
 			if con == ct.TYPE_ANY {
-				pk := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
-				u, _ := ct.make_union(&c.store, pk[:])
-				return u
+				return ct.TYPE_ANY
 			}
 			if con != target {
 				return con
@@ -361,6 +363,12 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 
 	// Objects / Interfaces / Classes / Generic References / Arrays.
 	if h.kind == .Object {
+		// Per TypeScript (`tsgo`), `keyof Record<any, any>` (and `keyof { [P in any]: V }`)
+		// evaluates to `any` (NOT `string | number | symbol`), while `keyof { [k: string]: any }`
+		// stays `string | number` and `keyof Record<PropertyKey, any>` stays `string | number | symbol`.
+		if _is_any_constraint_mapped_object(c, target) {
+			return ct.TYPE_ANY
+		}
 		// D6b: If the target object (or its underlying generic declaration) is currently mid-resolution
 		// with incomplete class/heritage keys or waiting on pending heritage merges, defer `keyof target`
 		// as `.Index(target)` instead of returning a partial key union missing inherited members.
@@ -1661,13 +1669,39 @@ _should_defer_live_keyof :: proc(c: ^Checker, obj_id: ct.Type_Id) -> bool {
 }
 
 @(private = "file", require_results)
+_is_any_constraint_mapped_object :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 8 || id == ct.TYPE_NONE {
+		return false
+	}
+	if orig_mapped, has_orig := _steady_type_map_get(&c.mapped_homomorphic_src, id); has_orig &&
+		ct.store_kind(&c.store, orig_mapped) == .Mapped {
+		if orig_md := ct.store_mapped(&c.store, orig_mapped); orig_md != nil && orig_md.name_type == ct.TYPE_NONE {
+			con := orig_md.constraint_type
+			if ct.store_kind(&c.store, con) == .Conditional {
+				con = eval_conditional_type(c, con)
+			}
+			if con == ct.TYPE_ANY {
+				return true
+			}
+			if idx := ct.store_index_type(&c.store, con); idx != nil {
+				hs := _unwrap_algebra_wrapper(c, _mapped_resolve_index_target(c, orig_md^, idx.target))
+				return _is_any_constraint_mapped_object(c, hs, depth + 1)
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _is_opaque_instantiable_member :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
 	if id == ct.TYPE_NONE || depth >= 8 {
 		return false
 	}
 	#partial switch ct.store_kind(&c.store, id) {
-	case .Type_Parameter, .Substitution, .Index, .Indexed_Access, .Conditional, .Mapped:
+	case .Type_Parameter, .Substitution, .Index, .Indexed_Access, .Conditional:
 		return true
+	case .Mapped:
+		return _is_instantiable_type(c, id)
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
@@ -2637,50 +2671,258 @@ _type_mentions_any_in_slice :: proc(c: ^Checker, id: ct.Type_Id, targets: []ct.T
 	return false
 }
 
+@(private = "file", require_results)
+_type_id_in_slice :: proc "contextless" (id: ct.Type_Id, list: []ct.Type_Id) -> bool {
+	for x in list {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ast_is_non_generic_leaf :: proc "contextless" (tn: ast.Ts_Type) -> bool {
+	if tn == nil {
+		return true
+	}
+	#partial switch t in _unwrap_paren_type_ast(tn) {
+	case ^ast.Ts_Literal_Type,
+		^ast.Ts_Any_Keyword,
+		^ast.Ts_Unknown_Keyword,
+		^ast.Ts_Never_Keyword,
+		^ast.Ts_Void_Keyword,
+		^ast.Ts_String_Keyword,
+		^ast.Ts_Number_Keyword,
+		^ast.Ts_Boolean_Keyword,
+		^ast.Ts_Symbol_Keyword,
+		^ast.Ts_BigInt_Keyword,
+		^ast.Ts_Object_Keyword,
+		^ast.Ts_Null_Keyword,
+		^ast.Ts_Undefined_Keyword:
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_sig_instantiable :: proc(
+	c: ^Checker,
+	sig_id: ct.Sig_Id,
+	depth: int,
+	v: ^_Type_Visit_Set,
+	bound: []ct.Type_Id,
+	mapper: ct.Mapper_Id,
+) -> bool {
+	sig_ptr := ct.store_signature(&c.store, sig_id)
+	if sig_ptr == nil {
+		return false
+	}
+	s := sig_ptr^
+	sig_bound_buf: [16]ct.Type_Id = ---
+	sig_bound := bound
+	sig_v := v
+	local_sig_v: _Type_Visit_Set = ---
+	if len(s.type_params) > 0 {
+		n := min(len(bound), len(sig_bound_buf))
+		if n > 0 {
+			copy(sig_bound_buf[:n], bound[:n])
+		}
+		for tp in s.type_params {
+			if n < len(sig_bound_buf) {
+				sig_bound_buf[n] = tp
+				n += 1
+			}
+		}
+		sig_bound = sig_bound_buf[:n]
+		local_sig_v.len = 0
+		sig_v = &local_sig_v
+		for tp in s.type_params {
+			if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.constraint != ct.TYPE_NONE {
+				if _is_instantiable_type(c, tpd.constraint, depth + 1, sig_v, sig_bound, mapper) {
+					return true
+				}
+			}
+		}
+	}
+	if s.this_param != ct.TYPE_NONE {
+		if _is_instantiable_type(c, s.this_param, depth + 1, sig_v, sig_bound, mapper) {
+			return true
+		}
+	}
+	for p in s.params {
+		if _is_instantiable_type(c, p.type_id, depth + 1, sig_v, sig_bound, mapper) {
+			return true
+		}
+	}
+	if _is_instantiable_type(c, s.return_type, depth + 1, sig_v, sig_bound, mapper) {
+		return true
+	}
+	if s.predicate.type_id != ct.TYPE_NONE {
+		if _is_instantiable_type(c, s.predicate.type_id, depth + 1, sig_v, sig_bound, mapper) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "package", require_results)
 _is_instantiable_type :: proc(
 	c: ^Checker,
 	id: ct.Type_Id,
 	depth: int = 0,
 	visited: ^_Type_Visit_Set = nil,
+	bound: []ct.Type_Id = nil,
+	mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
 ) -> bool {
 	if depth >= 16 || id < ct.TYPE_FIRST_DYNAMIC {
-		return false
-	}
-	local_v: _Type_Visit_Set = ---
-	v := visited
-	if v == nil {
-		local_v.len = 0
-		v = &local_v
-	}
-	if !_type_visit_enter(v, id) {
 		return false
 	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
 		return false
 	}
+	if h.kind == .Type_Parameter {
+		if len(bound) > 0 && _type_id_in_slice(id, bound) {
+			return false
+		}
+		if mapper != ct.MAPPER_ID_NONE {
+			if mapped, ok := ct.mapper_lookup(&c.store, mapper, id); ok {
+				local_mv: _Type_Visit_Set = ---
+				local_mv.len = 0
+				return _is_instantiable_type(c, mapped, depth + 1, &local_mv, bound, ct.MAPPER_ID_NONE)
+			}
+		}
+		return true
+	}
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil || mapper != ct.MAPPER_ID_NONE {
+		local_v.len = 0
+		v = &local_v
+	}
+	if !_type_visit_enter(v, id) {
+		return false
+	}
 	switch h.kind {
 	case .Intrinsic, .Literal, .Unique_Symbol:
 		return false
-	case .Type_Parameter, .Index, .Indexed_Access, .Conditional:
+	case .Type_Parameter:
 		return true
+	case .Index:
+		if len(bound) == 0 && mapper == ct.MAPPER_ID_NONE {
+			return true
+		}
+		if idx := ct.store_index_type(&c.store, id); idx != nil {
+			return _is_instantiable_type(c, idx.target, depth + 1, v, bound, mapper)
+		}
+		return false
+	case .Indexed_Access:
+		if len(bound) == 0 && mapper == ct.MAPPER_ID_NONE {
+			return true
+		}
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			return _is_instantiable_type(c, ia.object_type, depth + 1, v, bound, mapper) ||
+				_is_instantiable_type(c, ia.index_type, depth + 1, v, bound, mapper)
+		}
+		return false
+	case .Conditional:
+		if len(bound) == 0 && mapper == ct.MAPPER_ID_NONE {
+			return true
+		}
+		cd := ct.store_conditional(&c.store, id)
+		if cd == nil {
+			return true
+		}
+		eff_m := cd.mapper if cd.mapper != ct.MAPPER_ID_NONE else mapper
+		local_cv: _Type_Visit_Set = ---
+		local_cv.len = 0
+		if _is_instantiable_type(c, cd.check_type, depth + 1, &local_cv, bound, eff_m) {
+			return true
+		}
+		ext_bound := bound
+		ext_bound_buf: [16]ct.Type_Id = ---
+		if len(cd.infer_params) > 0 {
+			n := min(len(bound), len(ext_bound_buf))
+			if n > 0 {
+				copy(ext_bound_buf[:n], bound[:n])
+			}
+			for ip in cd.infer_params {
+				if n < len(ext_bound_buf) {
+					ext_bound_buf[n] = ip
+					n += 1
+				}
+			}
+			ext_bound = ext_bound_buf[:n]
+		}
+		local_cv.len = 0
+		if _is_instantiable_type(c, cd.extends_type, depth + 1, &local_cv, ext_bound, eff_m) {
+			return true
+		}
+		if cd.true_type != ct.TYPE_NONE {
+			local_cv.len = 0
+			if _is_instantiable_type(c, cd.true_type, depth + 1, &local_cv, ext_bound, eff_m) {
+				return true
+			}
+		} else if cd.decl != binder.NODE_REF_NONE && c.eval_depth < MAX_EVAL_DEPTH {
+			if t_ast, _, ok := _get_conditional_branch_ast(c, cd.decl, true); ok && t_ast != nil && !_ast_is_non_generic_leaf(t_ast) {
+				saved_diags := c.diags
+				c.diags = nil
+				c.eval_depth += 1
+				t_ty := _resolve_conditional_branch(c, cd^, eff_m, true, true)
+				c.eval_depth -= 1
+				c.diags = saved_diags
+				if t_ty != ct.TYPE_NONE {
+					local_cv.len = 0
+					if _is_instantiable_type(c, t_ty, depth + 1, &local_cv, ext_bound, ct.MAPPER_ID_NONE) {
+						return true
+					}
+				}
+			}
+		}
+		if cd.false_type != ct.TYPE_NONE {
+			local_cv.len = 0
+			if _is_instantiable_type(c, cd.false_type, depth + 1, &local_cv, bound, eff_m) {
+				return true
+			}
+		} else if cd.decl != binder.NODE_REF_NONE && c.eval_depth < MAX_EVAL_DEPTH {
+			if f_ast, _, ok := _get_conditional_branch_ast(c, cd.decl, false); ok && f_ast != nil && !_ast_is_non_generic_leaf(f_ast) {
+				saved_diags := c.diags
+				c.diags = nil
+				c.eval_depth += 1
+				f_ty := _resolve_conditional_branch(c, cd^, eff_m, false, true)
+				c.eval_depth -= 1
+				c.diags = saved_diags
+				if f_ty != ct.TYPE_NONE {
+					local_cv.len = 0
+					if _is_instantiable_type(c, f_ty, depth + 1, &local_cv, bound, ct.MAPPER_ID_NONE) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	case .Mapped:
-		return _is_mapped_type_instantiable(c, id, depth + 1, v)
+		return _is_mapped_type_instantiable(c, id, depth + 1, v, bound, mapper)
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, id); sub != nil {
-			return _is_instantiable_type(c, sub.base_type, depth + 1, v)
+			if _is_instantiable_type(c, sub.base_type, depth + 1, v, bound, mapper) {
+				return true
+			}
+			if len(bound) > 0 && sub.constraint != ct.TYPE_NONE {
+				return _is_instantiable_type(c, sub.constraint, depth + 1, v, bound, mapper)
+			}
 		}
 		return false
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
-			return _is_instantiable_type(c, sm.target, depth + 1, v)
+			return _is_instantiable_type(c, sm.target, depth + 1, v, bound, mapper)
 		}
 		return false
 	case .Template_Literal:
 		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
 			for t in tpl.types {
-				if _is_instantiable_type(c, t, depth + 1, v) {
+				if _is_instantiable_type(c, t, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
@@ -2689,7 +2931,7 @@ _is_instantiable_type :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _is_instantiable_type(c, el, depth + 1, v) {
+				if _is_instantiable_type(c, el, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
@@ -2698,7 +2940,7 @@ _is_instantiable_type :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _is_instantiable_type(c, m, depth + 1, v) {
+				if _is_instantiable_type(c, m, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
@@ -2707,7 +2949,7 @@ _is_instantiable_type :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _is_instantiable_type(c, m, depth + 1, v) {
+				if _is_instantiable_type(c, m, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
@@ -2720,7 +2962,7 @@ _is_instantiable_type :: proc(
 		}
 		if .Reference in h.object_flags {
 			for a in ct.object_type_args(&c.store, obj) {
-				if _is_instantiable_type(c, a, depth + 1, v) {
+				if _is_instantiable_type(c, a, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
@@ -2737,17 +2979,35 @@ _is_instantiable_type :: proc(
 					return false
 				}
 			}
-			// Skip call/construct signatures (e.g. `Promise.then`'s callback `(value: T) => TResult1`)
-			// because method-level type parameters like `TResult1` are bound by the outer signature,
-			// not free instantiable type parameters of the conditional!
-			for p in ct.object_props(&c.store, obj) {
-				if _is_instantiable_type(c, p.type_id, depth + 1, v) {
+			prop_count := len(ct.object_props(&c.store, obj))
+			for i in 0 ..< prop_count {
+				p := ct.object_props(&c.store, ct.store_object(&c.store, id))[i]
+				if _is_instantiable_type(c, p.type_id, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
-			for ii in ct.object_index_infos(&c.store, obj) {
-				if _is_instantiable_type(c, ii.key_type, depth + 1, v) ||
-					_is_instantiable_type(c, ii.value_type, depth + 1, v) {
+			idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, id)))
+			for i in 0 ..< idx_count {
+				ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, id))[i]
+				if _is_instantiable_type(c, ii.key_type, depth + 1, v, bound, mapper) ||
+					_is_instantiable_type(c, ii.value_type, depth + 1, v, bound, mapper) {
+					return true
+				}
+			}
+			// Walk call & construct signatures passing bound `sig.type_params` so signature-local
+			// type parameters (like `<T>` in `Equal<X, Y>` or `<TResult1>` in `Promise.then`) are
+			// ignored while free outer type parameters (`X` in `<T>() => T extends X ? 1 : 2`) ARE detected!
+			call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, id)))
+			for i in 0 ..< call_count {
+				sid := ct.object_call_sigs(&c.store, ct.store_object(&c.store, id))[i]
+				if _is_sig_instantiable(c, sid, depth + 1, v, bound, mapper) {
+					return true
+				}
+			}
+			ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, id)))
+			for i in 0 ..< ctor_count {
+				sid := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, id))[i]
+				if _is_sig_instantiable(c, sid, depth + 1, v, bound, mapper) {
 					return true
 				}
 			}
@@ -2758,41 +3018,110 @@ _is_instantiable_type :: proc(
 }
 
 @(private = "file", require_results)
+_is_concrete_keyof_target :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	depth: int,
+	v: ^_Type_Visit_Set,
+	bound: []ct.Type_Id,
+	mapper: ct.Mapper_Id,
+) -> bool {
+	if depth >= 16 || id == ct.TYPE_NONE {
+		return false
+	}
+	u := _unwrap_algebra_wrapper(c, id)
+	k := ct.store_kind(&c.store, u)
+	if k == .Object || k == .Mapped {
+		return !_is_instantiable_type(c, u, depth + 1, v, bound, mapper)
+	}
+	if k == .Intersection {
+		inter := ct.store_intersection(&c.store, u)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		for m in inter.types {
+			if !_is_concrete_keyof_target(c, m, depth + 1, v, bound, mapper) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _is_mapped_type_instantiable :: proc(
 	c: ^Checker,
 	id: ct.Type_Id,
 	depth: int,
 	v: ^_Type_Visit_Set,
+	bound: []ct.Type_Id = nil,
+	mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
 ) -> bool {
 	md := ct.store_mapped(&c.store, id)
 	if md == nil {
 		return true
 	}
 	if md.resolved_object != ct.TYPE_NONE {
-		return _is_instantiable_type(c, md.resolved_object, depth + 1, v)
+		return _is_instantiable_type(c, md.resolved_object, depth + 1, v, bound, mapper)
 	}
 	if md.name_type != ct.TYPE_NONE {
-		return true
+		if len(bound) == 0 && mapper == ct.MAPPER_ID_NONE {
+			return true
+		}
+		eff_m := md.mapper if md.mapper != ct.MAPPER_ID_NONE else mapper
+		local_mv: _Type_Visit_Set = ---
+		local_mv.len = 0
+		if _is_instantiable_type(c, md.constraint_type, depth + 1, &local_mv, bound, eff_m) {
+			return true
+		}
+		m_bound_buf: [16]ct.Type_Id = ---
+		n := min(len(bound), len(m_bound_buf) - 1)
+		if n > 0 {
+			copy(m_bound_buf[:n], bound[:n])
+		}
+		m_bound_buf[n] = md.type_param
+		m_bound := m_bound_buf[:n + 1]
+		local_mv.len = 0
+		if _is_instantiable_type(c, md.name_type, depth + 1, &local_mv, m_bound, eff_m) {
+			return true
+		}
+		if md.template_type != ct.TYPE_NONE {
+			local_mv.len = 0
+			return _is_instantiable_type(c, md.template_type, depth + 1, &local_mv, m_bound, eff_m)
+		}
+		return false
 	}
 	if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
 		tgt := _mapped_resolve_index_target(c, md^, idx.target)
-		if ct.store_kind(&c.store, _unwrap_algebra_wrapper(c, tgt)) != .Object {
-			return true
-		}
-		if _is_instantiable_type(c, tgt, depth + 1, v) {
+		if !_is_concrete_keyof_target(c, tgt, depth + 1, v, bound, mapper) {
 			return true
 		}
 	} else {
 		// Only concrete resolvable property-key constraints (NOT `any`, `unknown`, etc.)
 		// are non-instantiable lazy mapped types!
-		if _is_instantiable_type(c, md.constraint_type, depth + 1, v) {
+		if _is_instantiable_type(c, md.constraint_type, depth + 1, v, bound, mapper) {
 			return true
 		}
-		if _, _, all_concrete := _find_concrete_key_in_constraint(c, md.constraint_type, str.ATOM_NONE); !all_concrete {
-			return true
+		if len(bound) == 0 && mapper == ct.MAPPER_ID_NONE {
+			if _, _, all_concrete := _find_concrete_key_in_constraint(c, md.constraint_type, str.ATOM_NONE); !all_concrete {
+				return true
+			}
 		}
 	}
 	if md.template_type != ct.TYPE_NONE && could_contain_type_variables(c, md.template_type) {
+		if len(bound) > 0 || mapper != ct.MAPPER_ID_NONE {
+			eff_m := md.mapper if md.mapper != ct.MAPPER_ID_NONE else mapper
+			m_bound_buf: [16]ct.Type_Id = ---
+			n := min(len(bound), len(m_bound_buf) - 1)
+			if n > 0 {
+				copy(m_bound_buf[:n], bound[:n])
+			}
+			m_bound_buf[n] = md.type_param
+			local_mv: _Type_Visit_Set = ---
+			local_mv.len = 0
+			return _is_instantiable_type(c, md.template_type, depth + 1, &local_mv, m_bound_buf[:n + 1], eff_m)
+		}
 		return _template_has_free_instantiable(c, md.template_type, md.type_param, md.mapper, depth + 1, v)
 	}
 	return false

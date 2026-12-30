@@ -83,12 +83,10 @@ _check_object_expr :: proc(
 	// When `e.properties` has no `Spread_Element`, check duplicates directly against
 	// `c.member_builder.props[mb_mark.props_base:]` in L1 without populating `own_keys_stack`!
 	lit_has_spread := false
-	if c.diags != nil {
-		for prop_kind in e.properties {
-			if _, is_sp := prop_kind.(^ast.Spread_Element); is_sp {
-				lit_has_spread = true
-				break
-			}
+	for prop_kind in e.properties {
+		if _, is_sp := prop_kind.(^ast.Spread_Element); is_sp {
+			lit_has_spread = true
+			break
 		}
 	}
 	own_keys_stack: [16]_Obj_Own_Key = ---
@@ -184,7 +182,7 @@ _check_object_expr :: proc(
 			}
 			if !key_ok {
 				if dyn_key_t != ct.TYPE_NONE {
-					if _try_add_computed_literal_union_props(c, file_id, pk.id, mb_mark, &fresh_diffs, dyn_key_t, reg_val_t) {
+					if !lit_has_spread && _try_add_computed_literal_union_props(c, file_id, pk.id, mb_mark, &fresh_diffs, dyn_key_t, reg_val_t) {
 						continue
 					}
 					_record_dyn_computed_value(c, dyn_key_t, reg_val_t, &dyn_str_val_t, &dyn_num_val_t, &dyn_sym_val_t)
@@ -1897,6 +1895,15 @@ _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -
 			_context_prefers_literal(c, get_conditional_false_type(c, ctx), depth + 1) {
 			return true
 		}
+	} else if k == .Tuple {
+		if tup := ct.store_tuple(&c.store, ctx); tup != nil {
+			for el, ti in tup.elem_types {
+				ef := tup.elem_flags[ti] if ti < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
+				if (.Variadic in ef) || _context_prefers_literal(c, el, depth + 1) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -2010,6 +2017,46 @@ _extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id, elem_count: int 
 }
 
 @(private = "file", require_results)
+_contextual_tuple_elem_from_tuple :: proc(
+	c: ^Checker,
+	tup: ^ct.Tuple_Data,
+	idx: int,
+	depth: int,
+) -> (ct.Type_Id, bool) {
+	if tup == nil || depth >= 4 {
+		return ct.TYPE_NONE, false
+	}
+	for i in 0 ..< len(tup.elem_types) {
+		f := tup.elem_flags[i] if i < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
+		if .Variadic in f {
+			et := tup.elem_types[i]
+			if ct.store_kind(&c.store, et) == .Type_Parameter {
+				if base := get_base_constraint_type(c, et); base != ct.TYPE_NONE && base != et {
+					if ct.store_kind(&c.store, base) == .Tuple {
+						return _contextual_tuple_elem_from_tuple(c, ct.store_tuple(&c.store, base), idx - i, depth + 1)
+					}
+					if arr_el, _, is_arr := get_array_element_type(c, base); is_arr {
+						return arr_el, true
+					}
+				}
+				return ct.TYPE_NONE, false
+			}
+			if ct_el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
+				return ct_el, true
+			}
+			return ct.TYPE_NONE, false
+		}
+		if .Rest in f || i == idx {
+			if ct_el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
+				return ct_el, true
+			}
+			return ct.TYPE_NONE, false
+		}
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
 _extract_contextual_tuple_elem :: proc(
 	c: ^Checker,
 	ctx: ct.Type_Id,
@@ -2020,7 +2067,7 @@ _extract_contextual_tuple_elem :: proc(
 ) -> ct.Type_Id {
 	if single_tuple != ct.TYPE_NONE {
 		if tup := ct.store_tuple(&c.store, single_tuple); tup != nil {
-			if ct_el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
+			if ct_el, ok := _contextual_tuple_elem_from_tuple(c, tup, idx, depth); ok {
 				return ct_el
 			}
 		}

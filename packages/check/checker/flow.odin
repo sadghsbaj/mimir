@@ -1491,6 +1491,31 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 				flow_id = binder.flow_node_antecedent(fn)
 				continue
 			}
+			// Widen literal unions (e.g. `"en" | "er"` -> `string`) on compound assignments (`+=`, `-=`, `++`, `--`)
+			// because `ct.widen_literal_type` only widens single literals.
+			if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+				is_compound_assign := false
+				is_add_assign := false
+				if _, is_upd := f.nodes[fn.node].(^ast.Update_Expr); is_upd {
+					is_compound_assign = true
+				} else if int(fn.node) < len(f.parents) {
+					par_id := f.parents[fn.node]
+					if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+						if par, is_ae := f.nodes[par_id].(^ast.Assignment_Expr); is_ae && par != nil &&
+							par.op != .Assign && !syntax.assignment_op_is_logical(par.op) {
+							is_compound_assign = true
+							is_add_assign = par.op == .Addition
+						}
+					}
+				}
+				if is_compound_assign && assign_res.type_id != ct.TYPE_NONE && assign_res.type_id != ct.TYPE_NEVER {
+					if is_add_assign && _is_all_string_like(c, assign_res.type_id) {
+						assign_res.type_id = ct.TYPE_STRING
+					} else {
+						assign_res.type_id = _widen_non_fresh_literals_to_primitives(c, assign_res.type_id)
+					}
+				}
+			}
 			res = assign_res
 			has_res = true
 		} else if .Call in flags {
@@ -2723,6 +2748,19 @@ _ctor_stmt_assigns_prop :: proc(
 			}
 			if _expr_terminates_control_flow(c, file_id, s.expression) {
 				return true, true
+			}
+		}
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for &decl in s.declarations {
+				if decl.init != nil {
+					if _expr_assigns_this_prop(c, file_id, decl.init, prop_atom) {
+						return true, false
+					}
+					if _expr_terminates_control_flow(c, file_id, decl.init) {
+						return true, true
+					}
+				}
 			}
 		}
 	case ^ast.If_Stmt:

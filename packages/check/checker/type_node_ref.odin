@@ -44,6 +44,9 @@ _type_from_type_reference :: proc(
 			}
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_type", "type name", ref.ident.name)
 		} else {
+			if _qualified_name_has_unresolved_alias_root(c, file_id, ref.id, ref.qualified) {
+				return ct.TYPE_ERROR
+			}
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_type", "type name", "")
 		}
 		return ct.TYPE_ERROR
@@ -89,6 +92,10 @@ _type_from_type_reference :: proc(
 		return ct.TYPE_ERROR
 	}
 	if base_type == ct.TYPE_ANY {
+		if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 &&
+			!_is_unresolved_or_shorthand_alias_symbol(c, sym) {
+			emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
+		}
 		return ct.TYPE_ANY
 	}
 
@@ -160,10 +167,54 @@ _type_from_type_reference :: proc(
 	}
 
 	if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 &&
-		base_type != ct.TYPE_ANY && base_type != ct.TYPE_ERROR {
+		base_type != ct.TYPE_ERROR &&
+		!(base_type == ct.TYPE_ANY && _is_unresolved_or_shorthand_alias_symbol(c, sym)) {
 		emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
 	}
 	return base_type
+}
+
+@(private = "file", require_results)
+_qualified_name_has_unresolved_alias_root :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	context_node: syntax.Node_Id,
+	qn: ^ast.Ts_Qualified_Name,
+) -> bool {
+	cur := ast.Ts_Type_Name(qn)
+	for _ in 0 ..< 64 {
+		switch n in cur {
+		case ^ast.Ts_Qualified_Name:
+			if n == nil {
+				return false
+			}
+			cur = n.left
+		case ^ast.Ident_Ref:
+			if n == nil {
+				return false
+			}
+			atom, ok := lookup_pb_atom(c, n.name)
+			if !ok {
+				return false
+			}
+			root_sym := binder.resolve_name(
+				c.pb,
+				file_id,
+				_lazy_lib_resolve_context(c, file_id, context_node),
+				atom,
+				binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
+			)
+			if root_sym == binder.SYMBOL_ID_NONE {
+				return false
+			}
+			root_sym = binder.get_canonical_symbol(c.pb, root_sym)
+			rs := binder.get_symbol(c.pb, root_sym)
+			return _is_unresolved_or_shorthand_alias_symbol(c, rs)
+		case ^ast.This_Expr:
+			return false
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)
@@ -323,6 +374,7 @@ _resolve_and_check_type_args_buf :: proc(
 						constraint     = ct.TYPE_NONE,
 						raw_constraint = raw_con,
 						mapper         = mapper,
+						to_decl_diags  = c.has_decl_diags && c.diags == &c.decl_diags,
 					})
 				} else {
 					inst_constraint := instantiate_type(c, raw_con, mapper)
@@ -503,7 +555,7 @@ _instantiate_type_alias_ref :: proc(
 	if decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
 		base_type := get_declared_type_of_symbol(c, sym.id)
 		if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 &&
-			base_type != ct.TYPE_ANY && base_type != ct.TYPE_ERROR {
+			base_type != ct.TYPE_ERROR {
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
 		}
 		return base_type
@@ -512,17 +564,24 @@ _instantiate_type_alias_ref :: proc(
 	tp_stack: [8]ct.Type_Id = ---
 	tparams: []ct.Type_Id
 	tp_heap: bool
-	if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, decl_file, decl_node.type_parameters) {
-		tparams, tp_heap = _register_type_param_shells_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
-		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
-			type_id   = ct.TYPE_NONE,
-			file_id   = decl_file,
-			node      = decl_node.type_parameters.id,
-			kind      = .Object_Type_Param_Bounds,
-			this_type = c.cur_this_type,
-		})
-	} else {
-		tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	{
+		tp_xf := _enter_cross_file_budget(c, decl_file)
+		save_tp_diags := c.diags
+		c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = decl_file, node = decl_node.id})
+		if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, decl_file, decl_node.type_parameters) {
+			tparams, tp_heap = _register_type_param_shells_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+			_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+				type_id   = ct.TYPE_NONE,
+				file_id   = decl_file,
+				node      = decl_node.type_parameters.id,
+				kind      = .Object_Type_Param_Bounds,
+				this_type = c.cur_this_type,
+			})
+		} else {
+			tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+		}
+		c.diags = save_tp_diags
+		_exit_cross_file_budget(c, tp_xf)
 	}
 	defer if tp_heap {
 		delete(tparams, c.heap_alloc)
@@ -803,17 +862,24 @@ _try_instantiate_alias_ref_with_mapper :: proc(
 	tp_stack: [8]ct.Type_Id = ---
 	tparams: []ct.Type_Id
 	tp_heap: bool
-	if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, decl_file, decl_node.type_parameters) {
-		tparams, tp_heap = _register_type_param_shells_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
-		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
-			type_id   = ct.TYPE_NONE,
-			file_id   = decl_file,
-			node      = decl_node.type_parameters.id,
-			kind      = .Object_Type_Param_Bounds,
-			this_type = c.cur_this_type,
-		})
-	} else {
-		tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	{
+		tp_xf := _enter_cross_file_budget(c, decl_file)
+		save_tp_diags := c.diags
+		c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = decl_file, node = decl_node.id})
+		if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, decl_file, decl_node.type_parameters) {
+			tparams, tp_heap = _register_type_param_shells_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+			_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+				type_id   = ct.TYPE_NONE,
+				file_id   = decl_file,
+				node      = decl_node.type_parameters.id,
+				kind      = .Object_Type_Param_Bounds,
+				this_type = c.cur_this_type,
+			})
+		} else {
+			tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+		}
+		c.diags = save_tp_diags
+		_exit_cross_file_budget(c, tp_xf)
 	}
 	defer if tp_heap {
 		delete(tparams, c.heap_alloc)
@@ -2008,6 +2074,10 @@ _type_from_import_type :: proc(
 		return ct.TYPE_ERROR
 	}
 	if base_type == ct.TYPE_ANY {
+		if n.type_arguments != nil && len(n.type_arguments.params) > 0 &&
+			!_is_unresolved_or_shorthand_alias_symbol(c, sym) {
+			emit_diag(c, file_id, n.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
+		}
 		return ct.TYPE_ANY
 	}
 
@@ -2051,7 +2121,7 @@ _instantiate_type_alias_with_args :: proc(
 	if decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
 		base_type := get_declared_type_of_symbol(c, sym.id)
 		if ta_node != nil && len(ta_node.params) > 0 &&
-			base_type != ct.TYPE_ANY && base_type != ct.TYPE_ERROR {
+			base_type != ct.TYPE_ERROR {
 			emit_diag(c, file_id, span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
 		}
 		return base_type
@@ -2060,17 +2130,24 @@ _instantiate_type_alias_with_args :: proc(
 	tp_stack: [8]ct.Type_Id = ---
 	tparams: []ct.Type_Id
 	tp_heap: bool
-	if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, decl_file, decl_node.type_parameters) {
-		tparams, tp_heap = _register_type_param_shells_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
-		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
-			type_id   = ct.TYPE_NONE,
-			file_id   = decl_file,
-			node      = decl_node.type_parameters.id,
-			kind      = .Object_Type_Param_Bounds,
-			this_type = c.cur_this_type,
-		})
-	} else {
-		tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	{
+		tp_xf := _enter_cross_file_budget(c, decl_file)
+		save_tp_diags := c.diags
+		c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = decl_file, node = decl_node.id})
+		if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, decl_file, decl_node.type_parameters) {
+			tparams, tp_heap = _register_type_param_shells_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+			_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+				type_id   = ct.TYPE_NONE,
+				file_id   = decl_file,
+				node      = decl_node.type_parameters.id,
+				kind      = .Object_Type_Param_Bounds,
+				this_type = c.cur_this_type,
+			})
+		} else {
+			tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+		}
+		c.diags = save_tp_diags
+		_exit_cross_file_budget(c, tp_xf)
 	}
 	defer if tp_heap {
 		delete(tparams, c.heap_alloc)

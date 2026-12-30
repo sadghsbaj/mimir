@@ -1249,12 +1249,13 @@ _check_string_mapping_arg_constraint :: proc(
 	}
 	if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
 		_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
-			file_id    = file_id,
-			span       = arg_span,
-			arg        = arg,
-			constraint = ct.TYPE_STRING,
-			code       = diag.DIAG_T_TYPE_ARG_CONSTRAINT,
-			tag        = "type_arg_constraint",
+			file_id       = file_id,
+			span          = arg_span,
+			arg           = arg,
+			constraint    = ct.TYPE_STRING,
+			code          = diag.DIAG_T_TYPE_ARG_CONSTRAINT,
+			tag           = "type_arg_constraint",
+			to_decl_diags = c.has_decl_diags && c.diags == &c.decl_diags,
 		})
 	} else {
 		if !is_type_assignable_to(c, arg, ct.TYPE_STRING) {
@@ -1322,12 +1323,13 @@ _check_template_literal_placeholder :: proc(
 	tmpl_con := _get_template_constraint_type(c)
 	if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
 		_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
-			file_id    = file_id,
-			span       = span,
-			arg        = ty,
-			constraint = tmpl_con,
-			code       = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
-			tag        = "template_placeholder_not_assignable",
+			file_id       = file_id,
+			span          = span,
+			arg           = ty,
+			constraint    = tmpl_con,
+			code          = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
+			tag           = "template_placeholder_not_assignable",
+			to_decl_diags = c.has_decl_diags && c.diags == &c.decl_diags,
 		})
 	} else {
 		if !is_type_assignable_to(c, ty, tmpl_con) {
@@ -2573,7 +2575,7 @@ _check_branch_type_ref :: proc(
 				c.diags = nil
 				base_t := get_declared_type_of_symbol(c, sym.id)
 				c.diags = saved_diags
-				if base_t != ct.TYPE_ANY && base_t != ct.TYPE_ERROR {
+				if base_t != ct.TYPE_ERROR {
 					emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
 				}
 			}

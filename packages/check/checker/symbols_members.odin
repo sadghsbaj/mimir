@@ -32,7 +32,7 @@ _create_interface_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Ty
 	// generic interfaces where a later declaration adds defaulted type parameters, e.g. `Foo<A>`
 	// merged with `Foo<A, B = undefined>`), and unify type-param symbols across ALL declarations.
 	best_tp_decl: ^ast.Ts_Type_Parameter_Declaration = nil
-	best_tp_file := binder.FILE_ID_NONE
+	best_tp_ref := binder.NODE_REF_NONE
 	best_tp_len := 0
 	if_it := binder.symbol_decl_iter(c.pb, sym)
 	for ref in binder.symbol_decl_next(&if_it) {
@@ -43,17 +43,15 @@ _create_interface_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Ty
 		if iface, ok := f.nodes[ref.node].(^ast.Ts_Interface_Declaration); ok && iface != nil {
 			if iface.type_parameters != nil && len(iface.type_parameters.params) > best_tp_len {
 				best_tp_decl = iface.type_parameters
-				best_tp_file = ref.file
+				best_tp_ref = ref
 				best_tp_len = len(iface.type_parameters.params)
 			}
 		}
 	}
 	if best_tp_decl != nil {
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, best_tp_file) {
-			c.diags = nil
-		}
-		_register_and_resolve_object_type_params(c, sym, obj_id, best_tp_file, best_tp_decl)
+		c.diags = _decl_diags_for_file(c, best_tp_ref)
+		_register_and_resolve_object_type_params(c, sym, obj_id, best_tp_ref.file, best_tp_decl)
 		c.diags = save_diags
 	}
 	return obj_id
@@ -80,9 +78,7 @@ _create_class_instance_shell :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> 
 		}
 		if cls, ok := f.nodes[ref.node].(^ast.Class_Node); ok && cls != nil {
 			save_diags := c.diags
-			if _should_suppress_diags_for_file(c, ref.file) {
-				c.diags = nil
-			}
+			c.diags = _decl_diags_for_file(c, ref)
 			outer_buf: [8]ct.Type_Id = ---
 			outer_tps: []ct.Type_Id
 			outer_heap := false
@@ -267,9 +263,7 @@ _resolve_merged_type_param_bounds :: proc(
 			continue
 		}
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, ref.file) {
-			c.diags = nil
-		}
+		c.diags = _decl_diags_for_file(c, ref)
 		// Resolve constraints before defaults so defaults referencing earlier params see their constraints.
 		for &param, idx in sec_tp_decl.params {
 			if idx >= len(canonical) {
@@ -316,6 +310,20 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	if (.Is_Constructor_Type in h.object_flags) && h.symbol != binder.SYMBOL_ID_NONE && _is_in_heritage_stack(c, h.symbol) {
 		return
 	}
+	// Isolate one-time cross-file declaration member resolution from `c.cur_file`'s budget.
+	obj_decl_file := binder.FILE_ID_NONE
+	if (.Reference not_in h.object_flags) && (.Instantiated not_in h.object_flags) {
+		if h.symbol != binder.SYMBOL_ID_NONE {
+			if osym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, h.symbol)); osym != nil && binder.symbol_has_decls(osym) {
+				obj_decl_file = binder.symbol_first_decl(osym).file
+			}
+		} else if odata := ct.store_object(&c.store, type_id); odata != nil {
+			obj_decl_file = odata.decl.file
+		}
+	}
+	xf_guard := _enter_cross_file_budget(c, obj_decl_file)
+	defer _exit_cross_file_budget(c, xf_guard)
+
 	// Mark resolving (NOT yet resolved) up-front so recursive cycles do not loop infinitely
 	// while re-entrant heritage merges detect that `type_id` is still incomplete!
 	h.object_flags += {.Members_Resolving}
@@ -326,12 +334,15 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	if h_done := ct.store_header(&c.store, type_id); h_done != nil {
 		h_done.object_flags -= {.Members_Resolving}
 		// If `type_id` is a generic `Type_Reference` or lazy `.Instantiated` anonymous object
-		// whose `target` is STILL mid-resolution on the active stack, leave `.Members_Resolved`
-		// unset so a subsequent lookup or replayed heritage merge completes all remaining members!
+		// whose `target` is STILL mid-resolution on the active stack OR awaiting a pending
+		// heritage merge, leave `.Members_Resolved` unset and record `type_id` so draining
+		// `pending_heritage_merges` invalidates any stale materialization.
 		target_incomplete := false
 		if (.Reference in h_done.object_flags) || (.Instantiated in h_done.object_flags) {
 			if ref_obj := ct.store_object(&c.store, type_id); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
 				if th := ct.store_header(&c.store, ref_obj.target); th != nil && (.Members_Resolving in th.object_flags) {
+					target_incomplete = true
+				} else if len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, ref_obj.target) {
 					target_incomplete = true
 				}
 			}
@@ -341,6 +352,8 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			if (.Instantiated in h_done.object_flags) && (.Reference not_in h_done.object_flags) {
 				h_done.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
 			}
+		} else {
+			_record_pending_ref_rematerialization(c, type_id)
 		}
 	}
 	c.members_resolving_depth -= 1
@@ -352,12 +365,21 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	// Validate explicit TS 4.7 `in` / `out` variance annotations ONCE per generic interface or class
 	// after `.Members_Resolved` is set and heritage merges are complete.
-	if c.diags != nil {
+	if c.diags != nil || c.has_decl_diags {
 		if h_var := ct.store_header(&c.store, type_id); h_var != nil && h_var.kind == .Object &&
 			(.Reference not_in h_var.object_flags) &&
 			((.Interface in h_var.object_flags) || (.Class in h_var.object_flags)) {
 			if obj_var := ct.store_object(&c.store, type_id); obj_var != nil && len(ct.object_type_params(&c.store, obj_var)) > int(obj_var.outer_type_param_count) {
-				_check_explicit_variance_annotations(c, binder.FILE_ID_NONE, type_id)
+				save_var_diags := c.diags
+				if h_var.symbol != binder.SYMBOL_ID_NONE {
+					if vsym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, h_var.symbol)); vsym != nil && binder.symbol_has_decls(vsym) {
+						c.diags = _decl_diags_for_file(c, binder.symbol_first_decl(vsym))
+					}
+				}
+				if c.diags != nil {
+					_check_explicit_variance_annotations(c, binder.FILE_ID_NONE, type_id)
+				}
+				c.diags = save_var_diags
 			}
 		}
 	}
@@ -400,6 +422,46 @@ _ref_target_of :: proc "contextless" (c: ^Checker, type_id: ct.Type_Id) -> ct.Ty
 }
 
 @(private = "file")
+_record_pending_ref_rematerialization :: proc(c: ^Checker, ref_id: ct.Type_Id) {
+	if c == nil || ref_id == ct.TYPE_NONE {
+		return
+	}
+	for existing in c.pending_ref_rematerializations {
+		if existing == ref_id {
+			return
+		}
+	}
+	if _, err := append(&c.pending_ref_rematerializations, ref_id); err != nil {
+		c.oom = true
+	}
+}
+
+@(private = "file")
+_invalidate_pending_refs_for_target :: proc(c: ^Checker, target_id: ct.Type_Id) {
+	if c == nil || target_id == ct.TYPE_NONE || len(c.pending_ref_rematerializations) == 0 {
+		return
+	}
+	keep_pending := _has_pending_heritage_dst(c, target_id)
+	write_i := 0
+	for ref_id in c.pending_ref_rematerializations {
+		obj := ct.store_object(&c.store, ref_id)
+		if obj != nil && obj.target == target_id {
+			if rh := ct.store_header(&c.store, ref_id); rh != nil {
+				rh.object_flags -= {.Members_Resolved, .Base_Types_Resolved}
+			}
+			if keep_pending {
+				c.pending_ref_rematerializations[write_i] = ref_id
+				write_i += 1
+			}
+		} else {
+			c.pending_ref_rematerializations[write_i] = ref_id
+			write_i += 1
+		}
+	}
+	resize(&c.pending_ref_rematerializations, write_i)
+}
+
+@(private = "file")
 _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) {
 	// Propagate transitively: if `B` waited on `A` (or `A<T...>`), and `C` waited on `B`,
 	// replay `B <- entry.base` then `C <- entry.base`.
@@ -434,6 +496,7 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 
 		for pair in ready {
 			_merge_base_type_into_object(c, pair.dst, pair.base)
+			_invalidate_pending_refs_for_target(c, pair.dst)
 			already_queued := false
 			for w in worklist {
 				if w == pair.dst {
@@ -469,7 +532,12 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 		copy(batch, c.pending_constraint_checks[:])
 		clear(&c.pending_constraint_checks)
 		for chk in batch {
+			save_chk_diags := c.diags
+			if chk.to_decl_diags && c.has_decl_diags {
+				c.diags = &c.decl_diags
+			}
 			if c.diags == nil {
+				c.diags = save_chk_diags
 				continue
 			}
 			con := chk.constraint
@@ -477,6 +545,7 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 				con = instantiate_type(c, chk.raw_constraint, chk.mapper) if chk.mapper != ct.MAPPER_ID_NONE else chk.raw_constraint
 			}
 			if con == ct.TYPE_NONE || con == ct.TYPE_ERROR || con == ct.TYPE_ANY {
+				c.diags = save_chk_diags
 				continue
 			}
 			check_con := get_type_with_this_argument(c, con, chk.arg)
@@ -493,6 +562,7 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 					err_tag,
 				)
 			}
+			c.diags = save_chk_diags
 		}
 		delete(batch, c.heap_alloc)
 	}
@@ -726,9 +796,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		defer c.cur_this_type = save_this
 
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, obj.decl.file) {
-			c.diags = nil
-		}
+		c.diags = _decl_diags_for_file(c, obj.decl)
 		defer c.diags = save_diags
 
 		decl_file := obj.decl.file
@@ -836,9 +904,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 				continue
 			}
 			save_diags := c.diags
-			if _should_suppress_diags_for_file(c, ref.file) {
-				c.diags = nil
-			}
+			c.diags = _decl_diags_for_file(c, ref)
 			_populate_class_instance_members(c, ref.file, mb_mark, d, sym.id, &deferred_class)
 			c.diags = save_diags
 		}
@@ -858,9 +924,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			continue
 		}
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, ref.file) {
-			c.diags = nil
-		}
+		c.diags = _decl_diags_for_file(c, ref)
 		_populate_interface_body_signatures(c, ref.file, mb_mark, d)
 		c.diags = save_diags
 	}
@@ -885,8 +949,15 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	// Validate declaration-merging invariants (TS2428 type-parameter list identity & TS2717/TS2687 property conflicts).
 	// Fast O(1) skip for single-declaration symbols and when diagnostics are disabled.
-	if binder.symbol_has_multiple_decls(sym) && c.diags != nil {
-		_check_merged_type_declarations(c, type_id, sym)
+	if binder.symbol_has_multiple_decls(sym) && (c.diags != nil || c.has_decl_diags) {
+		save_m_diags := c.diags
+		if binder.symbol_has_decls(sym) {
+			c.diags = _decl_diags_for_file(c, binder.symbol_first_decl(sym))
+		}
+		if c.diags != nil {
+			_check_merged_type_declarations(c, type_id, sym)
+		}
+		c.diags = save_m_diags
 	}
 }
 
@@ -1198,9 +1269,7 @@ _resolve_heritage_for_symbol :: proc(
 			continue
 		}
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, ref.file) {
-			c.diags = nil
-		}
+		c.diags = _decl_diags_for_file(c, ref)
 		for ext in d.extends {
 			if ext == nil {
 				continue
@@ -1265,6 +1334,14 @@ _resolve_heritage_expr_as_type :: proc(
 			}
 			return base_decl
 		}
+		// Unresolved import `.Alias` (missing module) in an interface `extends` clause:
+		// do NOT fall through to value `check_expr` (stops spurious T3119 `type_only_import_as_value`
+		// on `import type { Coords } from 'missing'; interface Pos extends Coords`).
+		if !is_class_extends && bs != nil && (.Alias in bs.flags) {
+			return ct.TYPE_ERROR
+		}
+	} else if !is_class_extends && _heritage_expr_has_unresolved_alias_root(c, file_id, context_node, expr) {
+		return ct.TYPE_ERROR
 	}
 
 	// Fallback: evaluate `extends expr` as a value expression (including generic mixin `Base: TBase`,
@@ -1427,6 +1504,48 @@ _instantiate_heritage_ctor_return :: proc(
 		}
 	}
 	return ret_t
+}
+
+@(private = "file", require_results)
+_heritage_expr_has_unresolved_alias_root :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	context_node: syntax.Node_Id,
+	expr: ast.Expr,
+) -> bool {
+	cur := ast.expr_without_parens(expr)
+	for _ in 0 ..< 32 {
+		#partial switch e in cur {
+		case ^ast.Static_Member_Expr:
+			if e == nil {
+				return false
+			}
+			cur = ast.expr_without_parens(e.object)
+		case ^ast.Ident_Ref:
+			if e == nil {
+				return false
+			}
+			atom, ok := lookup_pb_atom(c, e.name)
+			if !ok {
+				return false
+			}
+			root_sym := binder.resolve_name(
+				c.pb,
+				file_id,
+				context_node,
+				atom,
+				binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
+			)
+			if root_sym == binder.SYMBOL_ID_NONE {
+				return false
+			}
+			rs := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, root_sym))
+			return _is_unresolved_or_shorthand_alias_symbol(c, rs)
+		case:
+			return false
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

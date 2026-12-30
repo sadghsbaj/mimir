@@ -2049,10 +2049,6 @@ _relate_deferred_conditionals :: proc(
 		return .True
 	}
 
-	if s_data.is_distributive != t_data.is_distributive {
-		return .False
-	}
-
 	// Roll back coinductive `maybe_keys` and `had_unreliable_cutoff` on EVERY `.False` return
 	// so failed speculative deferred-conditional probes never poison subsequent relation checks.
 	saved_maybe := len(c.relater.maybe_keys)

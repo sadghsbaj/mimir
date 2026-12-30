@@ -3164,8 +3164,8 @@ _could_contain_type_vars_mapper :: proc(
 	return false
 }
 
-// Erase a generic source signature's type parameters to their base constraints (or `any` when unconstrained,
-// matching `tsgo`'s `getErasedSignature` so unconstrained generic params never pollute inference with `unknown`).
+// Erase a generic source signature's type parameters to their base constraints (or `unknown` when
+// unconstrained, matching `tsgo`'s `getBaseSignature` during `inferFromSignatures`).
 @(private = "package", require_results)
 _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig_Id {
 	sig := ct.store_signature(&c.store, sig_id)
@@ -3226,7 +3226,7 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 			}
 			reps[i] = con
 		} else {
-			reps[i] = ct.TYPE_ANY
+			reps[i] = ct.TYPE_UNKNOWN
 		}
 	}
 	mapper, m_err := ct.make_array_mapper(&c.store, tps, reps)
@@ -3237,7 +3237,7 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 }
 
 // Erase a generic target signature's local type parameters (that are not active inference targets)
-// to `any`, matching `tsgo`'s `getErasedSignature` during `inferFromSignatures`.
+// to `unknown`, matching `tsgo`'s `getErasedSignature` during `inferFromSignatures`.
 @(private = "package", require_results)
 _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Inference_Info) -> ct.Sig_Id {
 	sig := ct.store_signature(&c.store, sig_id)
@@ -3268,7 +3268,7 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 		}
 		if n < len(locals) {
 			locals[n] = tp
-			reps[n] = ct.TYPE_ANY
+			reps[n] = ct.TYPE_UNKNOWN
 			n += 1
 		}
 	}

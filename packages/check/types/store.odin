@@ -3072,12 +3072,9 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 						}
 						if can_front_cache && !has_unresolved_obj {
 							for um in u_members {
-								if int(um) < paged_pool_len(&s.headers) {
-									uh := paged_pool_get(&s.headers, int(um))
-									if uh.kind == .Object && (.Members_Resolved not_in uh.object_flags) {
-										has_unresolved_obj = true
-										break
-									}
+								if _contains_unresolved_object(s, um, 0) {
+									has_unresolved_obj = true
+									break
 								}
 							}
 						}
@@ -3127,6 +3124,34 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 		}
 	}
 	return result, nil
+}
+
+@(private = "file", require_results)
+_contains_unresolved_object :: proc(s: ^Type_Store, id: Type_Id, depth: int) -> bool {
+	if int(id) >= paged_pool_len(&s.headers) {
+		return false
+	}
+	if depth >= 8 {
+		return true
+	}
+	h := paged_pool_get(&s.headers, int(id))
+	#partial switch h.kind {
+	case .Object:
+		return .Members_Resolved not_in h.object_flags
+	case .Union:
+		for m in paged_pool_get(&s.unions, int(h.payload_idx)).types {
+			if _contains_unresolved_object(s, m, depth + 1) {
+				return true
+			}
+		}
+	case .Intersection:
+		for m in paged_pool_get(&s.intersections, int(h.payload_idx)).types {
+			if _contains_unresolved_object(s, m, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

@@ -2812,6 +2812,9 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 
 	check_feature_globals := has_lib_dir || !p.options.no_lib
 	fixed_type_only_merge := false
+	emitted_iterable_iter := false
+	emitted_disposable := false
+	emitted_async_disposable := false
 
 	for &meta in p.files {
 		if meta.kind == .Lib || meta.is_declaration_file || meta.is_external_lib || meta.prog == nil {
@@ -2824,8 +2827,10 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 		src_id := meta.sf.id if meta.sf != nil else sp.SOURCE_ID_NONE
 
 		// 2. TS2318 for feature-specific globals (generators -> IterableIterator/Generator; using -> Disposable).
+		// Emit each missing global type at most once per program, matching `tsgo` TS2318.
 		if check_feature_globals {
-			if f.has_untyped_sync_generator && !_pb_has_global_symbol(pb, "Generator") && !_pb_has_global_symbol(pb, "IterableIterator") {
+			if !emitted_iterable_iter && f.has_untyped_sync_generator && !_pb_has_global_symbol(pb, "Generator") && !_pb_has_global_symbol(pb, "IterableIterator") {
+				emitted_iterable_iter = true
 				diag.bag_push(&p.diags, diag.Diagnostic{
 					span      = sp.SPAN_EMPTY,
 					source_id = src_id,
@@ -2836,7 +2841,8 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 					found     = "IterableIterator",
 				})
 			}
-			if f.has_using_decl && !_pb_has_global_symbol(pb, "Disposable") {
+			if !emitted_disposable && f.has_using_decl && !_pb_has_global_symbol(pb, "Disposable") {
+				emitted_disposable = true
 				diag.bag_push(&p.diags, diag.Diagnostic{
 					span      = sp.SPAN_EMPTY,
 					source_id = src_id,
@@ -2847,17 +2853,32 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 					found     = "Disposable",
 				})
 			}
-			if f.has_await_using_decl && (!_pb_has_global_symbol(pb, "AsyncDisposable") || !_pb_has_global_symbol(pb, "Disposable")) {
-				missing := "AsyncDisposable" if !_pb_has_global_symbol(pb, "AsyncDisposable") else "Disposable"
-				diag.bag_push(&p.diags, diag.Diagnostic{
-					span      = sp.SPAN_EMPTY,
-					source_id = src_id,
-					code      = diag.DIAG_T_CANNOT_FIND_NAME,
-					severity  = .Error,
-					tag       = "cannot_find_global_type",
-					expected  = "global type",
-					found     = missing,
-				})
+			if f.has_await_using_decl {
+				if !_pb_has_global_symbol(pb, "AsyncDisposable") {
+					if !emitted_async_disposable {
+						emitted_async_disposable = true
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = sp.SPAN_EMPTY,
+							source_id = src_id,
+							code      = diag.DIAG_T_CANNOT_FIND_NAME,
+							severity  = .Error,
+							tag       = "cannot_find_global_type",
+							expected  = "global type",
+							found     = "AsyncDisposable",
+						})
+					}
+				} else if !emitted_disposable && !_pb_has_global_symbol(pb, "Disposable") {
+					emitted_disposable = true
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = sp.SPAN_EMPTY,
+						source_id = src_id,
+						code      = diag.DIAG_T_CANNOT_FIND_NAME,
+						severity  = .Error,
+						tag       = "cannot_find_global_type",
+						expected  = "global type",
+						found     = "Disposable",
+					})
+				}
 			}
 		}
 

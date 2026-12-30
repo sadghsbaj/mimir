@@ -74,7 +74,7 @@ _expr_needs_contextual_type :: proc "contextless" (expr: ast.Expr, depth: int = 
 		if e == nil {
 			return false
 		}
-		if len(e.arguments) == 0 && (e.type_arguments == nil || len(e.type_arguments.params) == 0) {
+		if e.type_arguments == nil || len(e.type_arguments.params) == 0 {
 			return true
 		}
 		callee := ast.expr_without_parens(e.callee)
@@ -258,7 +258,8 @@ _check_function_expr :: proc(
 	}
 	ctx_sig := ct.SIG_ID_NONE
 	if contextual != ct.TYPE_NONE &&
-		_fn_needs_contextual_sig(fn.params, fn.this_param, fn.return_type, fn.body, nil, false, .Generator in fn.flags) {
+		(_fn_needs_contextual_sig(fn.params, fn.this_param, fn.return_type, fn.body, nil, false, .Generator in fn.flags) ||
+			(fn.return_type == nil && fn.type_parameters == nil)) {
 		ctx_sig = _extract_contextual_call_sig(c, contextual, _count_required_formal_params(fn.params))
 	}
 	sig_id := _build_and_check_fn_like(
@@ -304,7 +305,8 @@ _check_arrow_expr :: proc(
 	}
 	ctx_sig := ct.SIG_ID_NONE
 	if contextual != ct.TYPE_NONE &&
-		_fn_needs_contextual_sig(e.params, nil, e.return_type, body_block, body_expr, true, false) {
+		(_fn_needs_contextual_sig(e.params, nil, e.return_type, body_block, body_expr, true, false) ||
+			(e.return_type == nil && e.type_parameters == nil)) {
 		ctx_sig = _extract_contextual_call_sig(c, contextual, _count_required_formal_params(e.params))
 	}
 	sig_id := _build_and_check_fn_like(
@@ -427,11 +429,41 @@ _contextual_overloads_have_identical_tparams :: proc(c: ^Checker, sigs: []ct.Sig
 }
 
 @(private = "file", require_results)
+_unwrap_contextual_callable_type :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	cur := t
+	for _ in 0 ..< 6 {
+		if cur == ct.TYPE_NONE {
+			break
+		}
+		k := ct.store_kind(&c.store, cur)
+		if k == .Indexed_Access {
+			next := get_indexed_access_base_constraint(c, cur)
+			if next == ct.TYPE_NONE || next == cur || next == ct.TYPE_UNKNOWN {
+				break
+			}
+			cur = next
+			continue
+		}
+		if k == .Type_Parameter || k == .Substitution || k == .Conditional {
+			next := get_base_constraint_type(c, cur)
+			if next == ct.TYPE_NONE || next == cur || next == ct.TYPE_UNKNOWN {
+				break
+			}
+			cur = next
+			continue
+		}
+		break
+	}
+	return cur
+}
+
+@(private = "file", require_results)
 _pick_contextual_call_sig_from_type :: proc(
 	c: ^Checker,
-	t: ct.Type_Id,
+	t_in: ct.Type_Id,
 	req_params: int,
 ) -> ct.Sig_Id {
+	t := _unwrap_contextual_callable_type(c, t_in)
 	if h := ct.store_header(&c.store, t); h != nil && h.kind == .Object {
 		if .Members_Resolved not_in h.object_flags {
 			ensure_object_members_resolved(c, t)
@@ -468,12 +500,13 @@ _pick_contextual_call_sig_from_type :: proc(
 @(private = "package", require_results)
 _extract_contextual_call_sig :: proc(
 	c: ^Checker,
-	contextual: ct.Type_Id,
+	contextual_in: ct.Type_Id,
 	req_params: int = 0,
 ) -> ct.Sig_Id {
-	if contextual == ct.TYPE_NONE {
+	if contextual_in == ct.TYPE_NONE {
 		return ct.SIG_ID_NONE
 	}
+	contextual := _unwrap_contextual_callable_type(c, contextual_in)
 	h := ct.store_header(&c.store, contextual)
 	if h == nil {
 		return ct.SIG_ID_NONE
@@ -807,6 +840,8 @@ _build_and_check_fn_like :: proc(
 	if expected_ret == ct.TYPE_NONE && ctx_ret != ct.TYPE_NONE && (ctx_ret != ct.TYPE_VOID || is_async) {
 		expected_ret = ctx_ret
 	}
+	is_void_ctx_cb := explicit_ret == ct.TYPE_VOID ||
+		(has_ctx_sig && ctx_ret != ct.TYPE_NONE && unwrap_awaited_type(c, ctx_ret) == ct.TYPE_VOID)
 
 	// Check body (expression arrow or block body).
 	actual_ret := explicit_ret
@@ -815,9 +850,12 @@ _build_and_check_fn_like :: proc(
 		if is_async && body_ctx != ct.TYPE_NONE {
 			body_ctx = unwrap_awaited_type(c, body_ctx)
 		}
+		save_ret := c.cur_return_type
 		save_async := c.in_async
+		c.cur_return_type = ct.TYPE_VOID if (expected_ret == ct.TYPE_NONE && is_void_ctx_cb) else expected_ret
 		c.in_async = is_async
 		expr_t := check_expr(c, file_id, body_expr, body_ctx)
+		c.cur_return_type = save_ret
 		c.in_async = save_async
 
 		if explicit_ret != ct.TYPE_NONE {
@@ -848,7 +886,7 @@ _build_and_check_fn_like :: proc(
 		save_this := c.cur_this_type
 		save_non_arrow := c.in_non_arrow_fn
 
-		c.cur_return_type = expected_ret
+		c.cur_return_type = ct.TYPE_VOID if (expected_ret == ct.TYPE_NONE && is_void_ctx_cb) else expected_ret
 		c.cur_inferred_returns = &returns if explicit_ret == ct.TYPE_NONE else nil
 		c.in_async = is_async
 		c.in_generator = is_gen
@@ -903,7 +941,7 @@ _build_and_check_fn_like :: proc(
 				} else {
 					raw = u
 				}
-			} else if !is_gen && stmt_list_terminates_with_flow(c, file_id, body_block.statements) {
+			} else if stmt_list_terminates_with_flow(c, file_id, body_block.statements) {
 				raw = ct.TYPE_NEVER
 			}
 			if is_gen {

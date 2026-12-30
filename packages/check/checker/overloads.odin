@@ -464,11 +464,17 @@ _resolve_failed_overload_fallback :: proc(
 
 	// Check arguments once for inner errors (providing fallback param context to context-sensitive args
 	// so callbacks do not cascade spurious `implicit_any_param` diagnostics).
+	first_unbounded_spread_span: sp.Span
+	has_unbounded_spread_arg := false
 	param_idx := arg_offset
 	for arg in args {
 		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
-				_ = check_expr(c, file_id, a.argument)
+				st := check_expr(c, file_id, a.argument)
+				if !has_unbounded_spread_arg && _is_unbounded_spread_type(c, st) {
+					first_unbounded_spread_span = a.span
+					has_unbounded_spread_arg = true
+				}
 			}
 		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			arg_ctx := ct.TYPE_NONE
@@ -482,11 +488,32 @@ _resolve_failed_overload_fallback :: proc(
 		}
 	}
 
-	err_span := call_span
-	if !has_spread && len(args) > 0 {
-		err_span = _find_common_failing_overload_arg_span(c, file_id, call_span, ordered, ta_count, args, arg_offset)
+	// Pool R3: When an overloaded call fails and ALL overloads lack an unbounded rest parameter
+	// while the call contains a non-tuple unbounded spread argument (`...arr`), report TS2556
+	// (`spread_not_tuple_or_rest`) on the spread argument's span so `// @ts-expect-error` right
+	// above `...arr` is consumed cleanly (matching `tsgo`).
+	all_lack_rest := has_unbounded_spread_arg
+	if all_lack_rest {
+		for sid in ordered {
+			if s_ptr := ct.store_signature(&c.store, sid); s_ptr != nil {
+				s_copy := s_ptr^
+				_, _, eunb := _sig_call_effective_arity(c, &s_copy)
+				if eunb {
+					all_lack_rest = false
+					break
+				}
+			}
+		}
 	}
-	emit_diag(c, file_id, err_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
+	if all_lack_rest {
+		emit_diag(c, file_id, first_unbounded_spread_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "spread_not_tuple_or_rest")
+	} else {
+		err_span := call_span
+		if !has_spread && len(args) > 0 {
+			err_span = _find_common_failing_overload_arg_span(c, file_id, call_span, ordered, ta_count, args, arg_offset)
+		}
+		emit_diag(c, file_id, err_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
+	}
 	if !has_inst_sig {
 		return ct.TYPE_ERROR
 	}
@@ -512,6 +539,18 @@ _resolve_failed_overload_fallback :: proc(
 		}
 	}
 	return ret_t
+}
+
+@(private = "file", require_results)
+_is_unbounded_spread_type :: proc(c: ^Checker, st: ct.Type_Id) -> bool {
+	if st == ct.TYPE_NONE || st == ct.TYPE_ANY || st == ct.TYPE_ERROR || st == ct.TYPE_NEVER {
+		return false
+	}
+	if ct.store_kind(&c.store, st) == .Tuple {
+		tup := ct.store_tuple(&c.store, st)
+		return tup != nil && ((.Rest in tup.combined_flags) || (.Variadic in tup.combined_flags))
+	}
+	return true
 }
 
 @(private = "file", require_results)

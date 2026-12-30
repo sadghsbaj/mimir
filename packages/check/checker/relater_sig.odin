@@ -967,6 +967,19 @@ _relate_type_level_deferred :: proc(
 			}
 			c.relater.had_unreliable_cutoff = saved_unreliable
 		}
+		// Homomorphic mapped type over an intersection (`Required<Update<Base, P>> <: Base`,
+		// `Required<Update<T, { a: "hi" }>> <: Base`, etc.) where `optional_mod != .Add`.
+		if kind != .Identity && tk == .Object {
+			saved_maybe := len(c.relater.maybe_keys)
+			saved_unreliable := c.relater.had_unreliable_cutoff
+			if r := _relate_homomorphic_mapped_intersection_to_object(c, source, target, kind); r != .False {
+				return r
+			}
+			if len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			c.relater.had_unreliable_cutoff = saved_unreliable
+		}
 		// Deferred / non-homomorphic mapped type `{ [P in C]: Template }` assigned to an index-signature
 		// target (e.g. `{ [P in allKeys<T>]?: string[] } <: { [k: string]: string[] | undefined }` or
 		// `{ [k in keyof S & string]: k } <: Readonly<Record<string, string | number>>`).
@@ -1223,6 +1236,44 @@ _relate_type_level_deferred :: proc(
 			if default_c != source && default_c != base_c && default_c != ct.TYPE_NONE && default_c != ct.TYPE_UNKNOWN {
 				return _relate_types(c, default_c, target, kind, false, in_target_intersection = in_target_intersection)
 			}
+		}
+		// 5c. Distributive `Exclude<X, E>` (`X extends E ? never : X`) with a concrete/non-instantiable
+		//     exclusion `E` (e.g. `Exclude<TP[K], undefined>` where `base(TP[K]) = Logic | undefined`):
+		//     soundly filter out union members of `base(X)` assignable to `E` (`Logic | undefined -> Logic`).
+		if kind != .Identity && kind != .Comparable && !cond_has_infer {
+			saved_maybe := len(c.relater.maybe_keys)
+			saved_unreliable := c.relater.had_unreliable_cutoff
+			if r_excl := _relate_distributive_exclude_conditional(c, source, target, kind, in_target_intersection); r_excl != .False {
+				return r_excl
+			}
+			if len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			c.relater.had_unreliable_cutoff = saved_unreliable
+		}
+		// 5d. General branch-by-branch fallback for deferred conditionals without `infer` params:
+		//     if BOTH the narrowed true branch AND false branch independently relate to `target`
+		//     (e.g. `K extends keyof TP ? ({} extends Pick<TP, K> ? TD[K] | Exclude<TP[K], undefined> : Exclude<TP[K], undefined>) : TD[K]`
+		//     against `Logic`), then the conditional soundly relates to `target`!
+		//     Cycle protection is already active via `_relate_type_level`'s `active_deferred`/`source_stack`.
+		if kind != .Identity && kind != .Comparable && !cond_has_infer {
+			saved_maybe := len(c.relater.maybe_keys)
+			saved_unreliable := c.relater.had_unreliable_cutoff
+			t_br := get_conditional_true_type(c, source)
+			f_br := get_conditional_false_type(c, source)
+			if t_br != ct.TYPE_NONE && t_br != source && f_br != ct.TYPE_NONE && f_br != source {
+				rt := _relate_types(c, t_br, target, kind, false, in_target_intersection = in_target_intersection)
+				if rt != .False {
+					rf := _relate_types(c, f_br, target, kind, false, in_target_intersection = in_target_intersection)
+					if rf != .False {
+						return ct.ternary_and(rt, rf)
+					}
+				}
+			}
+			if len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			c.relater.had_unreliable_cutoff = saved_unreliable
 		}
 	}
 	if tk == .Conditional {
@@ -2108,20 +2159,34 @@ _eval_homomorphic_mapped_base_constraint :: proc(c: ^Checker, mapped_id, target:
 	// 1. For a Type_Parameter homomorphic source with a concrete base constraint (e.g.
 	//    `Props extends Record<string, any>` or `T extends [string, number]`), try substituting
 	//    `s_src -> base_src` so concrete objects and fixed tuples preserve their exact shape!
+	//    CRITICAL SOUNDNESS: when `optional_mod == .Remove` (`Required<P>`), NEVER let `-?` turn
+	//    optional properties of `base_src` into required properties (`P extends Partial<Base>` could
+	//    be instantiated as `{}`, where `Required<{}> = {}` is NOT assignable to `Base`!).
 	if s_kind == .Type_Parameter {
 		base_src := get_base_constraint_type(c, s_src)
 		if base_src == s_src || base_src == ct.TYPE_NONE || base_src == ct.TYPE_ERROR || base_src == ct.TYPE_UNKNOWN {
 			return ct.TYPE_NONE
 		}
+		mapped_for_base := mapped_id
+		if smd_base := ct.store_mapped(&c.store, mapped_id); smd_base != nil && smd_base.optional_mod == .Remove {
+			md_copy := smd_base^
+			md_copy.optional_mod = .None
+			md_copy.resolved_object = ct.TYPE_NONE
+			if m_id, m_err := ct.make_mapped_type(&c.store, md_copy); m_err == nil && m_id != ct.TYPE_NONE {
+				mapped_for_base = m_id
+			} else {
+				return ct.TYPE_NONE
+			}
+		}
 		sm, _ := ct.make_simple_mapper(&c.store, s_src, base_src)
-		inst := instantiate_type(c, mapped_id, sm)
-		if inst != ct.TYPE_NONE && inst != mapped_id {
+		inst := instantiate_type(c, mapped_for_base, sm)
+		if inst != ct.TYPE_NONE && inst != mapped_id && inst != mapped_for_base {
 			res := resolve_mapped_type(c, inst)
 			if res != ct.TYPE_NONE && res != mapped_id && ct.store_kind(&c.store, res) != .Mapped {
 				return res
 			}
 			if is_arr_base, orig_ro := _is_array_or_tuple_base_for_mapped(c, base_src); is_arr_base {
-				return _make_homomorphic_mapped_array_base(c, mapped_id, s_src, orig_target, base_src, orig_ro)
+				return _make_homomorphic_mapped_array_base(c, mapped_for_base, s_src, orig_target, base_src, orig_ro)
 			}
 			return inst
 		}
@@ -2601,9 +2666,25 @@ _relate_erased_ref_signatures :: proc(
 	if ssig0.is_abstract && !tsig0.is_abstract && kind != .Comparable {
 		return .False
 	}
-	if t_mapper == ct.MAPPER_ID_NONE && kind != .Identity && _is_top_signature(c, tsig0) &&
-		!(kind == .Strict_Subtype && tsig0.return_type == ct.TYPE_UNKNOWN && ssig0.return_type == ct.TYPE_ANY) {
-		return .True
+	if t_mapper == ct.MAPPER_ID_NONE && kind != .Identity && _is_top_signature(c, tsig0) {
+		top_ok := true
+		if kind == .Strict_Subtype && tsig0.return_type == ct.TYPE_UNKNOWN {
+			s_ret := ssig0.return_type
+			if s_mapper != ct.MAPPER_ID_NONE && s_ret >= ct.TYPE_FIRST_DYNAMIC && could_contain_type_variables(c, s_ret) {
+				s_ret = instantiate_type(c, s_ret, s_mapper)
+				// Re-fetch `tsig0` in case `instantiate_type` grew `c.store.signatures`.
+				tsig0 = ct.store_signature(&c.store, raw_tsig)
+				if tsig0 == nil {
+					return .False
+				}
+			}
+			if s_ret == ct.TYPE_ANY {
+				top_ok = false
+			}
+		}
+		if top_ok {
+			return .True
+		}
 	}
 	if !tsig0.has_rest && _raw_sig_exceeds_fixed_arity(&c.store, raw_ssig, len(tsig0.params)) {
 		return .False
@@ -3871,4 +3952,536 @@ _mappers_structurally_equal :: #force_inline proc "contextless" (
 	_depth: int,
 ) -> bool {
 	return m1 == m2
+}
+
+// =============================================================================
+// Pool D2: Homomorphic Mapped Types Over Intersections (`Required<Update<...>>`)
+// =============================================================================
+
+@(private = "file")
+_Hom_Inter_Omit_Info :: struct {
+	is_omit:        bool,
+	x_type:         ct.Type_Id,
+	omit_keys:      ct.Type_Id,
+	complement_idx: int,
+}
+
+@(private = "file", require_results)
+_hom_inter_lookup_prop_or_index :: proc(
+	c: ^Checker,
+	obj_t: ct.Type_Id,
+	k_atom: str.Atom,
+	k_lit: ct.Type_Id,
+) -> (prop_t: ct.Type_Id, is_opt: bool, found: bool) {
+	if p, ok := get_property_of_type(c, obj_t, k_atom); ok {
+		return p.type_id, .Optional in p.flags, true
+	}
+	if ct.store_kind(&c.store, obj_t) == .Object {
+		if idx_val, has_str := get_index_value_of_type(c, obj_t, ct.TYPE_STRING); has_str {
+			return idx_val, false, true
+		}
+		if k_lit != ct.TYPE_NONE {
+			if idx_val, has_k := get_index_value_of_type(c, obj_t, k_lit); has_k {
+				return idx_val, false, true
+			}
+		}
+	}
+	return ct.TYPE_NONE, false, false
+}
+
+// Relate a deferred homomorphic mapped type `source = { [K in keyof S](-?): S[K] }` where `S`
+// is an `.Intersection` (`A & B`, e.g. `Required<Update<Base, P>>` or `Required<Update<T, { a: "hi" }>>`)
+// against a concrete `.Object` target.
+@(private = "file", require_results)
+_relate_homomorphic_mapped_intersection_to_object :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	smd := ct.store_mapped(&c.store, source)
+	if smd == nil {
+		return .False
+	}
+	s_md := smd^
+	if s_md.name_type != ct.TYPE_NONE || s_md.optional_mod == .Add ||
+		(kind == .Strict_Subtype && s_md.readonly_mod == .Add) {
+		return .False
+	}
+	// Locate the homomorphic intersection source `S` either via `_get_homomorphic_mapped_source`
+	// (when `constraint_type` is still `.Index(S)`) OR via identity template `S[P]` when `keyof (A & B)`
+	// was eagerly evaluated to a union `keyof A | keyof B` (e.g. `Required<Update<Base, P>>`).
+	s_src := ct.TYPE_NONE
+	if hm_src, hm_orig, hm_ok := _get_homomorphic_mapped_source(c, source); hm_ok &&
+		hm_src != ct.TYPE_NONE && ct.store_kind(&c.store, hm_src) == .Intersection &&
+		_is_identity_homomorphic_template(c, s_md, hm_src, hm_orig) {
+		s_src = hm_src
+	} else if s_md.template_type != ct.TYPE_NONE {
+		s_tmpl := instantiate_type(c, s_md.template_type, s_md.mapper)
+		if ct.store_kind(&c.store, s_tmpl) == .Indexed_Access {
+			if sia := ct.store_indexed_access(&c.store, s_tmpl); sia != nil &&
+				sia.index_type == s_md.type_param &&
+				ct.store_kind(&c.store, sia.object_type) == .Intersection {
+				s_obj := sia.object_type
+				s_con := instantiate_type(c, s_md.constraint_type, s_md.mapper)
+				obj_keys := eval_keyof_type(c, s_obj)
+				if s_con == obj_keys ||
+					_mapped_keys_cover_object(c, s_con, s_obj) ||
+					(obj_keys != ct.TYPE_NONE && _relate_types(c, obj_keys, s_con, .Assignable, false) == .True) {
+					s_src = s_obj
+				}
+			}
+		}
+	}
+	if s_src == ct.TYPE_NONE || ct.store_kind(&c.store, s_src) != .Intersection {
+		return .False
+	}
+
+	inter := ct.store_intersection(&c.store, s_src)
+	if inter == nil || len(inter.types) < 2 {
+		return .False
+	}
+	m_stack: [16]ct.Type_Id = ---
+	members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+	if len(members) != len(inter.types) {
+		return .False
+	}
+	defer if m_heap {
+		delete(members, c.heap_alloc)
+	}
+
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+	tobj := ct.store_object(&c.store, t_owner)
+	if tobj == nil {
+		return .False
+	}
+	if len(ct.object_call_sigs(&c.store, tobj)) > 0 ||
+		len(ct.object_construct_sigs(&c.store, tobj)) > 0 ||
+		len(ct.object_index_infos(&c.store, tobj)) > 0 {
+		return .False
+	}
+	t_prop_count := len(ct.object_props(&c.store, tobj))
+	if t_prop_count == 0 {
+		return .True
+	}
+
+	n_mem := len(members)
+	omit_stack: [16]_Hom_Inter_Omit_Info
+	omit_infos: []_Hom_Inter_Omit_Info
+	omit_heap := false
+	if n_mem <= len(omit_stack) {
+		omit_infos = omit_stack[:n_mem]
+	} else {
+		ob, o_err := make([]_Hom_Inter_Omit_Info, n_mem, c.heap_alloc)
+		if o_err != nil {
+			return .False
+		}
+		omit_infos = ob
+		omit_heap = true
+	}
+	defer if omit_heap {
+		delete(omit_infos, c.heap_alloc)
+	}
+
+	for m, mi in members {
+		omit_infos[mi].complement_idx = -1
+		if ct.store_kind(&c.store, m) != .Mapped {
+			continue
+		}
+		m_md_ptr := ct.store_mapped(&c.store, m)
+		if m_md_ptr == nil {
+			continue
+		}
+		m_md := m_md_ptr^
+		if m_md.resolved_object != ct.TYPE_NONE || m_md.name_type != ct.TYPE_NONE || m_md.optional_mod == .Add {
+			continue
+		}
+		m_tmpl := instantiate_type(c, m_md.template_type, m_md.mapper)
+		if ct.store_kind(&c.store, m_tmpl) != .Indexed_Access {
+			continue
+		}
+		mia := ct.store_indexed_access(&c.store, m_tmpl)
+		if mia == nil || mia.index_type != m_md.type_param {
+			continue
+		}
+		x_type := mia.object_type
+		if x_type == ct.TYPE_NONE || x_type == ct.TYPE_ANY || x_type == ct.TYPE_NEVER || x_type == ct.TYPE_UNKNOWN {
+			continue
+		}
+		m_con := instantiate_type(c, m_md.constraint_type, m_md.mapper)
+		base_keys, omit_keys, is_excl := _unwrap_exclude_key_type(c, m_con)
+		if !is_excl {
+			continue
+		}
+		base_matches_x := false
+		if bidx := ct.store_index_type(&c.store, base_keys); bidx != nil && bidx.target == x_type {
+			base_matches_x = true
+		} else if x_keys := eval_keyof_type(c, x_type); x_keys != ct.TYPE_NONE && x_keys != ct.TYPE_NEVER {
+			if base_keys == x_keys || _relate_types(c, x_keys, base_keys, .Assignable, false) == .True {
+				base_matches_x = true
+			}
+		}
+		if !base_matches_x {
+			continue
+		}
+
+		comp_idx := -1
+		if oidx := ct.store_index_type(&c.store, omit_keys); oidx != nil {
+			for other, oi in members {
+				if oi != mi && other == oidx.target {
+					comp_idx = oi
+					break
+				}
+			}
+		}
+		if comp_idx < 0 && !could_contain_type_variables(c, omit_keys) {
+			key_lits: [32]ct.Type_Id = ---
+			key_atoms: [32]str.Atom = ---
+			if n_k, k_ok := _extract_literal_omit_keys(c, omit_keys, key_lits[:], key_atoms[:]); k_ok && n_k > 0 {
+				for other, oi in members {
+					if oi == mi || ct.store_kind(&c.store, other) != .Object {
+						continue
+					}
+					all_present := true
+					for ki in 0 ..< n_k {
+						if _, has_p := get_property_of_type(c, other, key_atoms[ki]); !has_p {
+							all_present = false
+							break
+						}
+					}
+					if all_present {
+						comp_idx = oi
+						break
+					}
+				}
+			}
+		}
+
+		omit_infos[mi] = _Hom_Inter_Omit_Info{
+			is_omit        = true,
+			x_type         = x_type,
+			omit_keys      = omit_keys,
+			complement_idx = comp_idx,
+		}
+	}
+
+	is_remove_opt := s_md.optional_mod == .Remove
+	overall := ct.Ternary.True
+
+	for pi in 0 ..< t_prop_count {
+		tp := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[pi]
+		if t_lazy {
+			if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp.name); ok {
+				tp = inst_tp
+			}
+		}
+		k_atom := tp.name
+		t_opt := .Optional in tp.flags
+		t_prop_t := tp.type_id
+		if t_opt && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			t_prop_t, _ = ct.make_union2(&c.store, t_prop_t, ct.TYPE_UNDEFINED)
+		}
+
+		k_str := atom_str(c, k_atom)
+		k_lit := ct.TYPE_NONE
+		if sym_t, is_sym := _unique_symbol_type_from_key_str(k_str); is_sym {
+			k_lit = sym_t
+		} else {
+			k_lit, _ = ct.make_string_literal(&c.store, k_atom, k_str)
+		}
+
+		uncond_guaranteed := false
+		uncond_req := false
+		uncond_t := ct.TYPE_NONE
+		complement_guaranteed := false
+
+		for m, mi in members {
+			if omit_infos[mi].is_omit {
+				if omit_infos[mi].complement_idx >= 0 {
+					x_t := omit_infos[mi].x_type
+					x_check := x_t
+					x_is_tp := ct.store_kind(&c.store, x_t) == .Type_Parameter
+					if x_is_tp {
+						x_check = get_base_constraint_type(c, x_t)
+					}
+					if x_check != ct.TYPE_NONE && x_check != ct.TYPE_UNKNOWN {
+						if _, x_opt, x_found := _hom_inter_lookup_prop_or_index(c, x_check, k_atom, k_lit); x_found {
+							if x_is_tp {
+								if !x_opt {
+									complement_guaranteed = true
+								}
+							} else if !x_opt || is_remove_opt {
+								complement_guaranteed = true
+							}
+						}
+					}
+				}
+				continue
+			}
+			mk := ct.store_kind(&c.store, m)
+			if mk == .Object {
+				if pt, p_opt, p_found := _hom_inter_lookup_prop_or_index(c, m, k_atom, k_lit); p_found {
+					eff_opt := p_opt
+					eff_t := pt
+					if is_remove_opt {
+						if p_opt && c.opts.strict_null_checks {
+							eff_t = _strip_undefined(c, eff_t)
+						}
+						eff_opt = false
+					} else if eff_opt && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+						eff_t, _ = ct.make_union2(&c.store, eff_t, ct.TYPE_UNDEFINED)
+					}
+					if !eff_opt || is_remove_opt {
+						uncond_guaranteed = true
+						if !eff_opt {
+							uncond_req = true
+						}
+						if uncond_t == ct.TYPE_NONE {
+							uncond_t = eff_t
+						} else if uncond_t != eff_t {
+							uncond_t, _ = ct.make_intersection2(&c.store, uncond_t, eff_t)
+						}
+					}
+				}
+			} else if mk == .Type_Parameter {
+				base_m := get_base_constraint_type(c, m)
+				if base_m != ct.TYPE_NONE && base_m != ct.TYPE_UNKNOWN && base_m != m {
+					if pt, p_opt, p_found := _hom_inter_lookup_prop_or_index(c, base_m, k_atom, k_lit); p_found && !p_opt {
+						uncond_guaranteed = true
+						uncond_req = true
+						if uncond_t == ct.TYPE_NONE {
+							uncond_t = pt
+						} else if uncond_t != pt {
+							uncond_t, _ = ct.make_intersection2(&c.store, uncond_t, pt)
+						}
+					}
+				}
+			}
+		}
+
+		if !t_opt && !uncond_guaranteed && !complement_guaranteed {
+			return .False
+		}
+
+		if uncond_guaranteed && (t_opt || uncond_req) && uncond_t != ct.TYPE_NONE {
+			if ur := _relate_types(c, uncond_t, t_prop_t, kind, false); ur != .False {
+				overall = ct.ternary_and(overall, ur)
+				continue
+			}
+		}
+
+		any_contrib := false
+		for m, mi in members {
+			if omit_infos[mi].is_omit {
+				if k_lit != ct.TYPE_NONE && !could_contain_type_variables(c, omit_infos[mi].omit_keys) &&
+					_relate_types(c, k_lit, omit_infos[mi].omit_keys, .Assignable, false) == .True {
+					continue
+				}
+				x_t := omit_infos[mi].x_type
+				x_check := x_t
+				x_is_tp := ct.store_kind(&c.store, x_t) == .Type_Parameter
+				if x_is_tp {
+					x_check = get_base_constraint_type(c, x_t)
+				}
+				if x_check == ct.TYPE_NONE || x_check == ct.TYPE_UNKNOWN {
+					return .False
+				}
+				pt, p_opt, p_found := _hom_inter_lookup_prop_or_index(c, x_check, k_atom, k_lit)
+				if !p_found {
+					if x_is_tp {
+						return .False
+					}
+					continue
+				}
+				eff_opt := p_opt
+				eff_t := pt
+				if is_remove_opt {
+					if p_opt && c.opts.strict_null_checks {
+						eff_t = _strip_undefined(c, eff_t)
+					}
+					eff_opt = false
+				} else if eff_opt && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					eff_t, _ = ct.make_union2(&c.store, eff_t, ct.TYPE_UNDEFINED)
+				}
+				if !t_opt && eff_opt {
+					return .False
+				}
+				cr := _relate_types(c, eff_t, t_prop_t, kind, false)
+				if cr == .False {
+					return .False
+				}
+				overall = ct.ternary_and(overall, cr)
+				any_contrib = true
+				continue
+			}
+
+			mk := ct.store_kind(&c.store, m)
+			if mk == .Object {
+				pt, p_opt, p_found := _hom_inter_lookup_prop_or_index(c, m, k_atom, k_lit)
+				if !p_found {
+					continue
+				}
+				eff_opt := p_opt
+				eff_t := pt
+				if is_remove_opt {
+					if p_opt && c.opts.strict_null_checks {
+						eff_t = _strip_undefined(c, eff_t)
+					}
+					eff_opt = false
+				} else if eff_opt && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					eff_t, _ = ct.make_union2(&c.store, eff_t, ct.TYPE_UNDEFINED)
+				}
+				if !t_opt && eff_opt {
+					return .False
+				}
+				cr := _relate_types(c, eff_t, t_prop_t, kind, false)
+				if cr == .False {
+					return .False
+				}
+				overall = ct.ternary_and(overall, cr)
+				any_contrib = true
+			} else if mk == .Type_Parameter {
+				base_m := get_base_constraint_type(c, m)
+				if base_m == ct.TYPE_NONE || base_m == ct.TYPE_UNKNOWN || base_m == m {
+					return .False
+				}
+				pt, p_opt, p_found := _hom_inter_lookup_prop_or_index(c, base_m, k_atom, k_lit)
+				if !p_found {
+					return .False
+				}
+				eff_opt := p_opt
+				eff_t := pt
+				if is_remove_opt {
+					if p_opt && c.opts.strict_null_checks {
+						eff_t = _strip_undefined(c, eff_t)
+					}
+					eff_opt = false
+				} else if eff_opt && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					eff_t, _ = ct.make_union2(&c.store, eff_t, ct.TYPE_UNDEFINED)
+				}
+				if !t_opt && eff_opt {
+					return .False
+				}
+				cr := _relate_types(c, eff_t, t_prop_t, kind, false)
+				if cr == .False {
+					return .False
+				}
+				overall = ct.ternary_and(overall, cr)
+				any_contrib = true
+			} else {
+				return .False
+			}
+		}
+
+		if !t_opt && !any_contrib {
+			return .False
+		}
+	}
+
+	return overall
+}
+
+// =============================================================================
+// Pool P3b: Distributive `Exclude<X, E>` Base-Constraint Exclusion
+// =============================================================================
+
+@(private = "file", require_results)
+_resolve_exclude_check_base :: proc(c: ^Checker, inst_check: ct.Type_Id) -> ct.Type_Id {
+	base_x := get_base_constraint_type(c, inst_check)
+	if base_x != ct.TYPE_NONE && base_x != ct.TYPE_UNKNOWN && base_x != inst_check {
+		return base_x
+	}
+	if ct.store_kind(&c.store, inst_check) == .Indexed_Access {
+		if ia := ct.store_indexed_access(&c.store, inst_check); ia != nil {
+			ia_obj := ia.object_type
+			ia_idx := ia.index_type
+			base_obj := get_base_constraint_type(c, ia_obj)
+			if base_obj != ct.TYPE_NONE && ct.store_kind(&c.store, base_obj) == .Mapped {
+				if md := ct.store_mapped(&c.store, base_obj); md != nil && md.name_type == ct.TYPE_NONE {
+					m_con := instantiate_type(c, md.constraint_type, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else md.constraint_type
+					if m_con != ct.TYPE_NONE && is_type_assignable_to(c, ia_idx, m_con) {
+						if sub := substitute_indexed_mapped_type(c, base_obj, ia_idx); sub != ct.TYPE_NONE && sub != inst_check {
+							return sub
+						}
+					}
+				}
+			}
+		}
+	}
+	return base_x
+}
+
+@(private = "file", require_results)
+_relate_distributive_exclude_conditional :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+	in_target_intersection: bool,
+) -> ct.Ternary {
+	cd_ptr := ct.store_conditional(&c.store, source)
+	if cd_ptr == nil {
+		return .False
+	}
+	cd := cd_ptr^
+	if !cd.is_distributive || len(cd.infer_params) > 0 || !_is_exclude_conditional(c, cd) {
+		return .False
+	}
+	inst_check := instantiate_type(c, cd.check_type, cd.mapper) if cd.mapper != ct.MAPPER_ID_NONE else cd.check_type
+	inst_ext := instantiate_type(c, cd.extends_type, cd.mapper) if cd.mapper != ct.MAPPER_ID_NONE else cd.extends_type
+	if inst_check == ct.TYPE_NONE || inst_ext == ct.TYPE_NONE || inst_ext == ct.TYPE_ERROR ||
+		inst_ext == ct.TYPE_ANY || inst_ext == ct.TYPE_UNKNOWN || could_contain_type_variables(c, inst_ext) {
+		return .False
+	}
+
+	base_x := _resolve_exclude_check_base(c, inst_check)
+	if base_x == ct.TYPE_NONE || base_x == ct.TYPE_UNKNOWN || base_x == ct.TYPE_ANY || base_x == ct.TYPE_ERROR {
+		return .False
+	}
+
+	if ct.store_kind(&c.store, base_x) == .Union {
+		u := ct.store_union(&c.store, base_x)
+		if u == nil || len(u.types) < 2 {
+			return .False
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(u.types) {
+			return .False
+		}
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		k_stack: [16]ct.Type_Id = ---
+		kept, k_heap := _stack_or_heap_alloc(ct.Type_Id, k_stack[:], len(members), c.heap_alloc)
+		if len(kept) != len(members) {
+			return .False
+		}
+		defer if k_heap {
+			delete(kept, c.heap_alloc)
+		}
+		kept_len := 0
+		for m in members {
+			if !is_type_assignable_to(c, m, inst_ext) {
+				kept[kept_len] = m
+				kept_len += 1
+			}
+		}
+		if kept_len == len(members) {
+			return .False
+		}
+		filtered: ct.Type_Id
+		if kept_len == 0 {
+			filtered = ct.TYPE_NEVER
+		} else {
+			filtered, _ = ct.make_union(&c.store, kept[:kept_len])
+		}
+		if filtered == ct.TYPE_NONE || filtered == source {
+			return .False
+		}
+		return _relate_types(c, filtered, target, kind, false, in_target_intersection = in_target_intersection)
+	}
+
+	if is_type_assignable_to(c, base_x, inst_ext) {
+		return .True
+	}
+	return .False
 }

@@ -2259,6 +2259,12 @@ _find_constituent_explicit_index_value :: proc(
 		}
 		return ct.TYPE_NONE, false
 	}
+	if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+		if key_type == ct.TYPE_NUMBER {
+			return ct.TYPE_STRING, true
+		}
+		return ct.TYPE_NONE, false
+	}
 	if mk != .Object {
 		return ct.TYPE_NONE, false
 	}

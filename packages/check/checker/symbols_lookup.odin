@@ -447,7 +447,10 @@ _get_global_function_type :: #force_inline proc(c: ^Checker) -> ct.Type_Id {
 // method lookup and `tuple[number]` indexing, preserving `T[number]` for variadic generic
 // `Type_Parameter` elements `[...T]` instead of eagerly collapsing to `T`'s constraint.
 @(private = "package", require_results)
-_tuple_apparent_element_type :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Type_Id {
+_tuple_apparent_element_type :: proc(c: ^Checker, tuple_id: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if depth >= 16 {
+		return ct.TYPE_ANY
+	}
 	tup := ct.store_tuple(&c.store, tuple_id)
 	if tup == nil || len(tup.elem_types) == 0 {
 		return ct.TYPE_NEVER
@@ -481,7 +484,7 @@ _tuple_apparent_element_type :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Ty
 			} else if arr_el, _, is_arr := get_array_element_type(c, et); is_arr {
 				t = arr_el
 			} else if ct.store_kind(&c.store, et) == .Tuple {
-				t = _tuple_apparent_element_type(c, et)
+				t = _tuple_apparent_element_type(c, et, depth + 1)
 			} else {
 				t = _unwrap_tuple_rest_elem(c, et, ef, true)
 			}

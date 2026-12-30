@@ -394,6 +394,9 @@ eval_mapped_type_or_defer :: proc(
 		hs := _unwrap_algebra_wrapper(c, homomorphic_src)
 		hh := ct.store_header(&c.store, hs)
 		if hh != nil {
+			if .Error_Flag in hh.flags {
+				return ct.TYPE_ERROR
+			}
 			if _has_instantiable_key_source(c, hs, 0) {
 				return mapped_id
 			}
@@ -473,6 +476,9 @@ eval_mapped_type_or_defer :: proc(
 	con := data.constraint_type
 	if con == ct.TYPE_NONE {
 		return mapped_id
+	}
+	if con == ct.TYPE_ERROR || (.Error_Flag in ct.store_flags(&c.store, con)) {
+		return ct.TYPE_ERROR
 	}
 	if data.is_recursive && data.name_type == ct.TYPE_NONE {
 		return mapped_id
@@ -1164,16 +1170,23 @@ eval_mapped_type :: proc(
 		}
 	}
 
-	// Homomorphic direct `[P in keyof S]` special rules (when no `as NameType` remapping).
-	if direct_keyof && homomorphic_src != ct.TYPE_NONE && data.name_type == ct.TYPE_NONE {
+	// Homomorphic direct `[P in keyof S]` special rules.
+	// Union distribution (`EvA | EvB`) and `never`/primitive pass-through apply even with
+	// `as NameType` key remapping (matching `tsgo` `instantiateMappedType`), while tuple/array
+	// preservation and `any`-as-array rules apply only without `as NameType`.
+	if direct_keyof && homomorphic_src != ct.TYPE_NONE {
 		hs := _unwrap_algebra_wrapper(c, homomorphic_src)
 		hh := ct.store_header(&c.store, hs)
 		if hh != nil {
+			if .Error_Flag in hh.flags {
+				return ct.TYPE_ERROR
+			}
 			// Still instantiable (uninstantiated generic T, or intersection containing generic T): keep deferred.
 			if _has_instantiable_key_source(c, hs, 0) {
 				return mapped_id
 			}
-			// Distribute homomorphic mapped type over unions: `Partial<A | B>` -> `Partial<A> | Partial<B>`.
+			// Distribute homomorphic mapped type over unions: `Partial<A | B>` -> `Partial<A> | Partial<B>`,
+			// AND `HomomorphicOmit<EvA | EvB, K>` -> `HomomorphicOmit<EvA, K> | HomomorphicOmit<EvB, K>`!
 			if hh.kind == .Union {
 				u := ct.store_union(&c.store, hs)
 				if u != nil && len(u.types) > 0 {
@@ -1211,54 +1224,56 @@ eval_mapped_type :: proc(
 				}
 				return hs
 			}
-			if .Any in hh.flags {
-				if data.origin != ct.TYPE_NONE {
-					if orig_md := ct.store_mapped(&c.store, data.origin); orig_md != nil {
-						if orig_idx := ct.store_index_type(&c.store, orig_md.constraint_type); orig_idx != nil &&
-							ct.store_kind(&c.store, orig_idx.target) == .Type_Parameter {
-							if src_con := get_type_param_constraint(c, orig_idx.target); src_con != ct.TYPE_NONE && _is_all_array_or_tuple_type(c, src_con, 0) {
-								res := _eval_homomorphic_mapped_array(c, data, false)
-								if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
-									if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-										md_now.resolved_object = res
+			if data.name_type == ct.TYPE_NONE {
+				if .Any in hh.flags {
+					if data.origin != ct.TYPE_NONE {
+						if orig_md := ct.store_mapped(&c.store, data.origin); orig_md != nil {
+							if orig_idx := ct.store_index_type(&c.store, orig_md.constraint_type); orig_idx != nil &&
+								ct.store_kind(&c.store, orig_idx.target) == .Type_Parameter {
+								if src_con := get_type_param_constraint(c, orig_idx.target); src_con != ct.TYPE_NONE && _is_all_array_or_tuple_type(c, src_con, 0) {
+									res := _eval_homomorphic_mapped_array(c, data, false)
+									if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+										if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+											md_now.resolved_object = res
+										}
 									}
+									return res
 								}
-								return res
 							}
 						}
 					}
 				}
-			}
-			if .Unknown in hh.flags {
-				if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-					md_now.resolved_object = ct.TYPE_EMPTY_OBJECT
-				}
-				return ct.TYPE_EMPTY_OBJECT
-			}
-
-			// Homomorphic Tuple preservation (`Partial<[string, number]>` -> `[string?, number?]`,
-			// `Readonly<[string, number]>` -> `readonly [string, number]`,
-			// `Boxify<[string, number]>` -> `[Box<string>, Box<number>]`)!
-			if hh.kind == .Tuple {
-				res := _eval_homomorphic_mapped_tuple(c, data, hs)
-				if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+				if .Unknown in hh.flags {
 					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-						md_now.resolved_object = res
+						md_now.resolved_object = ct.TYPE_EMPTY_OBJECT
 					}
+					return ct.TYPE_EMPTY_OBJECT
 				}
-				return res
-			}
 
-			// Homomorphic Array preservation (`Readonly<number[]>` -> `readonly number[]`,
-			// `Boxify<string[]>` -> `Box<string>[]`)!
-			if _, is_ro, is_arr := get_array_element_type(c, hs); is_arr {
-				res := _eval_homomorphic_mapped_array(c, data, is_ro)
-				if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
-					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-						md_now.resolved_object = res
+				// Homomorphic Tuple preservation (`Partial<[string, number]>` -> `[string?, number?]`,
+				// `Readonly<[string, number]>` -> `readonly [string, number]`,
+				// `Boxify<[string, number]>` -> `[Box<string>, Box<number>]`)!
+				if hh.kind == .Tuple {
+					res := _eval_homomorphic_mapped_tuple(c, data, hs)
+					if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+						if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+							md_now.resolved_object = res
+						}
 					}
+					return res
 				}
-				return res
+
+				// Homomorphic Array preservation (`Readonly<number[]>` -> `readonly number[]`,
+				// `Boxify<string[]>` -> `Box<string>[]`)!
+				if _, is_ro, is_arr := get_array_element_type(c, hs); is_arr {
+					res := _eval_homomorphic_mapped_array(c, data, is_ro)
+					if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+						if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+							md_now.resolved_object = res
+						}
+					}
+					return res
+				}
 			}
 		}
 	}
@@ -1275,6 +1290,9 @@ eval_mapped_type :: proc(
 		if idx_t := ct.store_index_type(&c.store, constraint); idx_t != nil {
 			constraint = eval_keyof_type(c, _mapped_resolve_index_target(c, data, idx_t.target))
 		}
+	}
+	if constraint == ct.TYPE_ERROR || (.Error_Flag in ct.store_flags(&c.store, constraint)) {
+		return ct.TYPE_ERROR
 	}
 	if (ct.store_flags(&c.store, constraint) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
 		return mapped_id
@@ -1639,17 +1657,13 @@ _eval_homomorphic_mapped_for_source :: proc(
 		sub_con = eval_keyof_type(c, src)
 	}
 	// Re-bind the original homomorphic type parameter (if constraint was `keyof T`) to `src`!
+	// Shadow any outer binding of `T` in `data.mapper` so union distribution (`EvA | EvB`)
+	// rebinds `T` inside both `template_type` and `name_type`.
 	new_mapper := data.mapper
 	if orig_idx := ct.store_index_type(&c.store, data.constraint_type); orig_idx != nil &&
 		ct.store_kind(&c.store, orig_idx.target) == .Type_Parameter {
-		sm, _ := ct.make_simple_mapper(&c.store, orig_idx.target, src)
+		sm, _ := ct.make_shadow_simple_mapper(&c.store, orig_idx.target, src)
 		new_mapper, _ = ct.merge_mappers(&c.store, sm, data.mapper)
-	} else if data.template_type != ct.TYPE_NONE && ct.store_kind(&c.store, data.template_type) == .Indexed_Access {
-		if ia := ct.store_indexed_access(&c.store, data.template_type); ia != nil &&
-			ct.store_kind(&c.store, ia.object_type) == .Type_Parameter {
-			sm, _ := ct.make_simple_mapper(&c.store, ia.object_type, src)
-			new_mapper, _ = ct.merge_mappers(&c.store, sm, data.mapper)
-		}
 	} else if data.origin != ct.TYPE_NONE {
 		if omd := ct.store_mapped(&c.store, data.origin); omd != nil {
 			if oidx := ct.store_index_type(&c.store, omd.constraint_type); oidx != nil &&
@@ -1657,6 +1671,12 @@ _eval_homomorphic_mapped_for_source :: proc(
 				sm, _ := ct.make_shadow_simple_mapper(&c.store, oidx.target, src)
 				new_mapper, _ = ct.merge_mappers(&c.store, sm, data.mapper)
 			}
+		}
+	} else if data.template_type != ct.TYPE_NONE && ct.store_kind(&c.store, data.template_type) == .Indexed_Access {
+		if ia := ct.store_indexed_access(&c.store, data.template_type); ia != nil &&
+			ct.store_kind(&c.store, ia.object_type) == .Type_Parameter {
+			sm, _ := ct.make_shadow_simple_mapper(&c.store, ia.object_type, src)
+			new_mapper, _ = ct.merge_mappers(&c.store, sm, data.mapper)
 		}
 	}
 
@@ -1841,6 +1861,7 @@ _mapped_key_index_signature_kind :: proc(c: ^Checker, key_id: ct.Type_Id) -> ct.
 		// Copy slice header by value because `ensure_object_members_resolved` may grow store arrays.
 		members := inter.types
 		base_key := ct.TYPE_NONE
+		has_brand_obj := false
 		for m in members {
 			mf := ct.store_flags(&c.store, m)
 			if .String in mf {
@@ -1871,12 +1892,22 @@ _mapped_key_index_signature_kind :: proc(c: ^Checker, key_id: ct.Type_Id) -> ct.
 				base_key = m
 				continue
 			}
-			if m == ct.TYPE_EMPTY_OBJECT || (.Unknown in mf) || ct.store_kind(&c.store, m) == .Object {
+			if m == ct.TYPE_EMPTY_OBJECT || (.Unknown in mf) || _is_empty_non_nullish_object(c, m) {
+				continue
+			}
+			if ct.store_kind(&c.store, m) == .Object {
+				// Branded key intersection (`string & { a: number }`, `TimerId`): preserve the full
+				// intersection as the index key type instead of widening to plain `string`/`number`,
+				// so `{ foo: 1 }` is rejected while `tm[tid]` and `{}` are accepted!
+				has_brand_obj = true
 				continue
 			}
 			return ct.TYPE_NONE
 		}
-		return base_key
+		if base_key == ct.TYPE_NONE {
+			return ct.TYPE_NONE
+		}
+		return key_id if has_brand_obj else base_key
 	}
 	return ct.TYPE_NONE
 }
@@ -2382,7 +2413,7 @@ get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Typ
 	defer c.eval_depth -= 1
 
 	result := mapped_id
-	defer if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+	defer if _can_steady_cache(c, hits_before) && c.resolving_type_alias_depth == 0 {
 		_steady_type_map_put(&c.cond_base_constraint_memo, mapped_id, result)
 	}
 	// Case A: Homomorphic direct `keyof S` (`{ [k in keyof T]?: true }` where `T extends ZodRawShape`,

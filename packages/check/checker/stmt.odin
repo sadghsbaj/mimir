@@ -1967,6 +1967,35 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 	return ct.TYPE_ANY
 }
 
+@(private = "file", require_results)
+_make_awaited_for_of_elem_type :: proc(c: ^Checker, file_id: binder.File_Id, span: sp.Span, el: ct.Type_Id) -> ct.Type_Id {
+	if el == ct.TYPE_NONE || el == ct.TYPE_ANY || el == ct.TYPE_ERROR {
+		return el
+	}
+	if _is_instantiable_type(c, el) {
+		if awaited_sym_id := _lookup_global_symbol(c, "Awaited"); awaited_sym_id != binder.SYMBOL_ID_NONE {
+			if sym := binder.get_symbol(c.pb, awaited_sym_id); sym != nil && (.Type_Alias in sym.flags) {
+				if decl_node, decl_file := _find_type_alias_decl(c, sym); decl_node != nil &&
+					decl_node.type_parameters != nil && len(decl_node.type_parameters.params) == 1 {
+					tp_stack: [4]ct.Type_Id = ---
+					tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+					defer if tp_heap {
+						delete(tparams, c.heap_alloc)
+					}
+					if len(tparams) == 1 {
+						args := [1]ct.Type_Id{el}
+						res := _instantiate_type_alias_body(c, sym.id, tparams, args[:], file_id, span)
+						if res != ct.TYPE_NONE && res != ct.TYPE_ERROR {
+							return res
+						}
+					}
+				}
+			}
+		}
+	}
+	return unwrap_awaited_type(c, el)
+}
+
 @(private = "package", require_results)
 get_for_of_element_type :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_Of_Stmt) -> ct.Type_Id {
 	_, is_arr_rhs := ast.expr_without_parens(s.right).(^ast.Array_Expr)
@@ -1981,11 +2010,11 @@ get_for_of_element_type :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Fo
 		return rt
 	}
 	if el, ok := get_iterable_element_type(c, rt); ok {
-		return unwrap_awaited_type(c, el) if s.await else el
+		return _make_awaited_for_of_elem_type(c, file_id, ast.expr_span(s.right), el) if s.await else el
 	}
 	if s.await {
 		if el, ok := _get_structural_iterator_element_type(c, rt, true); ok {
-			return unwrap_awaited_type(c, el)
+			return _make_awaited_for_of_elem_type(c, file_id, ast.expr_span(s.right), el)
 		}
 	}
 	emit_diag(c, file_id, ast.expr_span(s.right), diag.DIAG_T_NOT_ITERABLE, "not_iterable", "Iterable", type_string(c, rt))

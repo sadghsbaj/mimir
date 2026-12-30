@@ -242,17 +242,17 @@ test_w1_p12_d8_source_tparam_constraint_and_any_inference :: proc(t: ^testing.T)
 				return extractDate(ctx);
 			}
 
-			// D8: (...args: [any]) => primary.transaction(...args) yields Promise<any>
+			// D8/D9: contextually typed DB['transaction'] preserves generic <T> instead of unsound any!
 			interface Tx { query(sql: string): void; }
 			interface DB {
 				transaction<T>(cb: (tx: Tx) => Promise<T>): Promise<T>;
 			}
 			declare const primary: DB;
-			const wrapped = (...args: [any]) => primary.transaction(...args);
+			const wrapped: DB['transaction'] = (...args: [any]) => primary.transaction(...args);
 			async function checkWrapped() {
 				const res = await wrapped(async () => 123);
-				const asStr: string = res; // any is assignable to string (unknown would fail!)
-				void asStr;
+				const asNum: number = res;
+				void asNum;
 			}
 
 			// Concrete candidate MUST still beat low-priority any!

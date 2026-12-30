@@ -1431,10 +1431,13 @@ _worker_check_one :: proc(
 	checker_alive: ^bool,
 	fid: binder.File_Id,
 ) {
-	// Check memory budget & OOM state BEFORE starting the next file (never wastes a re-init after the last file!).
+	// Check memory budget, OOM, and complexity-abort state BEFORE starting the next file
+	// so an aborted or limit-hit file NEVER leaves half-built / TYPE_ERROR types to poison subsequent files.
 	need_reset := slot.files_checked > 0 && (
 		c.oom ||
 		c.store.budget_exceeded ||
+		c.file_aborted ||
+		c.instantiation_limit_hits > 0 ||
 		(slot.budget_bytes > 0 && checker_estimated_bytes(c) > slot.budget_bytes)
 	)
 	if need_reset {

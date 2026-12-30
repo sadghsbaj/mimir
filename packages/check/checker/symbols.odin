@@ -20,6 +20,23 @@ import ct "mimir_check:types"
 // Resolve an alias symbol respecting `esModuleInterop` / `allowSyntheticDefaultImports`
 // and Node16/NodeNext ESM->CJS default import semantics.
 @(private = "package", require_results)
+_is_unresolved_or_shorthand_alias_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> bool {
+	if sym == nil || (.Alias not_in sym.flags) {
+		return false
+	}
+	if _alias_targets_shorthand_ambient_module(c, sym) {
+		return true
+	}
+	if _, ok := _resolve_alias(c, sym.id); ok {
+		return false
+	}
+	if _, ok := _resolve_wildcard_ambient_alias(c, sym); ok {
+		return false
+	}
+	return true
+}
+
+@(private = "package", require_results)
 _resolve_alias :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> (binder.Symbol_Id, bool) {
 	allow_synth := c.opts.es_module_interop || c.opts.allow_synthetic_default_imports
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
@@ -194,6 +211,13 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 
 	_register_symbol_display_name(c, sym_id)
 
+	decl_file := sym.value_declaration.file
+	if decl_file == binder.FILE_ID_NONE && binder.symbol_has_decls(sym) {
+		decl_file = binder.symbol_first_decl(sym).file
+	}
+	xf_guard := _enter_cross_file_budget(c, decl_file)
+	defer _exit_cross_file_budget(c, xf_guard)
+
 	result := _compute_value_type_of_symbol(c, sym)
 	if result == ct.TYPE_NONE {
 		result = ct.TYPE_ANY
@@ -261,6 +285,10 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	}
 
 	_register_symbol_display_name(c, sym_id)
+
+	decl_file := binder.symbol_first_decl(sym).file if binder.symbol_has_decls(sym) else binder.FILE_ID_NONE
+	xf_guard := _enter_cross_file_budget(c, decl_file)
+	defer _exit_cross_file_budget(c, xf_guard)
 
 	// Interface and Class create a shell Object immediately (and cache it in `declared_types`)
 	// BEFORE resolving heritage/members, enabling recursive self-referencing interfaces/classes cleanly!
@@ -412,6 +440,16 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 			return ct.TYPE_ANY
 		}
 		if d.type_annotation != nil {
+			save_this := c.cur_this_type
+			save_cls := c.cur_class_sym
+			if enc_this, enc_cls, has_enc := _enclosing_decl_this_type(c, decl_ref.file, d.id); has_enc {
+				c.cur_this_type = enc_this
+				c.cur_class_sym = enc_cls
+			}
+			defer {
+				c.cur_this_type = save_this
+				c.cur_class_sym = save_cls
+			}
 			return get_type_from_type_annotation(c, decl_ref.file, d.type_annotation)
 		}
 		// Check secondary merged `declare var` declarations (e.g. lib.es5.d.ts + lib.dom.d.ts).
@@ -429,6 +467,19 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 			}
 		}
 		if d.init != nil {
+			// Restore lexical `this` / class context of the declarator's own enclosing scope so
+			// lazy resolution from inside a nested method (e.g. `test(this: TestContext) { ... limit ... }`)
+			// never leaks the inner method's `cur_this_type` into `let limit = this.prep(...)`!
+			save_this := c.cur_this_type
+			save_cls := c.cur_class_sym
+			if enc_this, enc_cls, has_enc := _enclosing_decl_this_type(c, decl_ref.file, d.id); has_enc {
+				c.cur_this_type = enc_this
+				c.cur_class_sym = enc_cls
+			}
+			defer {
+				c.cur_this_type = save_this
+				c.cur_class_sym = save_cls
+			}
 			if !c.in_const_context && _is_empty_array_literal(d.init) {
 				return make_evolving_array_type(c)
 			}
@@ -532,6 +583,16 @@ _resolve_destructured_binding_type :: proc(
 			}
 		case ^ast.Variable_Declarator:
 			if n != nil {
+				save_this := c.cur_this_type
+				save_cls := c.cur_class_sym
+				if enc_this, enc_cls, has_enc := _enclosing_decl_this_type(c, file_id, n.id); has_enc {
+					c.cur_this_type = enc_this
+					c.cur_class_sym = enc_cls
+				}
+				defer {
+					c.cur_this_type = save_this
+					c.cur_class_sym = save_cls
+				}
 				root_t := ct.TYPE_ANY
 				if n.type_annotation != nil {
 					root_t = get_type_from_type_annotation(c, file_id, n.type_annotation)
@@ -566,6 +627,137 @@ _resolve_destructured_binding_type :: proc(
 		cur = f.parents[cur]
 	}
 	return ct.TYPE_ANY
+}
+
+// Resolve the lexical `this` type and enclosing class symbol of `node_id`'s own declaration scope
+// (skipping arrow functions, which inherit outer `this`). Returns `found = false` when enclosed
+// directly by an object-literal method whose contextual `ThisType` is only known at the call site.
+@(private = "file", require_results)
+_enclosing_decl_this_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+) -> (this_type: ct.Type_Id, class_sym: binder.Symbol_Id, found: bool) {
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.parents) {
+		return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false
+	}
+	cur := f.parents[node_id]
+	for _ in 0 ..< 64 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			break
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Function_Node:
+			if n == nil {
+				return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, true
+			}
+			enc_cls := binder.SYMBOL_ID_NONE
+			is_static_method := false
+			is_obj_method := false
+			if int(n.id) < len(f.parents) {
+				p_id := f.parents[n.id]
+				if p_id != syntax.NODE_ID_NONE && int(p_id) < len(f.nodes) {
+					#partial switch p in f.nodes[p_id] {
+					case ^ast.Method_Definition:
+						if p != nil {
+							is_static_method = .Static in p.flags
+							if int(p.id) < len(f.parents) {
+								cb_id := f.parents[p.id]
+								if cb_id != syntax.NODE_ID_NONE && int(cb_id) < len(f.parents) {
+									cls_id := f.parents[cb_id]
+									if cls_id != syntax.NODE_ID_NONE && int(cls_id) < len(f.nodes) {
+										if _, is_cls := f.nodes[cls_id].(^ast.Class_Node); is_cls {
+											enc_cls = _node_symbol(c, file_id, cls_id)
+										}
+									}
+								}
+							}
+						}
+					case ^ast.Object_Property:
+						is_obj_method = true
+					}
+				}
+			}
+			if n.this_param != nil && n.this_param.type_annotation != nil {
+				save_diags := c.diags
+				c.diags = nil
+				tp := get_type_from_type_annotation(c, file_id, n.this_param.type_annotation)
+				c.diags = save_diags
+				return tp, enc_cls, true
+			}
+			if enc_cls != binder.SYMBOL_ID_NONE {
+				save_diags := c.diags
+				c.diags = nil
+				defer c.diags = save_diags
+				if is_static_method {
+					return get_type_of_symbol(c, enc_cls), enc_cls, true
+				}
+				inst_t := get_declared_type_of_symbol(c, enc_cls)
+				if inst_obj := ct.store_object(&c.store, inst_t); inst_obj != nil && inst_obj.this_type != ct.TYPE_NONE {
+					return inst_obj.this_type, enc_cls, true
+				}
+				return inst_t, enc_cls, true
+			}
+			if is_obj_method {
+				return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false
+			}
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, true
+
+		case ^ast.Property_Definition:
+			if n != nil && int(n.id) < len(f.parents) {
+				cb_id := f.parents[n.id]
+				if cb_id != syntax.NODE_ID_NONE && int(cb_id) < len(f.parents) {
+					cls_id := f.parents[cb_id]
+					if cls_id != syntax.NODE_ID_NONE && int(cls_id) < len(f.nodes) {
+						if _, is_cls := f.nodes[cls_id].(^ast.Class_Node); is_cls {
+							enc_cls := _node_symbol(c, file_id, cls_id)
+							if enc_cls != binder.SYMBOL_ID_NONE {
+								save_diags := c.diags
+								c.diags = nil
+								defer c.diags = save_diags
+								if .Static in n.flags {
+									return get_type_of_symbol(c, enc_cls), enc_cls, true
+								}
+								inst_t := get_declared_type_of_symbol(c, enc_cls)
+								if inst_obj := ct.store_object(&c.store, inst_t); inst_obj != nil && inst_obj.this_type != ct.TYPE_NONE {
+									return inst_obj.this_type, enc_cls, true
+								}
+								return inst_t, enc_cls, true
+							}
+						}
+					}
+				}
+			}
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, true
+
+		case ^ast.Static_Block:
+			if n != nil && int(n.id) < len(f.parents) {
+				cb_id := f.parents[n.id]
+				if cb_id != syntax.NODE_ID_NONE && int(cb_id) < len(f.parents) {
+					cls_id := f.parents[cb_id]
+					if cls_id != syntax.NODE_ID_NONE && int(cls_id) < len(f.nodes) {
+						if _, is_cls := f.nodes[cls_id].(^ast.Class_Node); is_cls {
+							enc_cls := _node_symbol(c, file_id, cls_id)
+							if enc_cls != binder.SYMBOL_ID_NONE {
+								save_diags := c.diags
+								c.diags = nil
+								ctor_t := get_type_of_symbol(c, enc_cls)
+								c.diags = save_diags
+								return ctor_t, enc_cls, true
+							}
+						}
+					}
+				}
+			}
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, true
+
+		case ^ast.Program, ^ast.Ts_Module_Block:
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, true
+		}
+		cur = f.parents[cur]
+	}
+	return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false
 }
 
 // =============================================================================
@@ -922,68 +1114,102 @@ _populate_function_expando_props :: proc(
 
 		expando_props: [dynamic; 16]ct.Prop_Info
 		for st in sib_stmts {
-			es, is_es := st.(^ast.Expr_Stmt)
-			if !is_es || es == nil {
-				continue
-			}
-			ae, is_ae := ast.expr_without_parens(es.expression).(^ast.Assignment_Expr)
-			if !is_ae || ae == nil || ae.op != .Assign {
-				continue
-			}
-			prop_name := ""
-			obj_ir: ^ast.Ident_Ref
-			#partial switch lhs in ae.left {
-			case ^ast.Static_Member_Expr:
-				if lhs != nil && !lhs.optional {
-					if ir, is_ir := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); is_ir {
-						obj_ir = ir
-						prop_name = lhs.property.name
-					}
+			#partial switch s in st {
+			case ^ast.Expr_Stmt:
+				if s != nil {
+					_collect_expando_from_expr(c, ref.file, fn_name, obj_id, s.expression, &expando_props)
 				}
-			case ^ast.Computed_Member_Expr:
-				if lhs != nil && !lhs.optional {
-					if ir, is_ir := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); is_ir {
-						if sl, is_sl := ast.expr_without_parens(lhs.expression).(^ast.String_Literal); is_sl && sl != nil {
-							obj_ir = ir
-							prop_name = string(sl.value)
+			case ^ast.Variable_Declaration:
+				if s != nil {
+					for &vd in s.declarations {
+						if vd.init != nil {
+							_collect_expando_from_expr(c, ref.file, fn_name, obj_id, vd.init, &expando_props)
 						}
 					}
 				}
-			}
-			if obj_ir == nil || obj_ir.name != fn_name || len(prop_name) == 0 {
-				continue
-			}
-			prop_atom := intern_str(c, prop_name)
-			if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), prop_atom); exists {
-				continue
-			}
-			save_diags := c.diags
-			c.diags = nil
-			c.flow_state.eval_depth += 1
-			rhs_t := check_expr(c, ref.file, ae.right)
-			c.flow_state.eval_depth -= 1
-			c.diags = save_diags
-			rhs_t = widen_fresh_type(c, rhs_t)
-			replaced := false
-			for &ep in expando_props {
-				if ep.name == prop_atom {
-					ep.type_id, _ = ct.make_union2(&c.store, ep.type_id, rhs_t)
-					replaced = true
-					break
+			case ^ast.Export_Declaration:
+				if s != nil && s.declaration != nil {
+					if vd_stmt, is_vd := s.declaration.(^ast.Variable_Declaration); is_vd && vd_stmt != nil {
+						for &vd in vd_stmt.declarations {
+							if vd.init != nil {
+								_collect_expando_from_expr(c, ref.file, fn_name, obj_id, vd.init, &expando_props)
+							}
+						}
+					}
 				}
-			}
-			if !replaced && len(expando_props) < cap(expando_props) {
-				append(&expando_props, ct.Prop_Info{
-					name    = prop_atom,
-					type_id = rhs_t,
-					decl    = binder.Node_Ref{file = ref.file, node = ae.id},
-				})
 			}
 		}
 		for ep in expando_props {
 			_ = ct.object_add_prop(&c.store, obj_id, ep)
 		}
 		break
+	}
+}
+
+@(private = "file")
+_collect_expando_from_expr :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fn_name: string,
+	obj_id: ct.Type_Id,
+	expr: ast.Expr,
+	expando_props: ^[dynamic; 16]ct.Prop_Info,
+) {
+	cur := ast.expr_without_parens(expr)
+	for _ in 0 ..< 8 {
+		ae, is_ae := cur.(^ast.Assignment_Expr)
+		if !is_ae || ae == nil || ae.op != .Assign {
+			return
+		}
+		prop_name := ""
+		obj_ir: ^ast.Ident_Ref
+		#partial switch lhs in ae.left {
+		case ^ast.Static_Member_Expr:
+			if lhs != nil && !lhs.optional {
+				if ir, is_ir := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); is_ir {
+					obj_ir = ir
+					prop_name = lhs.property.name
+				}
+			}
+		case ^ast.Computed_Member_Expr:
+			if lhs != nil && !lhs.optional {
+				if ir, is_ir := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); is_ir {
+					if sl, is_sl := ast.expr_without_parens(lhs.expression).(^ast.String_Literal); is_sl && sl != nil {
+						obj_ir = ir
+						prop_name = string(sl.value)
+					}
+				}
+			}
+		}
+		if obj_ir != nil && obj_ir.name == fn_name && len(prop_name) > 0 {
+			prop_atom := intern_str(c, prop_name)
+			if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), prop_atom); !exists {
+				save_diags := c.diags
+				c.diags = nil
+				c.flow_state.eval_depth += 1
+				rhs_t := check_expr(c, file_id, ae.right)
+				c.flow_state.eval_depth -= 1
+				c.diags = save_diags
+				rhs_t = widen_fresh_type(c, rhs_t)
+				replaced := false
+				for &ep in expando_props {
+					if ep.name == prop_atom {
+						ep.type_id, _ = ct.make_union2(&c.store, ep.type_id, rhs_t)
+						replaced = true
+						break
+					}
+				}
+				if !replaced && len(expando_props) < cap(expando_props) {
+					append(expando_props, ct.Prop_Info{
+						name    = prop_atom,
+						type_id = rhs_t,
+						decl    = binder.Node_Ref{file = file_id, node = ae.id},
+					})
+				}
+			}
+			return
+		}
+		cur = ast.expr_without_parens(ae.right)
 	}
 }
 
@@ -1252,9 +1478,7 @@ _resolve_type_alias_body :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.T
 		return ct.TYPE_ERROR
 	}
 	save_diags := c.diags
-	if _should_suppress_diags_for_file(c, file_id) {
-		c.diags = nil
-	}
+	c.diags = _decl_diags_for_file(c, binder.Node_Ref{file = file_id, node = decl.id})
 	defer c.diags = save_diags
 	// Register type parameter shells first and defer resolving their constraints/defaults until
 	// the alias body is cached (matching TypeScript's lazy `getConstraintOfTypeParameter`), so
@@ -1310,9 +1534,7 @@ _resolve_type_param_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct
 	}
 	if tp, ok := f.nodes[ref.node].(^ast.Ts_Type_Parameter); ok && tp != nil {
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, ref.file) {
-			c.diags = nil
-		}
+		c.diags = _decl_diags_for_file(c, ref)
 		defer c.diags = save_diags
 		id, _ := ct.make_type_param(&c.store, sym.id, sym.name, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags)
 		c.declared_types[sym.id] = id

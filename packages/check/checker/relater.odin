@@ -1358,43 +1358,41 @@ _relate_types :: proc(
 			}
 		}
 		// `unknown` (and unconstrained instantiable types whose base constraint is `unknown`) is
-		// equivalent to `{} | null | undefined` under strictNullChecks (or `{}` otherwise):
-		// e.g. `unknown <: {} | null | undefined` or `T <: NonNullable<T> | null | undefined`.
+		// equivalent to `{} | null | undefined` under strictNullChecks (or `{}` otherwise), and
+		// under strictNullChecks `void` is assignable to `{} | null | undefined` (since that union
+		// is equivalent to `unknown`). Check `u_types` directly for a true empty non-nullish
+		// anonymous object `{}` (never calling `_relate_types(TYPE_EMPTY_OBJECT, target)` which
+		// would unsoundly accept `Record<string, T>`, `{ a?: T }`, `Partial<X>`, `{ toString() }`,
+		// or `object`!).
 		if kind != .Identity && len(u_types) >= 2 {
 			is_unk_src := source == ct.TYPE_UNKNOWN
 			if !is_unk_src && (ct.store_flags(&c.store, source) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
 				base_src := get_base_constraint_type(c, source)
 				is_unk_src = base_src == ct.TYPE_UNKNOWN || (sk_pre == .Type_Parameter && base_src == ct.TYPE_NONE)
 			}
-			if is_unk_src {
-				unk_maybe_start := len(c.relater.maybe_keys)
-				unk_unreliable_start := c.relater.had_unreliable_cutoff
-				r_obj := _relate_types(c, ct.TYPE_EMPTY_OBJECT, target, kind, false, in_target_intersection = in_target_intersection)
-				if r_obj != .False {
-					if !c.opts.strict_null_checks {
-						c.relater.mismatch = saved_mismatch
-						if can_cache_compound && _can_cache_relation(c, hits_before) && r_obj == .True {
-							_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
-						}
-						return r_obj
-					}
-					r_null := _relate_types(c, ct.TYPE_NULL, target, kind, false, in_target_intersection = in_target_intersection)
-					if r_null != .False {
-						r_undef := _relate_types(c, ct.TYPE_UNDEFINED, target, kind, false, in_target_intersection = in_target_intersection)
-						if r_undef != .False {
-							res_unk := ct.ternary_and(ct.ternary_and(r_obj, r_null), r_undef)
-							c.relater.mismatch = saved_mismatch
-							if can_cache_compound && _can_cache_relation(c, hits_before) && res_unk == .True {
-								_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
-							}
-							return res_unk
-						}
+			is_void_src := !is_unk_src && source == ct.TYPE_VOID && c.opts.strict_null_checks
+			if is_unk_src || is_void_src {
+				has_empty_obj := false
+				has_null := false
+				has_undef := false
+				for m in u_types {
+					mf := ct.store_flags(&c.store, m)
+					if .Null in mf {
+						has_null = true
+					} else if .Undefined in mf {
+						has_undef = true
+					} else if !has_empty_obj && _is_empty_non_nullish_object(c, m) {
+						has_empty_obj = true
 					}
 				}
-				if len(c.relater.maybe_keys) > unk_maybe_start {
-					resize(&c.relater.maybe_keys, unk_maybe_start)
+				union_covers_all := has_empty_obj && (!c.opts.strict_null_checks || (has_null && has_undef))
+				if (is_unk_src && union_covers_all) || (is_void_src && has_empty_obj && has_null && has_undef) {
+					c.relater.mismatch = saved_mismatch
+					if can_cache_compound && _can_cache_relation(c, hits_before) {
+						_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
+					}
+					return .True
 				}
-				c.relater.had_unreliable_cutoff = unk_unreliable_start
 			}
 		}
 		// If `source` is a deferred/constrained/intersection type (Conditional, Mapped, Indexed_Access,
@@ -1560,35 +1558,36 @@ _relate_types :: proc(
 				}
 			}
 		}
-		// When `target` is an Object with index signatures (other than permissive `{ [k: string]: any }`),
+		// When `target` is an Object with non-`any` index signatures — OR a Union containing such
+		// an Object (e.g. `{ [s: string]: unknown } | ArrayLike<unknown>` in `Object.values`) —
 		// a single implicitly-indexable intersection constituent `m` (e.g. `{ a: number }` in
-		// `{ a: number } & { b: string }`) must NOT short-circuit `source <: { [k: string]: number }`:
-		// only allow the single-member shortcut if `m` has explicit compatible index signatures!
-		target_has_idx := false
-		target_all_any_str_idx := false
-		if tk_pre == .Object && kind != .Comparable {
-			t_owner, t_lazy := _obj_shape_owner(c, target)
-			if tobj := ct.store_object(&c.store, t_owner); tobj != nil {
-				t_idxs := ct.object_index_infos(&c.store, tobj)
-				if len(t_idxs) > 0 {
-					target_has_idx = true
-					t_ref_m := _build_base_ref_mapper(c, target, t_owner) if t_lazy else ct.MAPPER_ID_NONE
-					has_str_any := false
-					all_any := true
-					for ii in t_idxs {
-						kt := instantiate_type(c, ii.key_type, t_ref_m) if (t_lazy && t_ref_m != ct.MAPPER_ID_NONE) else ii.key_type
-						vt := instantiate_type(c, ii.value_type, t_ref_m) if (t_lazy && t_ref_m != ct.MAPPER_ID_NONE) else ii.value_type
-						if vt != ct.TYPE_ANY {
-							all_any = false
-							break
-						}
-						if kt == ct.TYPE_STRING {
-							has_str_any = true
-						}
+		// `{ a: number } & { b: string }`, or `Partial<Core>` in `Partial<Core> & T`) must NOT
+		// short-circuit `source <: target`: only allow the single-member shortcut if `m` has
+		// explicit compatible index signatures for the matched target!
+		target_needs_explicit_idx := tk_pre == .Object && kind != .Comparable && _object_has_non_any_index_sig(c, target)
+		target_union_has_idx := false
+		t_u_stack: [16]ct.Type_Id = ---
+		target_u_members: []ct.Type_Id
+		target_u_heap := false
+		if tk_pre == .Union && kind != .Comparable {
+			if tu := ct.store_union(&c.store, target); tu != nil && len(tu.types) > 0 {
+				tu_types := tu.types
+				for u in tu_types {
+					if _object_has_non_any_index_sig(c, u) {
+						target_union_has_idx = true
+						break
 					}
-					target_all_any_str_idx = all_any && has_str_any
+				}
+				if target_union_has_idx {
+					target_u_members, target_u_heap = _stack_or_heap_copy(tu_types, t_u_stack[:], c.heap_alloc)
+					if len(target_u_members) != len(tu_types) {
+						target_union_has_idx = false
+					}
 				}
 			}
+		}
+		defer if target_u_heap {
+			delete(target_u_members, c.heap_alloc)
 		}
 
 		saved_mismatch := c.relater.mismatch
@@ -1603,21 +1602,66 @@ _relate_types :: proc(
 			}
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
-			r := _relate_types(c, m, target, kind, false, in_target_intersection = in_target_intersection)
-			if r != .False && target_has_idx && !target_all_any_str_idx &&
-				!_constituent_has_explicit_index_sigs_for_target(c, m, target, kind) {
-				if len(c.relater.maybe_keys) > saved_maybe {
-					resize(&c.relater.maybe_keys, saved_maybe)
+			r: ct.Ternary
+			if target_union_has_idx {
+				r = .False
+				for u in target_u_members {
+					if _relater_should_abort(c) {
+						c.relater.had_unreliable_cutoff = true
+						c.relater.mismatch = saved_mismatch
+						return .Maybe
+					}
+					u_maybe := len(c.relater.maybe_keys)
+					u_unreliable := c.relater.had_unreliable_cutoff
+					ur := _relate_types(c, m, u, kind, false, in_target_intersection = in_target_intersection)
+					if ur != .False && _object_has_non_any_index_sig(c, u) &&
+						!_constituent_has_explicit_index_sigs_for_target(c, m, u, kind) {
+						if len(c.relater.maybe_keys) > u_maybe {
+							resize(&c.relater.maybe_keys, u_maybe)
+						}
+						c.relater.had_unreliable_cutoff = u_unreliable
+						c.relater.mismatch = saved_mismatch
+						continue
+					}
+					if ur == .True && ct.store_kind(&c.store, u) == .Object && u != ct.TYPE_EMPTY_OBJECT &&
+						_intersection_conflicts_with_target_optional_props(c, source, inter_types, m_idx, u, kind) {
+						if len(c.relater.maybe_keys) > u_maybe {
+							resize(&c.relater.maybe_keys, u_maybe)
+						}
+						c.relater.had_unreliable_cutoff = u_unreliable
+						c.relater.mismatch = saved_mismatch
+						continue
+					}
+					if ur == .True {
+						r = .True
+						break
+					}
+					if ur == .False {
+						if len(c.relater.maybe_keys) > u_maybe {
+							resize(&c.relater.maybe_keys, u_maybe)
+						}
+						c.relater.had_unreliable_cutoff = u_unreliable
+						c.relater.mismatch = saved_mismatch
+					}
+					r = ct.ternary_or(r, ur)
 				}
-				c.relater.had_unreliable_cutoff = saved_unreliable
-				c.relater.mismatch = saved_mismatch
-				continue
+			} else {
+				r = _relate_types(c, m, target, kind, false, in_target_intersection = in_target_intersection)
+				if r != .False && target_needs_explicit_idx &&
+					!_constituent_has_explicit_index_sigs_for_target(c, m, target, kind) {
+					if len(c.relater.maybe_keys) > saved_maybe {
+						resize(&c.relater.maybe_keys, saved_maybe)
+					}
+					c.relater.had_unreliable_cutoff = saved_unreliable
+					c.relater.mismatch = saved_mismatch
+					continue
+				}
 			}
 			if r == .True {
 				// Guard against optional-property conflicts across intersection constituents:
 				// `{ __typename?: "TypeTwo" } & { a: boolean }` must NOT pass `{ __typename?: "TypeOne" }`
 				// just because `{ a: boolean }` lacks `__typename`.
-				if tk_pre == .Object && target != ct.TYPE_EMPTY_OBJECT && kind != .Comparable &&
+				if !target_union_has_idx && tk_pre == .Object && target != ct.TYPE_EMPTY_OBJECT && kind != .Comparable &&
 					_intersection_conflicts_with_target_optional_props(c, source, inter_types, m_idx, target, kind) {
 					if len(c.relater.maybe_keys) > saved_maybe {
 						resize(&c.relater.maybe_keys, saved_maybe)
@@ -1962,6 +2006,58 @@ _relate_types :: proc(
 		}
 		return .True if kind == .Comparable else .False
 	}
+	// Single-element variadic tuple source `[...X]` (or `readonly [...X]`) is assignable to `T`
+	// when `X <: T` and mutability is compatible (`[...X]` always ok; `readonly [...X]` requires
+	// `Comparable` or a concretely readonly array/tuple target — never a generic `Type_Parameter`,
+	// which could be instantiated with a mutable tuple).
+	if sk == .Tuple && kind != .Identity {
+		if st := ct.store_tuple(&c.store, source); st != nil && len(st.elem_types) == 1 && (.Variadic in st.elem_flags[0]) {
+			s_ro := st.is_readonly
+			s_elem0 := st.elem_types[0]
+			ro_ok := !s_ro || kind == .Comparable
+			if !ro_ok {
+				if tk == .Tuple {
+					if tt := ct.store_tuple(&c.store, target); tt != nil && tt.is_readonly {
+						ro_ok = true
+					}
+				} else if tk == .Object {
+					if _, t_arr_ro, is_arr := get_array_element_type(c, target); is_arr && t_arr_ro {
+						ro_ok = true
+					}
+				}
+			}
+			if ro_ok {
+				v_key := _pack_relater_pair(source, target)
+				if !_is_active_deferred_pair(&c.relater, v_key) {
+					is_root := _is_relater_root(&c.relater)
+					saved_maybe := len(c.relater.maybe_keys)
+					saved_unreliable := c.relater.had_unreliable_cutoff
+					_, _ = append(&c.relater.active_deferred, v_key)
+					vr := _relate_types(c, s_elem0, target, kind, false, in_target_intersection = in_target_intersection)
+					_ = pop(&c.relater.active_deferred)
+					if vr != .False {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							c.relater.had_unreliable_cutoff = false
+							if vr == .Maybe {
+								return .True
+							}
+						}
+						return vr
+					}
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+					} else {
+						if len(c.relater.maybe_keys) > saved_maybe {
+							resize(&c.relater.maybe_keys, saved_maybe)
+						}
+						c.relater.had_unreliable_cutoff = saved_unreliable
+					}
+				}
+			}
+		}
+	}
 	if tk == .Type_Parameter {
 		// Allow deferred conditional / mapped / indexed-access sources to simplify to their
 		// base constraints (e.g. `Substitution(T, string) <: T`) in Step 6 before rejecting!
@@ -2162,6 +2258,90 @@ _relate_types :: proc(
 	}
 
 	return .False
+}
+
+// =============================================================================
+// Empty Non-Nullish Object & Non-Any Index Signature Helpers
+// =============================================================================
+
+// Return true iff `m` is truly an empty non-nullish anonymous object `{}` (or an intersection
+// whose constituents are all empty non-nullish anonymous objects). Rejects `object`, `Object`,
+// interfaces, `Record<string, T>`, `{ a?: T }`, `Partial<X>`, `{ toString(): string }`, etc.
+@(private = "file", require_results)
+_is_empty_non_nullish_object :: proc(c: ^Checker, m: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 4 || m == ct.TYPE_NONE {
+		return false
+	}
+	if m == ct.TYPE_EMPTY_OBJECT {
+		return true
+	}
+	h := ct.store_header(&c.store, m)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Intersection {
+		inter := ct.store_intersection(&c.store, m)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		// Copy slice header by value before any recursive call.
+		inter_types := inter.types
+		for im in inter_types {
+			if !_is_empty_non_nullish_object(c, im, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if h.kind != .Object {
+		return false
+	}
+	if (.Anonymous not_in h.object_flags) || (.Mapped in h.object_flags) {
+		return false
+	}
+	ensure_object_members_resolved(c, m)
+	obj := ct.store_object(&c.store, m)
+	if obj == nil {
+		return false
+	}
+	return len(ct.object_props(&c.store, obj)) == 0 &&
+		len(ct.object_call_sigs(&c.store, obj)) == 0 &&
+		len(ct.object_construct_sigs(&c.store, obj)) == 0 &&
+		len(ct.object_index_infos(&c.store, obj)) == 0
+}
+
+// Return true iff `target` is an `.Object` with at least one index signature other than
+// permissive `{ [k: string]: any }`.
+@(private = "file", require_results)
+_object_has_non_any_index_sig :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, target) != .Object {
+		return false
+	}
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+	tobj := ct.store_object(&c.store, t_owner)
+	if tobj == nil {
+		return false
+	}
+	t_idx_count := len(ct.object_index_infos(&c.store, tobj))
+	if t_idx_count == 0 {
+		return false
+	}
+	t_ref_m := _build_base_ref_mapper(c, target, t_owner) if t_lazy else ct.MAPPER_ID_NONE
+	has_str_any := false
+	all_any := true
+	for i in 0 ..< t_idx_count {
+		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
+		kt := instantiate_type(c, ii.key_type, t_ref_m) if (t_lazy && t_ref_m != ct.MAPPER_ID_NONE) else ii.key_type
+		vt := instantiate_type(c, ii.value_type, t_ref_m) if (t_lazy && t_ref_m != ct.MAPPER_ID_NONE) else ii.value_type
+		if vt != ct.TYPE_ANY {
+			all_any = false
+			break
+		}
+		if kt == ct.TYPE_STRING {
+			has_str_any = true
+		}
+	}
+	return !(all_any && has_str_any)
 }
 
 // =============================================================================
