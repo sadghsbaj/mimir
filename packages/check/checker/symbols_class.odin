@@ -35,14 +35,28 @@ _Deferred_Class_Getter :: struct {
 @(private = "file")
 _Deferred_Class_Method :: struct {
 	file_id:     binder.File_Id,
+	name:        str.Atom,
+	fn_obj:      ct.Type_Id,
 	sig_id:      ct.Sig_Id,
 	fn:          ^ast.Function_Node,
 	is_iterator: bool,
 }
 
+@(private = "file")
+_Deferred_Ctor_Prop :: struct {
+	file_id:     binder.File_Id,
+	name:        str.Atom,
+	span:        sp.Span,
+	is_readonly: bool,
+	is_optional: bool,
+}
+
 @(private = "package")
 _Deferred_Class_Inferences :: struct {
 	props:               [dynamic]_Deferred_Class_Prop,
+	ctor_props:          [dynamic]_Deferred_Ctor_Prop,
+	ctor_fn:             ^ast.Function_Node,
+	ctor_file_id:        binder.File_Id,
 	getters:             [dynamic]_Deferred_Class_Getter,
 	methods:             [dynamic]_Deferred_Class_Method,
 	unannotated_setters: [dynamic]str.Atom,
@@ -53,6 +67,9 @@ _deferred_class_inferences_destroy :: proc(d: ^_Deferred_Class_Inferences) {
 	if d.props.allocator.procedure != nil {
 		delete(d.props)
 	}
+	if d.ctor_props.allocator.procedure != nil {
+		delete(d.ctor_props)
+	}
 	if d.getters.allocator.procedure != nil {
 		delete(d.getters)
 	}
@@ -61,6 +78,316 @@ _deferred_class_inferences_destroy :: proc(d: ^_Deferred_Class_Inferences) {
 	}
 	if d.unannotated_setters.allocator.procedure != nil {
 		delete(d.unannotated_setters)
+	}
+}
+
+// Look up a contextual return type for an unannotated method override from `inst_id`'s
+// base classes / merged interfaces (D-5: prevents widening `'all' | 'explicit'` to `string`).
+@(private = "file", require_results)
+_find_base_method_contextual_return :: proc(
+	c: ^Checker,
+	inst_id: ct.Type_Id,
+	method_name: str.Atom,
+	is_async: bool,
+	is_gen: bool,
+) -> ct.Type_Id {
+	if method_name == str.ATOM_NONE {
+		return ct.TYPE_NONE
+	}
+	inst_obj := ct.store_object(&c.store, inst_id)
+	if inst_obj == nil {
+		return ct.TYPE_NONE
+	}
+	bases := ct.object_base_types(&c.store, inst_obj)
+	if len(bases) == 0 {
+		return ct.TYPE_NONE
+	}
+	bases_stack: [8]ct.Type_Id = ---
+	bases_snap, bases_heap := _stack_or_heap_copy(bases, bases_stack[:], c.heap_alloc)
+	defer if bases_heap {
+		delete(bases_snap, c.heap_alloc)
+	}
+	for bt in bases_snap {
+		prop, ok := get_property_of_type(c, bt, method_name)
+		if !ok || prop.type_id == ct.TYPE_NONE || prop.type_id == ct.TYPE_ANY || prop.type_id == ct.TYPE_ERROR {
+			continue
+		}
+		if ct.store_kind(&c.store, prop.type_id) != .Object {
+			continue
+		}
+		ensure_object_members_resolved(c, prop.type_id)
+		fn_obj := ct.store_object(&c.store, prop.type_id)
+		if fn_obj == nil {
+			continue
+		}
+		sigs := ct.object_call_sigs(&c.store, fn_obj)
+		if len(sigs) != 1 {
+			continue
+		}
+		sig := ct.store_signature(&c.store, sigs[0])
+		if sig == nil {
+			continue
+		}
+		ret_t := sig.return_type
+		if ret_t == ct.TYPE_NONE || ret_t == ct.TYPE_ANY || ret_t == ct.TYPE_ERROR ||
+			ret_t == ct.TYPE_VOID || ret_t == ct.TYPE_NEVER || ret_t == ct.TYPE_UNKNOWN {
+			continue
+		}
+		if is_async && !is_gen {
+			unwrapped := unwrap_awaited_type(c, ret_t)
+			if unwrapped != ct.TYPE_NONE && unwrapped != ct.TYPE_ANY && unwrapped != ct.TYPE_ERROR && unwrapped != ct.TYPE_VOID {
+				return unwrapped
+			}
+		}
+		return ret_t
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file")
+_Ctor_Prop_Accum :: struct {
+	types:          [dynamic]ct.Type_Id,
+	definitely_set: bool,
+}
+
+@(private = "file", require_results)
+_extract_this_prop_assign_atom :: proc(
+	c: ^Checker,
+	lhs: ast.Assign_Target,
+) -> (str.Atom, bool) {
+	#partial switch t in lhs {
+	case ^ast.Static_Member_Expr:
+		if t != nil && !t.optional && len(t.property.name) > 0 {
+			if _, is_this := ast.expr_without_parens(t.object).(^ast.This_Expr); is_this {
+				return intern_str(c, t.property.name), true
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if t != nil && !t.optional {
+			if _, is_this := ast.expr_without_parens(t.object).(^ast.This_Expr); is_this {
+				if sl, is_sl := ast.expr_without_parens(t.expression).(^ast.String_Literal); is_sl && sl != nil {
+					return intern_str(c, string(sl.value)), true
+				}
+			}
+		}
+	}
+	return str.ATOM_NONE, false
+}
+
+@(private = "file")
+_scan_ctor_expr_for_prop_assigns :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	props: []_Deferred_Ctor_Prop,
+	accums: []_Ctor_Prop_Accum,
+	is_unconditional: bool,
+	depth: int = 0,
+) {
+	if expr == nil || depth >= 16 {
+		return
+	}
+	cur := ast.expr_without_parens(expr)
+	#partial switch e in cur {
+	case ^ast.Assignment_Expr:
+		if e == nil {
+			return
+		}
+		if e.op == .Assign {
+			if prop_atom, ok := _extract_this_prop_assign_atom(c, e.left); ok {
+				for p, idx in props {
+					if p.name == prop_atom {
+						save_diags := c.diags
+						c.diags = nil
+						rhs_t := check_expr(c, file_id, e.right)
+						c.diags = save_diags
+						pt := ct.get_regular_type(&c.store, rhs_t) if p.is_readonly else widen_fresh_type(c, rhs_t)
+						if !p.is_readonly && !_expr_is_type_assertion(e.right) {
+							pt = widen_unique_symbols(c, pt)
+						}
+						if pt != ct.TYPE_NONE && pt != ct.TYPE_ERROR {
+							if accums[idx].types.allocator.procedure == nil {
+								accums[idx].types, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
+							}
+							_, _ = append(&accums[idx].types, pt)
+							if is_unconditional {
+								accums[idx].definitely_set = true
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		_scan_ctor_expr_for_prop_assigns(c, file_id, e.right, props, accums, is_unconditional, depth + 1)
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			for sub in e.expressions {
+				_scan_ctor_expr_for_prop_assigns(c, file_id, sub, props, accums, is_unconditional, depth + 1)
+			}
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			_scan_ctor_expr_for_prop_assigns(c, file_id, e.left, props, accums, is_unconditional, depth + 1)
+			_scan_ctor_expr_for_prop_assigns(c, file_id, e.right, props, accums, false, depth + 1)
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			_scan_ctor_expr_for_prop_assigns(c, file_id, e.test, props, accums, is_unconditional, depth + 1)
+			_scan_ctor_expr_for_prop_assigns(c, file_id, e.consequent, props, accums, false, depth + 1)
+			_scan_ctor_expr_for_prop_assigns(c, file_id, e.alternate, props, accums, false, depth + 1)
+		}
+	}
+}
+
+@(private = "file")
+_scan_ctor_stmts_for_prop_assigns :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmts: []ast.Stmt,
+	props: []_Deferred_Ctor_Prop,
+	accums: []_Ctor_Prop_Accum,
+	is_unconditional: bool,
+	depth: int = 0,
+) {
+	if depth >= 16 {
+		return
+	}
+	for stmt in stmts {
+		if stmt == nil {
+			continue
+		}
+		#partial switch s in stmt {
+		case ^ast.Expr_Stmt:
+			if s != nil {
+				_scan_ctor_expr_for_prop_assigns(c, file_id, s.expression, props, accums, is_unconditional, depth + 1)
+			}
+		case ^ast.Block_Stmt:
+			if s != nil {
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, s.body, props, accums, is_unconditional, depth + 1)
+			}
+		case ^ast.If_Stmt:
+			if s != nil {
+				_scan_ctor_expr_for_prop_assigns(c, file_id, s.test, props, accums, is_unconditional, depth + 1)
+				conseq := [1]ast.Stmt{s.consequent}
+				if is_unconditional && s.alternate != nil && len(accums) <= 32 {
+					prev_def: [32]bool
+					then_def: [32]bool
+					for a, idx in accums {
+						prev_def[idx] = a.definitely_set
+						accums[idx].definitely_set = false
+					}
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, conseq[:], props, accums, true, depth + 1)
+					for a, idx in accums {
+						then_def[idx] = a.definitely_set
+						accums[idx].definitely_set = false
+					}
+					alt := [1]ast.Stmt{s.alternate}
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, alt[:], props, accums, true, depth + 1)
+					for &a, idx in accums {
+						a.definitely_set = prev_def[idx] || (then_def[idx] && a.definitely_set)
+					}
+				} else {
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, conseq[:], props, accums, false, depth + 1)
+					if s.alternate != nil {
+						alt := [1]ast.Stmt{s.alternate}
+						_scan_ctor_stmts_for_prop_assigns(c, file_id, alt[:], props, accums, false, depth + 1)
+					}
+				}
+			}
+		case ^ast.Try_Stmt:
+			if s != nil {
+				if s.block != nil {
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, s.block.body, props, accums, is_unconditional, depth + 1)
+				}
+				if s.handler != nil && s.handler.body != nil {
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, s.handler.body.body, props, accums, false, depth + 1)
+				}
+				if s.finalizer != nil {
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, s.finalizer.body, props, accums, is_unconditional, depth + 1)
+				}
+			}
+		case ^ast.Switch_Stmt:
+			if s != nil {
+				for &sc in s.cases {
+					_scan_ctor_stmts_for_prop_assigns(c, file_id, sc.consequent, props, accums, false, depth + 1)
+				}
+			}
+		case ^ast.For_Stmt:
+			if s != nil && s.body != nil {
+				b := [1]ast.Stmt{s.body}
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, b[:], props, accums, false, depth + 1)
+			}
+		case ^ast.For_In_Stmt:
+			if s != nil && s.body != nil {
+				b := [1]ast.Stmt{s.body}
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, b[:], props, accums, false, depth + 1)
+			}
+		case ^ast.For_Of_Stmt:
+			if s != nil && s.body != nil {
+				b := [1]ast.Stmt{s.body}
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, b[:], props, accums, false, depth + 1)
+			}
+		case ^ast.While_Stmt:
+			if s != nil && s.body != nil {
+				b := [1]ast.Stmt{s.body}
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, b[:], props, accums, false, depth + 1)
+			}
+		case ^ast.Do_While_Stmt:
+			if s != nil && s.body != nil {
+				b := [1]ast.Stmt{s.body}
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, b[:], props, accums, false, depth + 1)
+			}
+		case ^ast.Labeled_Stmt:
+			if s != nil && s.body != nil {
+				b := [1]ast.Stmt{s.body}
+				_scan_ctor_stmts_for_prop_assigns(c, file_id, b[:], props, accums, is_unconditional, depth + 1)
+			}
+		}
+	}
+}
+
+// TypeScript `getTypeFromClassPropertyAssignments` (P3-F): infer types of unannotated,
+// initializer-less class properties from `this.prop = rhs` assignments in the constructor body.
+@(private = "file")
+_infer_class_props_from_constructor :: proc(
+	c: ^Checker,
+	inst_id: ct.Type_Id,
+	d: ^_Deferred_Class_Inferences,
+) {
+	if len(d.ctor_props) == 0 || d.ctor_fn == nil || d.ctor_fn.body == nil {
+		return
+	}
+	accums, err := make([]_Ctor_Prop_Accum, len(d.ctor_props), c.heap_alloc)
+	if err != nil {
+		return
+	}
+	defer {
+		for &a in accums {
+			if a.types.allocator.procedure != nil {
+				delete(a.types)
+			}
+		}
+		delete(accums, c.heap_alloc)
+	}
+	_scan_ctor_stmts_for_prop_assigns(c, d.ctor_file_id, d.ctor_fn.body.statements, d.ctor_props[:], accums, true)
+	for item, idx in d.ctor_props {
+		if len(accums[idx].types) == 0 {
+			continue
+		}
+		inferred_t, _ := ct.make_union(&c.store, accums[idx].types[:])
+		if inferred_t == ct.TYPE_NONE || inferred_t == ct.TYPE_ERROR {
+			continue
+		}
+		if !accums[idx].definitely_set && !item.is_optional && c.opts.strict_null_checks {
+			inferred_t, _ = ct.make_union2(&c.store, inferred_t, ct.TYPE_UNDEFINED)
+		}
+		if prop, ok := ct.object_find_prop(&c.store, ct.store_object(&c.store, inst_id), item.name); ok {
+			prop.type_id = inferred_t
+		}
+	}
+	if ih := ct.store_header(&c.store, inst_id); ih != nil {
+		ih.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables, .Polymorphic_This_Checked, .Has_Polymorphic_This}
 	}
 }
 
@@ -86,6 +413,9 @@ _run_deferred_class_inferences :: proc(
 			prop.type_id = pt
 		}
 		c.diags = save_diags
+	}
+	if len(d.ctor_props) > 0 {
+		_infer_class_props_from_constructor(c, inst_id, d)
 	}
 	for item in d.getters {
 		save_diags := c.diags
@@ -128,7 +458,27 @@ _run_deferred_class_inferences :: proc(
 			if _should_suppress_diags_for_file(c, item.file_id) {
 				c.diags = nil
 			}
-			_finish_function_node_signature_inference(c, item.file_id, item.fn, item.sig_id)
+			ctx_ret := ct.TYPE_NONE
+			if item.fn != nil && item.fn.return_type == nil && item.name != str.ATOM_NONE {
+				ctx_ret = _find_base_method_contextual_return(
+					c,
+					inst_id,
+					item.name,
+					.Async in item.fn.flags,
+					.Generator in item.fn.flags,
+				)
+			}
+			_finish_function_node_signature_inference(c, item.file_id, item.fn, item.sig_id, ctx_ret)
+			// Invalidate cached type-variable / polymorphic-this bits because deferred inference
+			// may have mutated `sig.return_type` to polymorphic `this` (D-6).
+			if item.fn_obj != ct.TYPE_NONE {
+				if fh := ct.store_header(&c.store, item.fn_obj); fh != nil {
+					fh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+				}
+			}
+			if ih := ct.store_header(&c.store, inst_id); ih != nil {
+				ih.object_flags -= {.Polymorphic_This_Checked, .Has_Polymorphic_This, .Contains_Type_Variables_Computed, .Contains_Type_Variables}
+			}
 			c.diags = save_diags
 		}
 	}
@@ -265,6 +615,17 @@ _populate_class_instance_members :: proc(
 							value       = el.value,
 							is_readonly = .Readonly in el.flags,
 						})
+					} else if has_ctor_body && !is_ambient_cls && (.Declare not_in el.flags) && (.Abstract not_in el.flags) {
+						if deferred.ctor_props.allocator.procedure == nil {
+							deferred.ctor_props, _ = make([dynamic]_Deferred_Ctor_Prop, 0, 4, c.heap_alloc)
+						}
+						_, _ = append(&deferred.ctor_props, _Deferred_Ctor_Prop{
+							file_id     = file_id,
+							name        = key_atom,
+							span        = el.span,
+							is_readonly = .Readonly in el.flags,
+							is_optional = .Optional in el.flags,
+						})
 					} else if c.opts.no_implicit_any && !is_js && (is_ambient_cls || (.Declare in el.flags) || (.Abstract in el.flags) || !has_ctor_body) {
 						if !((is_ambient_cls || (.Declare in el.flags)) && el.accessibility == .Private) {
 							emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
@@ -273,6 +634,9 @@ _populate_class_instance_members :: proc(
 				}
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+			if _is_numeric_property_key(c, el.key, .Computed in el.flags, key_type) {
+				pflags += {.Numeric_Key}
+			}
 			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
 				type_id = pt,
@@ -325,6 +689,17 @@ _populate_class_instance_members :: proc(
 						value       = el.value,
 						is_readonly = false,
 					})
+				} else if has_ctor_body && !is_ambient_cls && (.Declare not_in el.flags) && (.Abstract not_in el.flags) {
+					if deferred.ctor_props.allocator.procedure == nil {
+						deferred.ctor_props, _ = make([dynamic]_Deferred_Ctor_Prop, 0, 4, c.heap_alloc)
+					}
+					_, _ = append(&deferred.ctor_props, _Deferred_Ctor_Prop{
+						file_id     = file_id,
+						name        = key_atom,
+						span        = el.span,
+						is_readonly = false,
+						is_optional = .Optional in el.flags,
+					})
 				} else if c.opts.no_implicit_any && !is_js && (is_ambient_cls || (.Declare in el.flags) || (.Abstract in el.flags) || !has_ctor_body) {
 					if !((is_ambient_cls || (.Declare in el.flags)) && el.accessibility == .Private) {
 						emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
@@ -332,6 +707,9 @@ _populate_class_instance_members :: proc(
 				}
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+			if _is_numeric_property_key(c, el.key, .Computed in el.flags, key_type) {
+				pflags += {.Numeric_Key}
+			}
 			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
 				type_id = pt,
@@ -345,6 +723,10 @@ _populate_class_instance_members :: proc(
 				continue
 			}
 			if el.kind == .Constructor {
+				if el.value != nil && el.value.body != nil {
+					deferred.ctor_fn = el.value
+					deferred.ctor_file_id = file_id
+				}
 				// Constructor parameter properties (`constructor(public x: number, private readonly y: string)`).
 				if el.value != nil && el.value.params != nil {
 					for &p in el.value.params.items {
@@ -495,6 +877,9 @@ _populate_class_instance_members :: proc(
 				continue
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+			if _is_numeric_property_key(c, el.key, .Computed in el.flags, key_type) {
+				pflags += {.Numeric_Key}
+			}
 
 			if el.kind == .Get {
 				ret_t := get_type_from_type_annotation(c, file_id, el.value.return_type)
@@ -609,23 +994,25 @@ _populate_class_instance_members :: proc(
 			if c.diags != nil && !is_js {
 				_check_fn_explicit_return_rules(c, file_id, el.value, sig_id)
 			}
-			if el.value.body != nil && (el.value.return_type == nil || _is_js_file_id(c, file_id)) {
-				if deferred.methods.allocator.procedure == nil {
-					deferred.methods, _ = make([dynamic]_Deferred_Class_Method, 0, 8, c.heap_alloc)
-				}
-				_, _ = append(&deferred.methods, _Deferred_Class_Method{
-					file_id     = file_id,
-					sig_id      = sig_id,
-					fn          = el.value,
-					is_iterator = _is_iterator_method_key(c, key_atom, el.key, .Computed in el.flags),
-				})
-			}
 			fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 			if f_err != nil {
 				continue
 			}
 			single_sig := [1]ct.Sig_Id{sig_id}
 			_ = ct.object_freeze_members(&c.store, fn_obj, nil, single_sig[:], nil, nil, nil)
+			if el.value.body != nil && (el.value.return_type == nil || _is_js_file_id(c, file_id)) {
+				if deferred.methods.allocator.procedure == nil {
+					deferred.methods, _ = make([dynamic]_Deferred_Class_Method, 0, 8, c.heap_alloc)
+				}
+				_, _ = append(&deferred.methods, _Deferred_Class_Method{
+					file_id     = file_id,
+					name        = key_atom,
+					fn_obj      = fn_obj,
+					sig_id      = sig_id,
+					fn          = el.value,
+					is_iterator = _is_iterator_method_key(c, key_atom, el.key, .Computed in el.flags),
+				})
+			}
 			_, is_priv_method := el.key.(^ast.Private_Ident)
 			m_flags := pflags | {.Method, .Readonly} if is_priv_method else pflags | {.Method}
 			member_builder_add_prop(c, mb_mark, ct.Prop_Info{

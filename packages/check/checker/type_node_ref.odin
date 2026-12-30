@@ -688,6 +688,7 @@ _instantiate_type_alias_body :: proc(
 	}
 
 	hits_before := c.instantiation_limit_hits
+	circ_before := c.circular_alias_hits
 	c.instantiation_depth += 1
 	body_t := get_declared_type_of_symbol(c, sym_id)
 	active_entry := Active_Alias_Inst{
@@ -739,10 +740,11 @@ _instantiate_type_alias_body :: proc(
 	}
 
 	if c.instantiation_limit_hits == hits_before &&
+		c.circular_alias_hits == circ_before &&
 		!c.oom &&
 		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET &&
-		c.resolving_type_alias_depth == 0 &&
-		len(c.pending_deferred_types) == 0 {
+		len(c.pending_deferred_types) == 0 &&
+		c.unpopulated_inst_shells == 0 {
 		_alias_inst_cache_put(&c.alias_inst_cache, c.store.arena_alloc, sym_id, args, res)
 		_record_alias_origin(c, res, sym_id, args)
 	}

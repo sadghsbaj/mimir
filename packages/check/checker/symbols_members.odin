@@ -2,6 +2,7 @@
 // Interface and generic reference lazy member resolution, merged declaration checks, and heritage merging.
 package checker
 
+import "core:mem"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
@@ -356,12 +357,16 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			_record_pending_ref_rematerialization(c, type_id)
 		}
 	}
-	c.members_resolving_depth -= 1
-
-	// Replay any heritage merges that ran while `type_id` was still mid-resolution.
+	// Replay any heritage merges that ran while `type_id` was still mid-resolution
+	// WHILE `c.members_resolving_depth` is still elevated so re-entrant `keyof`,
+	// assignability, and property lookups never snapshot a half-merged target (D-3).
 	if len(c.pending_heritage_merges) > 0 {
 		_drain_pending_heritage_merges(c, type_id)
 	}
+	if len(c.pending_ref_rematerializations) > 0 {
+		_invalidate_pending_refs_for_target(c, type_id)
+	}
+	c.members_resolving_depth -= 1
 
 	// Validate explicit TS 4.7 `in` / `out` variance annotations ONCE per generic interface or class
 	// after `.Members_Resolved` is set and heritage merges are complete.
@@ -500,7 +505,22 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 				((.Reference in bh.object_flags) || (.Instantiated in bh.object_flags)) {
 				bh.object_flags -= {.Members_Resolved, .Base_Types_Resolved}
 			}
+			// Mark `pair.dst` as `.Members_Resolving` (and clear `.Members_Resolved`) across
+			// `_merge_base_type_into_object` so re-entrant `keyof`/relation checks during base
+			// property instantiation cannot observe or cache a half-merged destination (D-3).
+			dst_was_resolved := false
+			if dh := ct.store_header(&c.store, pair.dst); dh != nil && dh.kind == .Object {
+				dst_was_resolved = .Members_Resolved in dh.object_flags
+				dh.object_flags -= {.Members_Resolved}
+				dh.object_flags += {.Members_Resolving}
+			}
 			_merge_base_type_into_object(c, pair.dst, pair.base)
+			if dh := ct.store_header(&c.store, pair.dst); dh != nil && dh.kind == .Object {
+				dh.object_flags -= {.Members_Resolving}
+				if dst_was_resolved {
+					dh.object_flags += {.Members_Resolved}
+				}
+			}
 			_invalidate_pending_refs_for_target(c, pair.dst)
 			already_queued := false
 			for w in worklist {
@@ -512,6 +532,9 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 			if !already_queued {
 				_, _ = append(&worklist, pair.dst)
 			}
+		}
+		if len(ready) > 0 && c.prop_lookup_cache != nil {
+			mem.zero_slice(c.prop_lookup_cache)
 		}
 	}
 }
@@ -548,6 +571,11 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 			con := chk.constraint
 			if chk.raw_constraint != ct.TYPE_NONE {
 				con = instantiate_type(c, chk.raw_constraint, chk.mapper) if chk.mapper != ct.MAPPER_ID_NONE else chk.raw_constraint
+			}
+			if ct.store_kind(&c.store, con) == .Index {
+				if ix := ct.store_index_type(&c.store, con); ix != nil && !could_contain_type_variables(c, ix.target) {
+					con = eval_keyof_type(c, ix.target)
+				}
 			}
 			if con == ct.TYPE_NONE || con == ct.TYPE_ERROR || con == ct.TYPE_ANY {
 				c.diags = save_chk_diags
@@ -940,8 +968,8 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	// Freeze own + inherited members into exact-sized immutable arena slices on `type_id`.
 	member_builder_freeze(c, type_id, mb_mark)
 
-	// Run deferred class property/getter/method body inference now that all own + inherited members exist.
-	if is_class_sym && (len(deferred_class.props) > 0 || len(deferred_class.getters) > 0 || len(deferred_class.methods) > 0) {
+	// Run deferred class property/getter/method/constructor-assigned body inference now that all own + inherited members exist.
+	if is_class_sym && (len(deferred_class.props) > 0 || len(deferred_class.ctor_props) > 0 || len(deferred_class.getters) > 0 || len(deferred_class.methods) > 0) {
 		_run_deferred_class_inferences(c, type_id, &deferred_class)
 	}
 

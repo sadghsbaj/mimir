@@ -301,6 +301,7 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 
 	// Cycle guard for type aliases / enums / type params.
 	if c.resolving_declared[sym_id] {
+		c.circular_alias_hits += 1
 		_emit_circular_symbol_diag(c, sym)
 		return ct.TYPE_ERROR
 	}
@@ -494,7 +495,11 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 			if is_const {
 				return _strip_fresh_objects_only(c, init_t)
 			}
-			return widen_fresh_type(c, init_t)
+			wt := widen_fresh_type(c, init_t)
+			if !_expr_is_type_assertion(d.init) {
+				wt = widen_unique_symbols(c, wt)
+			}
+			return wt
 		}
 		// Check if inside for-in / for-of!
 		if parent_id := f.parents[d.id]; parent_id != syntax.NODE_ID_NONE && int(parent_id) < len(f.nodes) {
@@ -1191,6 +1196,9 @@ _collect_expando_from_expr :: proc(
 				c.flow_state.eval_depth -= 1
 				c.diags = save_diags
 				rhs_t = widen_fresh_type(c, rhs_t)
+				if !_expr_is_type_assertion(ae.right) {
+					rhs_t = widen_unique_symbols(c, rhs_t)
+				}
 				replaced := false
 				for &ep in expando_props {
 					if ep.name == prop_atom {
@@ -1219,6 +1227,7 @@ _finish_function_node_signature_inference :: proc(
 	file_id: binder.File_Id,
 	fn: ^ast.Function_Node,
 	sig_id: ct.Sig_Id,
+	contextual_ret: ct.Type_Id = ct.TYPE_NONE,
 ) {
 	// Apply JS-only JSDoc `@param {T}` / `@returns {T}` types on unannotated `.js` functions.
 	has_jsdoc_ret := false
@@ -1258,7 +1267,7 @@ _finish_function_node_signature_inference :: proc(
 		if sig := ct.store_signature(&c.store, sig_id); sig != nil && sig.this_param != ct.TYPE_NONE {
 			c.cur_this_type = sig.this_param
 		}
-		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen, ct.TYPE_NONE, &widened_tuple, fn.kind == .Expression)
+		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen, contextual_ret, &widened_tuple, fn.kind == .Expression)
 		c.cur_this_type = save_this
 		c.in_non_arrow_fn = save_non_arrow
 		if widened_tuple && c.opts.no_implicit_any && !c.opts.strict_null_checks && !_is_js_file_id(c, file_id) && c.diags != nil {
@@ -1345,7 +1354,12 @@ _infer_function_body_return_type :: proc(
 		if !c.opts.strict_null_checks && out_widened_tuple != nil && _tuple_has_nullish_widening(c, u) {
 			out_widened_tuple^ = true
 		}
-		raw_ret = widen_fresh_type(c, u)
+		if contextual_ret != ct.TYPE_NONE && contextual_ret != ct.TYPE_ANY && contextual_ret != ct.TYPE_UNKNOWN &&
+			is_type_assignable_to(c, ct.get_regular_type(&c.store, u), contextual_ret) {
+			raw_ret = ct.get_regular_type(&c.store, u)
+		} else {
+			raw_ret = widen_fresh_type(c, u)
+		}
 	} else if is_fn_expr_or_arrow && !is_gen && stmt_list_terminates_with_flow(c, file_id, body.statements) {
 		// TypeScript infers `never` (not `void`) for arrow functions and function expressions
 		// with zero return statements whose body end is unreachable (e.g. `() => { throw err; }`).

@@ -313,7 +313,10 @@ get_instantiated_property_of_ref :: proc(
 			inst_prop.write_type_id = instantiate_type(c, raw_prop.write_type_id, mapper)
 		}
 	}
-	if _can_cache_symbol_result(c, hits_before, inst_prop.type_id) &&
+	th_after := ct.store_header(&c.store, target)
+	target_finalized := th_after != nil && (.Members_Resolved in th_after.object_flags) && (.Members_Resolving not_in th_after.object_flags)
+	if target_finalized &&
+		_can_cache_symbol_result(c, hits_before, inst_prop.type_id) &&
 		(inst_prop.write_type_id == ct.TYPE_NONE || _can_cache_symbol_result(c, hits_before, inst_prop.write_type_id)) {
 		_ = ct.object_add_prop(&c.store, ref_id, inst_prop)
 	}
@@ -351,6 +354,10 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 	if obj.mapper != ct.MAPPER_ID_NONE {
 		return obj.mapper
 	}
+	// Never permanently cache a `this`-less mapper on `ref_id` while `target` is still
+	// resolving members or deferred class method inferences (D-6).
+	th := ct.store_header(&c.store, target)
+	can_cache_mapper := th != nil && (.Members_Resolved in th.object_flags) && (.Members_Resolving not_in th.object_flags)
 
 	t_tparams := ct.object_type_params(&c.store, tobj)
 	o_targs := ct.object_type_args(&c.store, obj)
@@ -361,7 +368,9 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 	}
 	if total == 1 && n_tp == 1 {
 		mapper, _ := ct.make_simple_mapper(&c.store, t_tparams[0], o_targs[0])
-		ct.store_object(&c.store, ref_id).mapper = mapper
+		if can_cache_mapper {
+			ct.store_object(&c.store, ref_id).mapper = mapper
+		}
 		return mapper
 	}
 
@@ -399,7 +408,9 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 		}
 	}
 	mapper, _ := ct.make_array_mapper(&c.store, tp_copy, args_copy)
-	ct.store_object(&c.store, ref_id).mapper = mapper
+	if can_cache_mapper {
+		ct.store_object(&c.store, ref_id).mapper = mapper
+	}
 	return mapper
 }
 
@@ -536,6 +547,12 @@ _get_instantiated_property_of_ref_with_receiver :: proc(
 		return {}, false
 	}
 	raw_prop := raw_ptr^
+	// O(1) fast exit when `raw_prop` has no free type variables (neither class/interface type
+	// params nor polymorphic `this`) — avoids hierarchy walk, mapper allocation, and instantiation!
+	if !_type_may_mention_free_this_type(c, raw_prop.type_id) &&
+		(raw_prop.write_type_id == ct.TYPE_NONE || !_type_may_mention_free_this_type(c, raw_prop.write_type_id)) {
+		return raw_prop, true
+	}
 	this_tps: [dynamic; 32]ct.Type_Id
 	_collect_hierarchy_this_types_wide(c, target, &this_tps)
 	t_tparams := ct.object_type_params(&c.store, tobj)
@@ -631,11 +648,63 @@ get_instantiated_property_of_anon :: proc(
 }
 
 @(private = "file", require_results)
+_prop_lookup_hash :: #force_inline proc "contextless" (type_id: ct.Type_Id, prop_name: str.Atom, receiver_t: ct.Type_Id) -> u32 {
+	return (u32(type_id) * 2654435761) ~ (u32(prop_name) * 2246822519) ~ (u32(receiver_t) * 3266489917)
+}
+
+@(private = "file")
+_prop_lookup_cache_put :: #force_inline proc(
+	c: ^Checker,
+	slot: u32,
+	type_id: ct.Type_Id,
+	prop_name: str.Atom,
+	receiver_t: ct.Type_Id,
+	prop: ct.Prop_Info,
+	found: bool,
+) {
+	if c.prop_lookup_cache == nil {
+		buf, err := make([]Prop_Lookup_Entry, PROP_LOOKUP_CACHE_SIZE, c.heap_alloc)
+		if err != nil {
+			return
+		}
+		c.prop_lookup_cache = buf
+	}
+	c.prop_lookup_cache[slot] = Prop_Lookup_Entry{
+		type_id    = type_id,
+		prop_name  = prop_name,
+		receiver_t = receiver_t,
+		prop       = prop,
+		found      = found,
+	}
+}
+
+@(private = "file", require_results)
+_can_fallback_object_proto :: #force_inline proc "contextless" (c: ^Checker, m: ct.Type_Id) -> bool {
+	mh := ct.store_header(&c.store, m)
+	if mh == nil {
+		return false
+	}
+	#partial switch mh.kind {
+	case .Object:
+		if mh.symbol != binder.SYMBOL_ID_NONE {
+			if esym := binder.get_symbol(c.pb, mh.symbol); esym != nil && (.Const_Enum in esym.flags) {
+				return false
+			}
+		}
+		return true
+	case .Mapped, .Intersection:
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _get_property_of_type_with_receiver :: proc(
 	c: ^Checker,
 	type_id: ct.Type_Id,
 	prop_name: str.Atom,
 	receiver_t: ct.Type_Id,
+	skip_object_proto_fallback: bool = false,
 ) -> (ct.Prop_Info, bool) {
 	if type_id == ct.TYPE_NONE || prop_name == str.ATOM_NONE {
 		return {}, false
@@ -648,12 +717,36 @@ _get_property_of_type_with_receiver :: proc(
 	sym := h.symbol
 	obj_flags := h.object_flags
 
+	// L1 direct-mapped cache for finalized `.Object` and `.Intersection` lookups (Perf-7).
+	// Strictly bypassed while any object members, heritage merges, deferred types, or shells are active.
+	can_cache_l1 := !skip_object_proto_fallback &&
+		c.members_resolving_depth == 0 &&
+		len(c.pending_heritage_merges) == 0 &&
+		len(c.pending_deferred_types) == 0 &&
+		c.unpopulated_inst_shells == 0 &&
+		(kind == .Intersection || (kind == .Object && (.Members_Resolved in obj_flags) && (.Members_Resolving not_in obj_flags)))
+	cache_slot := u32(0)
+	hits_before := c.instantiation_limit_hits
+	if can_cache_l1 {
+		cache_slot = _prop_lookup_hash(type_id, prop_name, receiver_t) & PROP_LOOKUP_CACHE_MASK
+		if c.prop_lookup_cache != nil {
+			entry := c.prop_lookup_cache[cache_slot]
+			if entry.type_id == type_id && entry.prop_name == prop_name && entry.receiver_t == receiver_t {
+				return entry.prop, entry.found
+			}
+		}
+	}
+
 	switch kind {
 	case .Object:
 		// Re-bind polymorphic `this` on already-materialized generic `Type_Reference`s when accessed
 		// through a wider/intersection receiver (e.g. `Mock<T> = MockInstance<T> & { (...args): any }`).
 		if (.Reference in obj_flags) && (.Members_Resolved in obj_flags) && receiver_t != type_id {
 			if p, ok := _get_instantiated_property_of_ref_with_receiver(c, type_id, prop_name, receiver_t); ok {
+				if can_cache_l1 && c.instantiation_limit_hits == hits_before && !c.oom && !c.file_aborted && !c.store.budget_exceeded &&
+					c.members_resolving_depth == 0 && len(c.pending_heritage_merges) == 0 && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 {
+					_prop_lookup_cache_put(c, cache_slot, type_id, prop_name, receiver_t, p, true)
+				}
 				return p, true
 			}
 		}
@@ -674,15 +767,17 @@ _get_property_of_type_with_receiver :: proc(
 			}
 			if has_sigs {
 				if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
-					if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+					if p, ok := _get_property_of_type_with_receiver(c, fn_t, prop_name, fn_t, skip_object_proto_fallback); ok {
 						return p, true
 					}
 				}
 			}
-			if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
-				if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-					if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-						return p^, true
+			if !skip_object_proto_fallback {
+				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+							return p^, true
+						}
 					}
 				}
 			}
@@ -702,15 +797,17 @@ _get_property_of_type_with_receiver :: proc(
 				}
 				if has_sigs {
 					if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
-						if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+						if p, ok := _get_property_of_type_with_receiver(c, fn_t, prop_name, fn_t, skip_object_proto_fallback); ok {
 							return p, true
 						}
 					}
 				}
-				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
-					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-						if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-							return p^, true
+				if !skip_object_proto_fallback {
+					if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+						if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+							if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+								return p^, true
+							}
 						}
 					}
 				}
@@ -730,6 +827,9 @@ _get_property_of_type_with_receiver :: proc(
 					return prop, true
 				}
 			}
+			is_globalthis := obj.name == c.atom_globalthis && _is_global_this_symbol(c, sym)
+			res_prop: ct.Prop_Info
+			res_found := false
 			if p, ok := ct.object_find_prop(&c.store, obj, prop_name); ok {
 				prop := p^
 				cur_flags := ct.store_object_flags(&c.store, type_id)
@@ -738,37 +838,55 @@ _get_property_of_type_with_receiver :: proc(
 					(obj.this_type != ct.TYPE_NONE || len(ct.object_base_types(&c.store, obj)) > 0) {
 					prop = _instantiate_prop_this_types(c, prop, type_id, receiver_t)
 				}
-				return prop, true
-			}
-			// O(1) lazy property resolution on `globalThis` object (avoids eagerly resolving all globals).
-			if obj.name == c.atom_globalthis && _is_global_this_symbol(c, sym) {
+				res_prop = prop
+				res_found = true
+			} else if is_globalthis {
+				// O(1) lazy property resolution on `globalThis` object (avoids eagerly resolving all globals).
 				if gp, gok := _lookup_global_this_property(c, prop_name); gok {
 					return gp, true
 				}
 			}
-			has_sigs := len(ct.object_call_sigs(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0
-			// Fallback to global `Function` properties (call/apply/bind) for callables.
-			if has_sigs {
-				if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
-					if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
-						return p, true
+			if !res_found {
+				has_sigs := len(ct.object_call_sigs(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0
+				// Fallback to global `Function` properties (call/apply/bind) for callables.
+				if has_sigs {
+					if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
+						if p, ok := _get_property_of_type_with_receiver(c, fn_t, prop_name, fn_t, skip_object_proto_fallback); ok {
+							res_prop = p
+							res_found = true
+						}
 					}
 				}
 			}
-			// `const enum` objects are erased at runtime and must NOT inherit `Object.prototype` members.
-			if sym != binder.SYMBOL_ID_NONE {
-				if esym := binder.get_symbol(c.pb, sym); esym != nil && (.Const_Enum in esym.flags) {
-					return {}, false
+			if !res_found {
+				// `const enum` objects are erased at runtime and must NOT inherit `Object.prototype` members.
+				is_const_enum := false
+				if sym != binder.SYMBOL_ID_NONE {
+					if esym := binder.get_symbol(c.pb, sym); esym != nil && (.Const_Enum in esym.flags) {
+						is_const_enum = true
+					}
 				}
-			}
-			// Fallback to global `Object` prototype methods (toString/valueOf/hasOwnProperty).
-			if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
-				if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-					if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-						return p^, true
+				// Fallback to global `Object` prototype methods (toString/valueOf/hasOwnProperty).
+				if !is_const_enum && !skip_object_proto_fallback {
+					if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+						if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+							if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+								res_prop = p^
+								res_found = true
+							}
+						}
 					}
 				}
 			}
+			if can_cache_l1 && !is_globalthis &&
+				c.instantiation_limit_hits == hits_before && !c.oom && !c.file_aborted && !c.store.budget_exceeded &&
+				c.members_resolving_depth == 0 && len(c.pending_heritage_merges) == 0 && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 {
+				cur_f := ct.store_object_flags(&c.store, type_id)
+				if (.Members_Resolved in cur_f) && (.Members_Resolving not_in cur_f) {
+					_prop_lookup_cache_put(c, cache_slot, type_id, prop_name, receiver_t, res_prop, res_found)
+				}
+			}
+			return res_prop, res_found
 		}
 		return {}, false
 
@@ -807,7 +925,7 @@ _get_property_of_type_with_receiver :: proc(
 		if u == nil || len(u.types) == 0 {
 			return {}, false
 		}
-		members_stack: [16]ct.Type_Id = ---
+		members_stack: [32]ct.Type_Id = ---
 		members_copy, members_heap := _stack_or_heap_copy(u.types, members_stack[:], c.heap_alloc)
 		defer if members_heap {
 			delete(members_copy, c.heap_alloc)
@@ -817,7 +935,7 @@ _get_property_of_type_with_receiver :: proc(
 			return {}, false
 		}
 
-		prop_stack: [16]ct.Type_Id = ---
+		prop_stack: [32]ct.Type_Id = ---
 		prop_types, prop_heap := _stack_or_heap_alloc(ct.Type_Id, prop_stack[:], len(members_copy) + 1, c.heap_alloc)
 		defer if prop_heap {
 			delete(prop_types, c.heap_alloc)
@@ -941,7 +1059,7 @@ _get_property_of_type_with_receiver :: proc(
 		if inter == nil || len(inter.types) == 0 {
 			return {}, false
 		}
-		members_stack: [16]ct.Type_Id = ---
+		members_stack: [32]ct.Type_Id = ---
 		members_copy, members_heap := _stack_or_heap_copy(inter.types, members_stack[:], c.heap_alloc)
 		if len(members_copy) != len(inter.types) {
 			if members_heap {
@@ -954,7 +1072,7 @@ _get_property_of_type_with_receiver :: proc(
 			delete(members_copy, c.heap_alloc)
 		}
 
-		found_stack: [16]ct.Type_Id = ---
+		found_stack: [32]ct.Type_Id = ---
 		found_buf, found_heap := _stack_or_heap_alloc(ct.Type_Id, found_stack[:], len(members_copy), c.heap_alloc)
 		if len(found_buf) != len(members_copy) {
 			if found_heap {
@@ -966,7 +1084,7 @@ _get_property_of_type_with_receiver :: proc(
 		defer if found_heap {
 			delete(found_buf, c.heap_alloc)
 		}
-		opt_stack: [16]bool = ---
+		opt_stack: [32]bool = ---
 		opt_buf, opt_heap := _stack_or_heap_alloc(bool, opt_stack[:], len(members_copy), c.heap_alloc)
 		if len(opt_buf) != len(members_copy) {
 			if opt_heap {
@@ -982,8 +1100,12 @@ _get_property_of_type_with_receiver :: proc(
 		first_prop: ct.Prop_Info
 		all_opt := true
 		all_ro := true
+		has_proto_eligible := false
 		for m in members_copy {
-			if p, ok := _get_property_of_type_with_receiver(c, m, prop_name, receiver_t); ok {
+			if !has_proto_eligible && _can_fallback_object_proto(c, m) {
+				has_proto_eligible = true
+			}
+			if p, ok := _get_property_of_type_with_receiver(c, m, prop_name, receiver_t, true); ok {
 				if found_len == 0 {
 					first_prop = p
 				}
@@ -1001,6 +1123,8 @@ _get_property_of_type_with_receiver :: proc(
 				}
 			}
 		}
+		res_prop: ct.Prop_Info
+		res_found := false
 		if found_len == 0 {
 			// When intersecting an instantiable type (e.g. `this['__outputType']` or `T`) with `{}`
 			// (`NonNullable<...>`), consult the reduced intersection base constraint so
@@ -1019,34 +1143,52 @@ _get_property_of_type_with_receiver :: proc(
 				bc := get_base_constraint_type(c, type_id)
 				if bc != ct.TYPE_NONE && bc != type_id {
 					c.eval_depth += 1
-					defer c.eval_depth -= 1
-					return _get_property_of_type_with_receiver(c, bc, prop_name, receiver_t)
+					res_prop, res_found = _get_property_of_type_with_receiver(c, bc, prop_name, receiver_t, skip_object_proto_fallback)
+					c.eval_depth -= 1
 				}
 			}
-			return {}, false
-		}
-		if found_len >= 2 && c.opts.strict_null_checks {
-			for fi in 0 ..< found_len {
-				if opt_buf[fi] {
-					found_buf[fi], _ = ct.make_union2(&c.store, found_buf[fi], ct.TYPE_UNDEFINED)
+			// Single intersection-level `Object.prototype` fallback (replaces N redundant per-member misses).
+			if !res_found && !skip_object_proto_fallback && has_proto_eligible {
+				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR {
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+							res_prop = p^
+							res_found = true
+						}
+					}
 				}
 			}
+		} else {
+			if found_len >= 2 && c.opts.strict_null_checks {
+				for fi in 0 ..< found_len {
+					if opt_buf[fi] {
+						found_buf[fi], _ = ct.make_union2(&c.store, found_buf[fi], ct.TYPE_UNDEFINED)
+					}
+				}
+			}
+			res_t, _ := ct.make_intersection(&c.store, found_buf[:found_len])
+			pf := first_prop.flags - {.Optional, .Readonly}
+			if all_opt {
+				pf += {.Optional}
+			}
+			if all_ro {
+				pf += {.Readonly}
+			}
+			res_prop = ct.Prop_Info{
+				name    = prop_name,
+				type_id = res_t,
+				symbol  = first_prop.symbol,
+				decl    = first_prop.decl,
+				flags   = pf,
+			}
+			res_found = true
 		}
-		res_t, _ := ct.make_intersection(&c.store, found_buf[:found_len])
-		pf := first_prop.flags - {.Optional, .Readonly}
-		if all_opt {
-			pf += {.Optional}
+		if can_cache_l1 &&
+			c.instantiation_limit_hits == hits_before && !c.oom && !c.file_aborted && !c.store.budget_exceeded &&
+			c.members_resolving_depth == 0 && len(c.pending_heritage_merges) == 0 && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 {
+			_prop_lookup_cache_put(c, cache_slot, type_id, prop_name, receiver_t, res_prop, res_found)
 		}
-		if all_ro {
-			pf += {.Readonly}
-		}
-		return ct.Prop_Info{
-			name    = prop_name,
-			type_id = res_t,
-			symbol  = first_prop.symbol,
-			decl    = first_prop.decl,
-			flags   = pf,
-		}, true
+		return res_prop, res_found
 
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, type_id); md != nil && md.template_type == ct.TYPE_NONE && md.decl != binder.NODE_REF_NONE {
@@ -1056,7 +1198,7 @@ _get_property_of_type_with_receiver :: proc(
 			if found {
 				return p, true
 			}
-			if is_concrete {
+			if is_concrete && !skip_object_proto_fallback {
 				// Resolved mapped object still inherits global `Object` prototype members (toString/hasOwnProperty).
 				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
 					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
@@ -1070,7 +1212,7 @@ _get_property_of_type_with_receiver :: proc(
 		}
 		resolved := resolve_mapped_type(c, type_id)
 		if resolved != type_id {
-			return get_property_of_type(c, resolved, prop_name)
+			return _get_property_of_type_with_receiver(c, resolved, prop_name, receiver_t, skip_object_proto_fallback)
 		}
 		return {}, false
 
@@ -1461,6 +1603,66 @@ _strip_fresh_objects_only :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
 	return id
 }
 
+// Widen `.Unique_Symbol` (and `.Unique_Symbol` union constituents) to `symbol` for
+// mutable bindings / expando property assignments when RHS is not a type assertion (P2).
+@(private = "package", require_results)
+widen_unique_symbols :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
+	if id < ct.TYPE_FIRST_DYNAMIC {
+		return id
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return id
+	}
+	if h.kind == .Unique_Symbol {
+		return ct.TYPE_ES_SYMBOL
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, id)
+		if u == nil || len(u.types) == 0 {
+			return id
+		}
+		has_unique := false
+		for m in u.types {
+			if ct.store_kind(&c.store, m) == .Unique_Symbol {
+				has_unique = true
+				break
+			}
+		}
+		if !has_unique {
+			return id
+		}
+		parts_stack: [16]ct.Type_Id = ---
+		parts, parts_heap := _stack_or_heap_copy(u.types, parts_stack[:], c.heap_alloc)
+		defer if parts_heap {
+			delete(parts, c.heap_alloc)
+		}
+		if len(parts) != len(u.types) {
+			return id
+		}
+		for m, i in parts {
+			if ct.store_kind(&c.store, m) == .Unique_Symbol {
+				parts[i] = ct.TYPE_ES_SYMBOL
+			}
+		}
+		res, _ := ct.make_union(&c.store, parts)
+		return res
+	}
+	return id
+}
+
+@(private = "package", require_results)
+_expr_is_type_assertion :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch _ in ast.expr_without_parens(expr) {
+	case ^ast.Ts_As_Expr, ^ast.Ts_Type_Assertion, ^ast.Ts_Satisfies_Expr:
+		return true
+	}
+	return false
+}
+
 // Widen fresh literals (and unions of fresh literals) to their base primitives.
 @(require_results)
 widen_fresh_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
@@ -1726,6 +1928,9 @@ _instantiate_prop_this_types :: proc(
 	owner_obj_id: ct.Type_Id,
 	receiver_t: ct.Type_Id,
 ) -> ct.Prop_Info {
+	if prop.type_id < ct.TYPE_FIRST_DYNAMIC && prop.write_type_id < ct.TYPE_FIRST_DYNAMIC {
+		return prop
+	}
 	// Fast 1-bit skip when `owner_obj_id` is already known to have NO polymorphic `this`!
 	owner_flags := ct.store_object_flags(&c.store, owner_obj_id)
 	if (.Polymorphic_This_Checked in owner_flags) && (.Has_Polymorphic_This not_in owner_flags) {

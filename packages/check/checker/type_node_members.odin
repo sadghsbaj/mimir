@@ -14,36 +14,105 @@ import ct "mimir_check:types"
 // Binding-Pattern Type Synthesis, TS2842 Rename Check, TS2536 Index Check & Helpers
 // =============================================================================
 
-@(private = "package")
+@(private = "file", require_results)
+_is_concrete_resolved_for_ia_check :: proc(c: ^Checker, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 4 || tid == ct.TYPE_NONE || tid == ct.TYPE_ANY || tid == ct.TYPE_ERROR || tid == ct.TYPE_NEVER {
+		return false
+	}
+	if could_contain_type_variables(c, tid) {
+		return false
+	}
+	h := ct.store_header(&c.store, tid)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Object:
+		ensure_object_members_resolved(c, tid)
+		oh := ct.store_header(&c.store, tid)
+		if oh == nil || (.Members_Resolved not_in oh.object_flags) || (.Members_Resolving in oh.object_flags) {
+			return false
+		}
+		if _has_pending_heritage_dst(c, tid) {
+			return false
+		}
+		if obj := ct.store_object(&c.store, tid); obj != nil && obj.target != ct.TYPE_NONE {
+			if _has_pending_heritage_dst(c, obj.target) {
+				return false
+			}
+			if th := ct.store_header(&c.store, obj.target); th != nil && ((.Members_Resolving in th.object_flags) || (.Members_Resolved not_in th.object_flags)) {
+				return false
+			}
+		}
+		return true
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, tid)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(m_copy, c.heap_alloc)
+		}
+		if len(m_copy) != len(inter.types) {
+			return false
+		}
+		for m in m_copy {
+			mk := ct.store_kind(&c.store, m)
+			if mk == .Object || mk == .Intersection {
+				if !_is_concrete_resolved_for_ia_check(c, m, depth + 1) {
+					return false
+				}
+			} else if mk != .Intrinsic && mk != .Literal && mk != .Unique_Symbol && mk != .Tuple {
+				return false
+			} else if m == ct.TYPE_ANY || m == ct.TYPE_ERROR || m == ct.TYPE_NEVER {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Validate `obj_t[idx_t]` in type position. Returns `false` when a concrete literal/unique-symbol
+// key is definitely missing on a resolved non-instantiable `.Object`/`.Intersection` (P3-B),
+// signalling the caller to recover as `ct.TYPE_ERROR` instead of leaving a deferred `.Indexed_Access`.
+@(private = "package", require_results)
 _validate_indexed_access_type :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	idx_span: sp.Span,
 	obj_t, idx_t: ct.Type_Id,
-) {
-	if c == nil || c.diags == nil || obj_t == ct.TYPE_NONE || idx_t == ct.TYPE_NONE {
-		return
+) -> bool {
+	if c == nil || obj_t == ct.TYPE_NONE || idx_t == ct.TYPE_NONE {
+		return true
 	}
 	if obj_t == ct.TYPE_ERROR || idx_t == ct.TYPE_ERROR ||
 		idx_t == ct.TYPE_ANY ||
 		obj_t == ct.TYPE_NEVER || idx_t == ct.TYPE_NEVER {
-		return
+		return true
 	}
 	if obj_t == ct.TYPE_ANY {
-		// TS2538: Even when indexing `any[K]`, `K` must be a valid index type (`string | number | symbol`).
-		pk := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
-		if prop_key_t, pk_err := ct.make_union(&c.store, pk[:]); pk_err == nil && prop_key_t != ct.TYPE_NONE {
-			if !is_type_assignable_to(c, idx_t, prop_key_t) {
-				emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
+		if c.diags != nil {
+			// TS2538: Even when indexing `any[K]`, `K` must be a valid index type (`string | number | symbol`).
+			pk := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
+			if prop_key_t, pk_err := ct.make_union(&c.store, pk[:]); pk_err == nil && prop_key_t != ct.TYPE_NONE {
+				if !is_type_assignable_to(c, idx_t, prop_key_t) {
+					emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
+				}
 			}
 		}
-		return
+		return true
 	}
 	okind := ct.store_kind(&c.store, obj_t)
 	if okind == .Mapped {
+		if c.diags == nil {
+			return true
+		}
 		md := ct.store_mapped(&c.store, obj_t)
 		if md == nil || md.name_type != ct.TYPE_NONE || md.constraint_type == ct.TYPE_NONE {
-			return
+			return true
 		}
 		// `md.constraint_type` is already in `md.mapper`'s target space — do NOT double-instantiate!
 		con := md.constraint_type
@@ -53,10 +122,10 @@ _validate_indexed_access_type :: proc(
 			}
 		}
 		if con == ct.TYPE_NONE || con == ct.TYPE_ERROR || con == ct.TYPE_ANY {
-			return
+			return true
 		}
 		if is_type_assignable_to(c, idx_t, con) {
-			return
+			return true
 		}
 		// If `con` is a deferred indexed access (e.g. `AB[S]` where `AB = { a: 'a'; b: 'a' }`)
 		// whose base constraint is a single unit literal `'a'`, allow `L <: 'a'`!
@@ -64,13 +133,16 @@ _validate_indexed_access_type :: proc(
 			con_base := get_indexed_access_base_constraint(c, con)
 			if (ct.store_flags(&c.store, con_base) & ct.TYPE_FLAGS_UNIT) != {} &&
 				is_type_assignable_to(c, idx_t, con_base) {
-				return
+				return true
 			}
 		}
 		emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
-		return
+		return true
 	}
 	if okind == .Type_Parameter || okind == .Substitution {
+		if c.diags == nil {
+			return true
+		}
 		// TS2536: In `T[K]` where `T` is a type parameter (or narrowed substitution),
 		// `K` must be assignable to `keyof T` unless `T`'s base constraint is `any`/`error`/`never`,
 		// `T`'s own AST constraint is still pending deferred resolution (e.g. `type Loop<T, U extends Loop<T, U>>`),
@@ -80,66 +152,117 @@ _validate_indexed_access_type :: proc(
 			if tpd := ct.store_type_param(&c.store, obj_t); tpd != nil && tpd.constraint == ct.TYPE_NONE && _has_real_decl(tpd.decl) {
 				if df := binder.get_file(c.pb, tpd.decl.file); df != nil && int(tpd.decl.node) < len(df.nodes) {
 					if tp_ast, is_tp := df.nodes[tpd.decl.node].(^ast.Ts_Type_Parameter); is_tp && tp_ast != nil && tp_ast.constraint != nil {
-						return
+						return true
 					}
 				}
 			}
 		}
 		base_con := get_base_constraint_type(c, obj_t)
 		if base_con == ct.TYPE_ANY || base_con == ct.TYPE_ERROR || base_con == ct.TYPE_NEVER {
-			return
+			return true
 		}
 		if base_con != ct.TYPE_NONE && ct.store_kind(&c.store, base_con) == .Object {
 			if _has_pending_heritage_dst(c, base_con) {
-				return
+				return true
 			}
 			bh := ct.store_header(&c.store, base_con)
 			if bh != nil && (.Members_Resolving in bh.object_flags) {
-				return
+				return true
 			}
 			if bobj := ct.store_object(&c.store, base_con); bobj != nil && bobj.target != ct.TYPE_NONE {
 				if _has_pending_heritage_dst(c, bobj.target) {
-					return
+					return true
 				}
 				if th := ct.store_header(&c.store, bobj.target); th != nil && (.Members_Resolving in th.object_flags) {
-					return
+					return true
 				}
 			}
 		}
 		key_t := get_index_type_of(c, obj_t)
 		if key_t == ct.TYPE_NONE || key_t == ct.TYPE_ERROR || key_t == ct.TYPE_ANY {
-			return
+			return true
 		}
 		if is_type_assignable_to(c, idx_t, key_t) {
-			return
+			return true
 		}
 		// Contravariance of `keyof`: `T <: base_con` implies `keyof base_con <: keyof T`.
 		if base_con != ct.TYPE_NONE && base_con != ct.TYPE_UNKNOWN && base_con != obj_t {
 			base_keys := eval_keyof_type(c, base_con)
 			if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_ERROR && base_keys != ct.TYPE_NEVER &&
 				is_type_assignable_to(c, idx_t, base_keys) {
-				return
+				return true
 			}
 		}
 		// Key-remapped homomorphic mapped types (`keyof { [P in keyof T as Filter ? P : never]: V } <: keyof T`).
 		if _is_remapped_key_subset(c, idx_t, key_t, 0) {
-			return
+			return true
 		}
 		// Active conditional-branch narrowing on non-type-param check types (e.g.
 		// `` `${SC}.${T}` extends TB ? DB[`${SC}.${T}`] : never `` or
 		// `MethodNameAll extends keyof S ? S[MethodNameAll] : S`).
 		if c.cond_flow_active_len > 0 && !c.cond_flow_contravariant &&
 			_cond_flow_narrows_index_to_keyof(c, idx_t, key_t) {
-			return
+			return true
 		}
 		emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
-		return
+		return true
+	}
+	if okind == .Object || okind == .Intersection {
+		// P3-B: Validate concrete literal / unique-symbol keys on resolved non-instantiable
+		// `.Object` / `.Intersection` (e.g. `Window['__MISSING__']`, `(typeof window)['__MISSING__']`).
+		ik := ct.store_kind(&c.store, idx_t)
+		prop_atom := str.ATOM_NONE
+		idx_key_t := ct.TYPE_NONE
+		key_display := ""
+		if ik == .Literal {
+			if lit := ct.store_literal(&c.store, idx_t); lit != nil {
+				if lit.kind == .String {
+					prop_atom = lit.str_atom
+					idx_key_t = ct.TYPE_STRING
+					key_display = atom_str(c, lit.str_atom)
+				} else if lit.kind == .Number {
+					prop_atom = _canonical_numeric_prop_atom(c, lit.num_val, lit.raw_text)
+					idx_key_t = ct.TYPE_NUMBER
+					key_display = lit.raw_text
+				}
+			}
+		} else if ik == .Unique_Symbol {
+			prop_atom = _unique_symbol_key_atom(c, idx_t)
+			idx_key_t = ct.TYPE_ES_SYMBOL
+			key_display = type_string(c, idx_t)
+		}
+		if prop_atom != str.ATOM_NONE && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 &&
+			_is_concrete_resolved_for_ia_check(c, obj_t) {
+			if _, has_prop := get_property_of_type(c, obj_t, prop_atom); has_prop {
+				return true
+			}
+			if _, has_idx := get_index_value_of_type(c, obj_t, idx_t); has_idx {
+				return true
+			}
+			if idx_key_t != ct.TYPE_NONE {
+				if _, has_idx := get_index_value_of_type(c, obj_t, idx_key_t); has_idx {
+					return true
+				}
+				if idx_key_t == ct.TYPE_NUMBER {
+					if _, has_str_idx := get_index_value_of_type(c, obj_t, ct.TYPE_STRING); has_str_idx {
+						return true
+					}
+				}
+			}
+			if c.diags != nil {
+				emit_diag(c, file_id, idx_span, diag.DIAG_T_PROPERTY_NOT_EXIST, "property_not_exist", type_string(c, obj_t), key_display)
+			}
+			return false
+		}
 	}
 	if okind == .Object {
+		if c.diags == nil {
+			return true
+		}
 		// Validate generic index `T3[K]` against materialized mapped-type objects (`mappedTypeErrors2.ts`).
 		oh := ct.store_header(&c.store, obj_t)
 		if oh == nil || (.Members_Resolved not_in oh.object_flags) || could_contain_type_variables(c, obj_t) {
-			return
+			return true
 		}
 		obj := ct.store_object(&c.store, obj_t)
 		is_mapped_obj := false
@@ -149,17 +272,18 @@ _validate_indexed_access_type :: proc(
 			}
 		}
 		if !is_mapped_obj || (ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_INSTANTIABLE) == {} {
-			return
+			return true
 		}
 		key_t := eval_keyof_type(c, obj_t)
 		if key_t == ct.TYPE_NONE || key_t == ct.TYPE_ERROR || key_t == ct.TYPE_ANY {
-			return
+			return true
 		}
 		if is_type_assignable_to(c, idx_t, key_t) {
-			return
+			return true
 		}
 		emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
 	}
+	return true
 }
 
 // Check if `name_type` of a key-remapped mapped type (`[P in C as N]`) only produces
@@ -855,6 +979,9 @@ get_type_from_binding_pattern :: proc(
 				}
 			}
 			pflags: ct.Prop_Flags
+			if _is_numeric_property_key(c, ast.binding_property_key(&prop), prop.computed, ct.TYPE_NONE) {
+				pflags += {.Numeric_Key}
+			}
 			val_t := ct.TYPE_ANY
 			if ap, is_ap := prop.value.(^ast.Assignment_Pattern); is_ap && ap != nil {
 				def_t := widen_fresh_type(c, check_expr(c, file_id, ap.right)) if ap.right != nil else ct.TYPE_NONE
@@ -1388,7 +1515,7 @@ _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 	rk := ct.store_kind(&c.store, res)
 	limit := min(c.cond_flow_active_len, len(c.cond_flow_substs))
 	if rk != .Type_Parameter && rk != .Substitution && rk != .Indexed_Access && rk != .Conditional && rk != .Index {
-		if c.cond_flow_contravariant || !could_contain_type_variables(c, res) {
+		if c.cond_flow_contravariant {
 			return res
 		}
 		has_other := false
@@ -1398,7 +1525,9 @@ _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 				break
 			}
 		}
-		if !has_other {
+		// Allow `.Other` conditional entries (e.g. `typeof globalThis extends { [P in Id]: any }`)
+		// to narrow concrete `.Object` types even when `!could_contain_type_variables(c, res)` (P6).
+		if !has_other || (rk != .Object && !could_contain_type_variables(c, res)) {
 			return res
 		}
 	}
@@ -1469,7 +1598,13 @@ _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 		}
 
 		ext_t := entry.extends_type
-		if ext_t == ct.TYPE_NONE || ext_t == ct.TYPE_ERROR || ext_t == ct.TYPE_ANY || ext_t == ct.TYPE_UNKNOWN || ext_t == base_res {
+		// Intersection absorption (`A & any == any`, `A & error == error`): matching TypeScript's
+		// `getSubstitutionIntersection`, an `extends any`/`error` clause absorbs the combined
+		// constraint and returns un-narrowed `res` (P6).
+		if ext_t == ct.TYPE_ANY || ext_t == ct.TYPE_ERROR {
+			return res
+		}
+		if ext_t == ct.TYPE_NONE || ext_t == ct.TYPE_UNKNOWN || ext_t == base_res {
 			continue
 		}
 		if combined_con == ct.TYPE_NONE {
@@ -1480,6 +1615,13 @@ _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 	}
 
 	if combined_con != ct.TYPE_NONE && combined_con != ct.TYPE_ANY && combined_con != ct.TYPE_UNKNOWN && combined_con != res {
+		// Concrete non-instantiable objects (e.g. `typeof globalThis extends { [P in Id]: any }`)
+		// must narrow via intersection (`res & combined_con`) because `_unwrap_indexed_access_operand`
+		// strips `.Substitution` wrappers from non-instantiable base types (P6).
+		if rk == .Object && !could_contain_type_variables(c, res) {
+			inter, _ := ct.make_intersection2(&c.store, res, combined_con)
+			return inter
+		}
 		if rk == .Substitution {
 			if existing_sub := ct.store_substitution(&c.store, res); existing_sub != nil && !existing_sub.is_no_infer {
 				if existing_sub.constraint == combined_con {
@@ -1701,7 +1843,8 @@ _check_conditional_type_node :: proc(
 		_check_deferred_conditional_branches(c, file_id, n.extends_type, depth + 1)
 	}
 
-	// Push conditional-branch flow narrowing entry for `true_type` (skipping `extends unknown`/`any`).
+	// Push conditional-branch flow narrowing entry for `true_type` (skipping `extends unknown`,
+	// which is the identity of intersection; `extends any` is kept so it absorbs outer narrowing).
 	{
 		pushed := false
 		saved_active := c.cond_flow_active_len
@@ -1713,12 +1856,14 @@ _check_conditional_type_node :: proc(
 		if chk_node != nil && ext_node != nil {
 			_, ext_is_unknown := ext_node.(^ast.Ts_Unknown_Keyword)
 			_, ext_is_any := ext_node.(^ast.Ts_Any_Keyword)
-			if !ext_is_unknown && !ext_is_any {
+			if !ext_is_unknown {
 				entry := Cond_Flow_Entry{
 					file_id      = file_id,
 					check_node   = chk_node,
 					extends_node = ext_node,
 					check_kind   = .Other,
+					extends_type = ct.TYPE_ANY if ext_is_any else ct.TYPE_NONE,
+					extends_done = ext_is_any,
 				}
 				#partial switch cn in chk_node {
 				case ^ast.Ts_Type_Reference:
@@ -2062,7 +2207,7 @@ _check_branch_type_node :: proc(
 			obj_t := get_type_from_type_node(c, file_id, n.object_type)
 			idx_t := get_type_from_type_node(c, file_id, n.index_type)
 			c.diags = saved_diags
-			_validate_indexed_access_type(c, file_id, ast.ts_type_span(n.index_type), obj_t, idx_t)
+			_ = _validate_indexed_access_type(c, file_id, ast.ts_type_span(n.index_type), obj_t, idx_t)
 		}
 
 	case ^ast.Ts_Function_Type:

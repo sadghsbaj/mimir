@@ -230,8 +230,10 @@ _get_type_from_type_node_raw :: proc(
 		}
 		obj_t := get_type_from_type_node(c, file_id, n.object_type)
 		idx_t := get_type_from_type_node(c, file_id, n.index_type)
+		if !_validate_indexed_access_type(c, file_id, ast.ts_type_span(n.index_type), obj_t, idx_t) {
+			return ct.TYPE_ERROR
+		}
 		if c.diags != nil {
-			_validate_indexed_access_type(c, file_id, ast.ts_type_span(n.index_type), obj_t, idx_t)
 			_check_circular_indexed_access(c, file_id, n, obj_t, idx_t)
 		}
 		return get_indexed_access_type(c, obj_t, idx_t)
@@ -666,6 +668,9 @@ _populate_ts_signatures :: proc(
 			if s.readonly {
 				pflags += {.Readonly}
 			}
+			if _is_numeric_property_key(c, ast.ts_property_signature_key(s), s.computed, key_type) {
+				pflags += {.Numeric_Key}
+			}
 			sym_id := _node_symbol(c, file_id, s.id)
 			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
@@ -760,6 +765,9 @@ _populate_ts_signatures :: proc(
 				if s.optional {
 					pflags += {.Optional}
 				}
+				if _is_numeric_property_key(c, s.key, s.computed, key_type) {
+					pflags += {.Numeric_Key}
+				}
 				if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok {
 					existing.type_id = ret_t
 					existing.flags += {.Get_Accessor}
@@ -801,6 +809,9 @@ _populate_ts_signatures :: proc(
 					pflags := ct.Prop_Flags{.Set_Accessor}
 					if s.optional {
 						pflags += {.Optional}
+					}
+					if _is_numeric_property_key(c, s.key, s.computed, key_type) {
+						pflags += {.Numeric_Key}
 					}
 					member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 						name          = key_atom,
@@ -851,6 +862,9 @@ _populate_ts_signatures :: proc(
 			pflags := ct.Prop_Flags{.Method}
 			if s.optional {
 				pflags += {.Optional}
+			}
+			if _is_numeric_property_key(c, s.key, s.computed, key_type) {
+				pflags += {.Numeric_Key}
 			}
 			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
@@ -1810,6 +1824,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int,
 	}
 
 	hits_before := c.instantiation_limit_hits
+	circ_before := c.circular_alias_hits
 	cycle_before := c.base_constraint_cycle_epoch
 	local_cutoff := false
 	res := id
@@ -1951,7 +1966,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int,
 		if hit_cutoff != nil {
 			hit_cutoff^ = true
 		}
-	} else if can_memo && _can_steady_cache(c, hits_before) && c.resolving_type_alias_depth == 0 &&
+	} else if can_memo && _can_steady_cache(c, hits_before) && c.circular_alias_hits == circ_before &&
 		res != ct.TYPE_NONE && res != ct.TYPE_ERROR {
 		_steady_type_map_put(&c.base_constraint_memo, id, res)
 	}
@@ -2002,6 +2017,28 @@ _unique_symbol_type_from_key_str :: proc "contextless" (s: string) -> (ct.Type_I
 		return ct.TYPE_NONE, false
 	}
 	return ct.Type_Id(val), true
+}
+
+@(private = "package", require_results)
+_is_numeric_property_key :: proc(
+	c: ^Checker,
+	key: ast.Property_Key,
+	computed: bool,
+	key_type: ct.Type_Id,
+) -> bool {
+	if !computed {
+		if expr, ok := ast.property_key_as_expr(key); ok {
+			_, is_num := expr.(^ast.Numeric_Literal)
+			return is_num
+		}
+		return false
+	}
+	if key_type != ct.TYPE_NONE {
+		if lit := ct.store_literal(&c.store, key_type); lit != nil && lit.kind == .Number {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)
@@ -2818,7 +2855,7 @@ _scan_computed_key_expr :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _canonical_numeric_prop_atom :: proc(c: ^Checker, val: f64, raw: string) -> str.Atom {
 	// Canonicalize exact integer JS numeric property keys (`1.`, `1.0`, `0x10`, `1e2` -> `"1"`, `"16"`, `"100"`),
 	// preserving non-integer raw spellings like `"1.1"` to match object literals.

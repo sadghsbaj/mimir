@@ -42,13 +42,13 @@ _inst_memo_destroy :: proc(m: ^Inst_Memo_Cache) {
 // =============================================================================
 
 @(private = "package", require_results)
-_can_cache_canonical :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32) -> bool {
+_can_cache_canonical :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32, circ_before: u32 = max(u32)) -> bool {
 	return c.instantiation_limit_hits == hits_before &&
+		(circ_before == max(u32) || c.circular_alias_hits == circ_before) &&
 		!c.oom &&
 		!c.file_aborted &&
 		!c.store.budget_exceeded &&
 		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET &&
-		c.resolving_type_alias_depth == 0 &&
 		len(c.pending_deferred_types) == 0 &&
 		c.unpopulated_inst_shells == 0
 }
@@ -805,19 +805,18 @@ instantiate_type :: proc(
 		return cached
 	}
 
-	// Separate structural vs generative instantiation depth:
+	// Separate structural vs generative instantiation depth (X-1):
 	// - Pure structural kinds (`.Union`, `.Intersection`, `.Tuple`, `.Type_Parameter`,
-	//   `.Substitution`, `.Index`, plain anonymous `.Object`) use `c.structural_inst_depth`
-	//   capped at 256, returning `TYPE_ANY` silently without emitting T3156.
+	//   `.Substitution`, `.Index`, `.Object`/`.Reference` argument mapping) use
+	//   `c.structural_inst_depth` so deep non-recursive generic hierarchies never
+	//   double-count `instantiation_depth` on top of `_instantiate_type_alias_body`.
 	// - Generative kinds (`.Conditional`, `.Mapped`, `.Indexed_Access`, `.Template_Literal`,
-	//   `.String_Mapping`, generic `.Reference` / alias `.Object`) use `c.instantiation_depth`
-	//   capped at `INSTANTIATION_DEPTH_LIMIT`, suppressing T3156 during silent relater probes.
+	//   `.String_Mapping`) use `c.instantiation_depth` capped at `INSTANTIATION_DEPTH_LIMIT`,
+	//   suppressing T3156 during silent relater probes.
 	is_generative := false
 	#partial switch kind {
 	case .Conditional, .Mapped, .Indexed_Access, .Template_Literal, .String_Mapping:
 		is_generative = true
-	case .Object:
-		is_generative = (.Reference in h.object_flags) || h.alias_symbol != binder.SYMBOL_ID_NONE
 	}
 
 	if c.oom || c.file_aborted || c.store.budget_exceeded {
@@ -844,6 +843,7 @@ instantiate_type :: proc(
 	}
 
 	hits_before := c.instantiation_limit_hits
+	circ_before := c.circular_alias_hits
 	if is_generative {
 		c.instantiation_depth += 1
 	} else {
@@ -857,9 +857,14 @@ instantiate_type :: proc(
 	}
 
 	// Strict cache-poisoning invariant: never persist while a cycle hit, deferred types
-	// are pending, or unpopulated instantiation shells are live on the stack.
+	// are pending, unpopulated instantiation shells are live, or a type-level member
+	// query (`.Index` / `.Indexed_Access` / `.Mapped` / `.Conditional`) ran while an object
+	// was mid-member/heritage resolution (D-3 + X-1).
+	mid_member_eval := (c.members_resolving_depth > 0 || len(c.pending_heritage_merges) > 0) &&
+		(kind == .Index || kind == .Indexed_Access || kind == .Mapped || kind == .Conditional)
 	can_cache := !hit_cycle &&
-		_can_cache_canonical(c, hits_before) &&
+		!mid_member_eval &&
+		_can_cache_canonical(c, hits_before, circ_before) &&
 		kind != .Type_Parameter
 	if can_cache {
 		_inst_front_put(c, type_id, mapper_id, res)
@@ -1108,6 +1113,7 @@ _instantiate_type_body :: proc(
 		data := cd^
 		origin := data.origin if data.origin != ct.TYPE_NONE else type_id
 		hits_before := c.instantiation_limit_hits
+		circ_before := c.circular_alias_hits
 		flat_mapper := mapper_id
 		arg_list := ct.TYPE_LIST_NONE
 		use_canonical := false
@@ -1193,7 +1199,7 @@ _instantiate_type_body :: proc(
 		// Lazy conditional evaluation (`lazy_cond_mapper`): evaluate directly without
 		// eagerly allocating a `Conditional_Data` unless the conditional actually stays deferred!
 		res := _eval_conditional_loop(c, ct.TYPE_NONE, new_data, flat_mapper, 0)
-		if use_canonical && _can_cache_canonical(c, hits_before) {
+		if use_canonical && _can_cache_canonical(c, hits_before, circ_before) {
 			_canonical_inst_cache_put(&c.cond_inst_cache, origin, arg_list, res)
 		}
 		return res, false
@@ -1232,6 +1238,7 @@ _instantiate_type_body :: proc(
 		data := md^
 		origin := data.origin if data.origin != ct.TYPE_NONE else type_id
 		hits_before := c.instantiation_limit_hits
+		circ_before := c.circular_alias_hits
 		flat_mapper := mapper_id
 		arg_list := ct.TYPE_LIST_NONE
 		use_canonical := false
@@ -1393,7 +1400,7 @@ _instantiate_type_body :: proc(
 			res = eval_mapped_type_or_defer(c, new_id, homomorphic_src, direct_keyof)
 		}
 		if !is_reentrant_unpopulated {
-			if use_canonical && _can_cache_canonical(c, hits_before) {
+			if use_canonical && _can_cache_canonical(c, hits_before, circ_before) {
 				_canonical_inst_cache_put(&c.mapped_inst_cache, origin, arg_list, res)
 			}
 			if _can_steady_cache(c, hits_before) {
@@ -1969,7 +1976,7 @@ is_type_param_possibly_referenced :: proc(
 _collect_mapper_source_params_buf :: proc(
 	c: ^Checker,
 	mapper_id: ct.Mapper_Id,
-	stack_buf: ^[16]ct.Type_Id,
+	stack_buf: ^[32]ct.Type_Id,
 	stack_len: ^int,
 	heap_buf: ^[dynamic]ct.Type_Id,
 	use_heap: ^bool,
@@ -2001,7 +2008,7 @@ _collect_mapper_source_params_buf :: proc(
 @(private = "file")
 _push_unique_param_buf :: proc(
 	alloc: mem.Allocator,
-	stack_buf: ^[16]ct.Type_Id,
+	stack_buf: ^[32]ct.Type_Id,
 	stack_len: ^int,
 	heap_buf: ^[dynamic]ct.Type_Id,
 	use_heap: ^bool,
@@ -2021,7 +2028,7 @@ _push_unique_param_buf :: proc(
 			stack_len^ += 1
 			return
 		}
-		hb, err := make([dynamic]ct.Type_Id, stack_len^, 32, alloc)
+		hb, err := make([dynamic]ct.Type_Id, stack_len^, 64, alloc)
 		if err != nil {
 			return
 		}
@@ -2065,7 +2072,7 @@ _get_cached_referenced_outer_params :: proc(
 	}
 
 	kept_slice := raw_outer[:]
-	kept_stack: [16]ct.Type_Id = ---
+	kept_stack: [32]ct.Type_Id = ---
 	kept_len := 0
 	kept_heap: [dynamic]ct.Type_Id
 	use_kept_heap := false
@@ -2124,7 +2131,7 @@ _flatten_boundary_mapper :: proc(
 
 	outer_slice := ct.store_type_list(&c.store, outer_list)
 
-	params_stack: [16]ct.Type_Id = ---
+	params_stack: [32]ct.Type_Id = ---
 	params_len := 0
 	params_heap: [dynamic]ct.Type_Id
 	use_params_heap := false
@@ -2132,19 +2139,37 @@ _flatten_boundary_mapper :: proc(
 		delete(params_heap)
 	}
 
-	for tp in outer_slice {
-		_push_unique_param_buf(c.heap_alloc, &params_stack, &params_len, &params_heap, &use_params_heap, tp)
+	// Fast path (Perf-6): `outer_slice` from `_get_cached_referenced_outer_params` is already
+	// deduplicated — avoid O(N^2) `_push_unique_param_buf` completely when `own_params` is empty
+	// and `inner_mapper == NONE`, and bulk-copy `outer_slice` in O(N) otherwise.
+	params: []ct.Type_Id
+	canon_count: int
+	if len(own_params) == 0 && inner_mapper == ct.MAPPER_ID_NONE {
+		params = outer_slice
+		canon_count = len(outer_slice)
+	} else {
+		if len(outer_slice) <= len(params_stack) {
+			copy(params_stack[:len(outer_slice)], outer_slice)
+			params_len = len(outer_slice)
+		} else {
+			hb, hb_err := make([dynamic]ct.Type_Id, len(outer_slice), max(len(outer_slice) + len(own_params), 64), c.heap_alloc)
+			if hb_err != nil {
+				return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
+			}
+			copy(hb[:], outer_slice)
+			params_heap = hb
+			use_params_heap = true
+		}
+		for tp in own_params {
+			_push_unique_param_buf(c.heap_alloc, &params_stack, &params_len, &params_heap, &use_params_heap, tp)
+		}
+		canon_count = len(params_heap) if use_params_heap else params_len
+		// Preserve any extra/synthetic source params already bound in `inner_mapper`.
+		if inner_mapper != ct.MAPPER_ID_NONE {
+			_collect_mapper_source_params_buf(c, inner_mapper, &params_stack, &params_len, &params_heap, &use_params_heap)
+		}
+		params = params_heap[:] if use_params_heap else params_stack[:params_len]
 	}
-	for tp in own_params {
-		_push_unique_param_buf(c.heap_alloc, &params_stack, &params_len, &params_heap, &use_params_heap, tp)
-	}
-	canon_count := len(params_heap) if use_params_heap else params_len
-
-	// Preserve any extra/synthetic source params already bound in `inner_mapper`.
-	if inner_mapper != ct.MAPPER_ID_NONE {
-		_collect_mapper_source_params_buf(c, inner_mapper, &params_stack, &params_len, &params_heap, &use_params_heap)
-	}
-	params := params_heap[:] if use_params_heap else params_stack[:params_len]
 	has_extra := len(params) > canon_count
 
 	n := len(params)
@@ -2152,7 +2177,7 @@ _flatten_boundary_mapper :: proc(
 		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, true, true
 	}
 
-	args_stack: [16]ct.Type_Id = ---
+	args_stack: [32]ct.Type_Id = ---
 	args, args_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n, c.heap_alloc)
 	if len(args) != n {
 		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
@@ -2281,8 +2306,8 @@ _flatten_boundary_mapper :: proc(
 			outer_m_kind == .Array && ct.Type_List_Id(outer_m_a) == outer_list && ct.Type_List_Id(outer_m_b) == al {
 			fm = outer_mapper
 		} else {
-			f_srcs_stack: [16]ct.Type_Id = ---
-			f_tgts_stack: [16]ct.Type_Id = ---
+			f_srcs_stack: [32]ct.Type_Id = ---
+			f_tgts_stack: [32]ct.Type_Id = ---
 			f_srcs, fs_heap := _stack_or_heap_alloc(ct.Type_Id, f_srcs_stack[:], non_id_count, c.heap_alloc)
 			f_tgts, ft_heap := _stack_or_heap_alloc(ct.Type_Id, f_tgts_stack[:], non_id_count, c.heap_alloc)
 			defer {
@@ -2818,6 +2843,7 @@ _instantiate_object_type :: proc(
 		if !_mapper_affects_type(c, type_id, mapper_id) {
 			return type_id, false
 		}
+		circ_before := c.circular_alias_hits
 		base_target := type_id
 		eff_mapper := mapper_id
 		if (.Instantiated in orig_flags) && (.Members_Resolved not_in orig_flags) &&
@@ -2842,7 +2868,7 @@ _instantiate_object_type :: proc(
 		nobj.target = base_target
 		nobj.mapper = eff_mapper
 		if base_target != type_id && !c.oom && !c.file_aborted && !c.store.budget_exceeded &&
-			c.resolving_type_alias_depth == 0 && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 {
+			c.circular_alias_hits == circ_before && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 {
 			_inst_memo_put(&c.inst_memo, base_target, eff_mapper, new_id)
 		}
 		return new_id, false
@@ -3475,6 +3501,7 @@ instantiate_signature :: proc(
 	s := sig^
 
 	hits_before := c.instantiation_limit_hits
+	circ_before := c.circular_alias_hits
 	origin_sig := sig_id
 	origin_tparams := s.type_params
 	if s.target != ct.SIG_ID_NONE {
@@ -3508,7 +3535,7 @@ instantiate_signature :: proc(
 		)
 		if fl_ok {
 			if !fl_changed && fl_canon && (!erase_type_params || len(s.type_params) == 0) {
-				if _can_cache_canonical(c, hits_before) {
+				if _can_cache_canonical(c, hits_before, circ_before) {
 					_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, sig_id)
 				}
 				return sig_id
@@ -3517,7 +3544,7 @@ instantiate_signature :: proc(
 			if fl_mapper != ct.MAPPER_ID_NONE {
 				flat_direct_key = _sig_inst_pack_key(u32(fl_mapper), false, erase_type_params)
 				if cached, hit := _sig_inst_cache_get(&c.sig_inst_cache, origin_sig, flat_direct_key); hit {
-					if _can_cache_canonical(c, hits_before) {
+					if _can_cache_canonical(c, hits_before, circ_before) {
 						_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, cached)
 					}
 					return cached
@@ -3527,7 +3554,7 @@ instantiate_signature :: proc(
 				use_canonical = true
 				canon_key = _sig_inst_pack_key(u32(fl_args), true, erase_type_params)
 				if cached, hit := _sig_inst_cache_get(&c.sig_inst_cache, origin_sig, canon_key); hit {
-					if _can_cache_canonical(c, hits_before) {
+					if _can_cache_canonical(c, hits_before, circ_before) {
 						_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, cached)
 					}
 					return cached
@@ -3698,7 +3725,7 @@ instantiate_signature :: proc(
 		res_id = new_id
 	}
 
-	if _can_cache_canonical(c, hits_before) {
+	if _can_cache_canonical(c, hits_before, circ_before) {
 		_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, res_id)
 		if flat_direct_key != 0 {
 			_sig_inst_cache_put(&c.sig_inst_cache, origin_sig, flat_direct_key, res_id)
