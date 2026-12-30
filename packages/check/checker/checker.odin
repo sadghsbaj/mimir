@@ -28,6 +28,7 @@ FILE_OVERLOAD_PROBE_BUDGET      :: 200_000
 
 Cross_File_Budget_Guard :: struct {
 	active:               bool,
+	is_outer:             bool,
 	saved_inst_count:     int,
 	saved_file_inst:      int,
 	saved_file_rel_steps: int,
@@ -2615,23 +2616,39 @@ _enter_cross_file_budget :: proc "contextless" (c: ^Checker, decl_file: binder.F
 	if c == nil || decl_file == binder.FILE_ID_NONE || c.cur_file == binder.FILE_ID_NONE || decl_file == c.cur_file {
 		return {}
 	}
-	if c.cross_file_budget_depth > 0 {
+	if c.cross_file_budget_depth >= 32 {
 		return {}
 	}
-	if c.cross_file_instantiation_count >= CROSS_FILE_INSTANTIATION_BUDGET ||
-		c.cross_file_relation_steps >= CROSS_FILE_RELATION_BUDGET {
+	is_outer := c.cross_file_budget_depth == 0
+	if is_outer {
+		if c.cross_file_instantiation_count >= CROSS_FILE_INSTANTIATION_BUDGET ||
+			c.cross_file_relation_steps >= CROSS_FILE_RELATION_BUDGET {
+			return {}
+		}
+		guard := Cross_File_Budget_Guard{
+			active               = true,
+			is_outer             = true,
+			saved_inst_count     = c.instantiation_count,
+			saved_file_inst      = c.file_instantiation_count,
+			saved_file_rel_steps = c.file_relation_steps,
+		}
+		c.cross_file_budget_depth += 1
+		c.instantiation_count = 0
+		c.file_instantiation_count = c.cross_file_instantiation_count
+		c.file_relation_steps = c.cross_file_relation_steps
+		return guard
+	}
+	if c.file_instantiation_count >= CROSS_FILE_INSTANTIATION_BUDGET ||
+		c.file_relation_steps >= CROSS_FILE_RELATION_BUDGET {
 		return {}
 	}
 	guard := Cross_File_Budget_Guard{
-		active               = true,
-		saved_inst_count     = c.instantiation_count,
-		saved_file_inst      = c.file_instantiation_count,
-		saved_file_rel_steps = c.file_relation_steps,
+		active           = true,
+		is_outer         = false,
+		saved_inst_count = c.instantiation_count,
 	}
 	c.cross_file_budget_depth += 1
 	c.instantiation_count = 0
-	c.file_instantiation_count = c.cross_file_instantiation_count
-	c.file_relation_steps = c.cross_file_relation_steps
 	return guard
 }
 
@@ -2641,11 +2658,13 @@ _exit_cross_file_budget :: proc "contextless" (c: ^Checker, guard: Cross_File_Bu
 		return
 	}
 	c.cross_file_budget_depth -= 1
-	c.cross_file_instantiation_count = c.file_instantiation_count
-	c.cross_file_relation_steps = c.file_relation_steps
 	c.instantiation_count = guard.saved_inst_count
-	c.file_instantiation_count = guard.saved_file_inst
-	c.file_relation_steps = guard.saved_file_rel_steps
+	if guard.is_outer {
+		c.cross_file_instantiation_count = c.file_instantiation_count
+		c.cross_file_relation_steps = c.file_relation_steps
+		c.file_instantiation_count = guard.saved_file_inst
+		c.file_relation_steps = guard.saved_file_rel_steps
+	}
 }
 
 // Return true iff `ref` is a module/global/namespace-level declaration (or declared in another file),

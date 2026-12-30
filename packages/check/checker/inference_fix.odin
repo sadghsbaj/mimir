@@ -2445,6 +2445,7 @@ could_contain_type_variables :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 				if vh.kind != .Object ||
 					(.Members_Resolved in vh.object_flags) ||
 					(.Reference in vh.object_flags) ||
+					(.Instantiated in vh.object_flags) ||
 					(.Class in vh.object_flags) ||
 					(.Interface in vh.object_flags) {
 					vh.object_flags += {.Contains_Type_Variables_Computed}
@@ -2755,6 +2756,40 @@ _could_contain_type_vars_walk :: proc(
 			}
 		}
 		if .Members_Resolved not_in h.object_flags {
+			if (.Instantiated in h.object_flags) && obj.target != ct.TYPE_NONE && obj.target != id && obj.mapper != ct.MAPPER_ID_NONE {
+				if _could_contain_type_vars_mapper(c, obj.mapper, state, bound_visited, bound_tparams, depth + 1) {
+					return true
+				}
+				next_bound_stack: [32]ct.Type_Id = ---
+				next_bound_len := 0
+				for bp in bound_tparams {
+					if next_bound_len < len(next_bound_stack) {
+						next_bound_stack[next_bound_len] = bp
+						next_bound_len += 1
+					} else {
+						state.overflow = true
+						return true
+					}
+				}
+				if !_collect_mapper_source_params(c, obj.mapper, next_bound_stack[:], &next_bound_len, 0) {
+					state.overflow = true
+					return true
+				}
+				local_bv: _Type_Visit_Set = ---
+				tgt_bv := bound_visited
+				if next_bound_len > len(bound_tparams) {
+					if bound_visited != nil {
+						local_bv.len = bound_visited.len
+						for i in 0 ..< bound_visited.len {
+							local_bv.buf[i] = bound_visited.buf[i]
+						}
+					} else {
+						local_bv.len = 0
+					}
+					tgt_bv = &local_bv
+				}
+				return _could_contain_type_vars_walk(c, obj.target, state, tgt_bv, next_bound_stack[:next_bound_len], depth + 1)
+			}
 			state.saw_unresolved = true
 			return true
 		}

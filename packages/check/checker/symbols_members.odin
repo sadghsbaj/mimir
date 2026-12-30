@@ -324,6 +324,9 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	}
 	xf_guard := _enter_cross_file_budget(c, obj_decl_file)
 	defer _exit_cross_file_budget(c, xf_guard)
+	prev_active_cond_base := c.active_cond_base
+	c.active_cond_base = nil
+	defer c.active_cond_base = prev_active_cond_base
 
 	// Mark resolving (NOT yet resolved) up-front so recursive cycles do not loop infinitely
 	// while re-entrant heritage merges detect that `type_id` is still incomplete!
@@ -544,6 +547,8 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 	if c.diags == nil || !_can_drain_pending_constraint_checks(c) {
 		return
 	}
+	saved_inst_count := c.instantiation_count
+	defer c.instantiation_count = saved_inst_count
 	MAX_CONSTRAINT_DRAIN_ROUNDS :: 256
 	rounds := 0
 	for len(c.pending_constraint_checks) > 0 {
@@ -560,6 +565,9 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 		copy(batch, c.pending_constraint_checks[:])
 		clear(&c.pending_constraint_checks)
 		for chk in batch {
+			if c.file_instantiation_count <= FILE_INSTANTIATION_BUDGET {
+				c.instantiation_count = 0
+			}
 			save_chk_diags := c.diags
 			if chk.to_decl_diags && c.has_decl_diags {
 				c.diags = &c.decl_diags
@@ -983,12 +991,22 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	// Validate declaration-merging invariants (TS2428 type-parameter list identity & TS2717/TS2687 property conflicts).
 	// Fast O(1) skip for single-declaration symbols and when diagnostics are disabled.
 	if binder.symbol_has_multiple_decls(sym) && (c.diags != nil || c.has_decl_diags) {
+		skip_merged_check := false
 		save_m_diags := c.diags
 		if binder.symbol_has_decls(sym) {
-			c.diags = _decl_diags_for_file(c, binder.symbol_first_decl(sym))
+			first_decl := binder.symbol_first_decl(sym)
+			if c.cur_file != binder.FILE_ID_NONE && first_decl.file != c.cur_file &&
+				(c.relater.call_depth > 0 || len(c.variance_cache.stack) > 0) {
+				skip_merged_check = true
+			} else {
+				c.diags = _decl_diags_for_file(c, first_decl)
+			}
 		}
-		if c.diags != nil {
+		if !skip_merged_check && c.diags != nil {
+			save_rel_count := c.relater.relation_count
+			c.relater.relation_count = 0
 			_check_merged_type_declarations(c, type_id, sym)
+			c.relater.relation_count = save_rel_count
 		}
 		c.diags = save_m_diags
 	}

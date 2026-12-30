@@ -370,7 +370,13 @@ _infer_class_props_from_constructor :: proc(
 		}
 		delete(accums, c.heap_alloc)
 	}
+	save_ctor_diags := c.diags
+	if _should_suppress_diags_for_file(c, d.ctor_file_id) ||
+		(c.cur_file != binder.FILE_ID_NONE && d.ctor_file_id != c.cur_file) {
+		c.diags = nil
+	}
 	_scan_ctor_stmts_for_prop_assigns(c, d.ctor_file_id, d.ctor_fn.body.statements, d.ctor_props[:], accums, true)
+	c.diags = save_ctor_diags
 	for item, idx in d.ctor_props {
 		if len(accums[idx].types) == 0 {
 			continue
@@ -404,11 +410,14 @@ _run_deferred_class_inferences :: proc(
 	}
 	for item in d.props {
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, item.file_id) {
+		if _should_suppress_diags_for_file(c, item.file_id) ||
+			(c.cur_file != binder.FILE_ID_NONE && item.file_id != c.cur_file) {
 			c.diags = nil
 		}
+		xf_guard := _enter_cross_file_budget(c, item.file_id)
 		init_t := check_expr(c, item.file_id, item.value)
 		pt := ct.get_regular_type(&c.store, init_t) if item.is_readonly else widen_fresh_type(c, init_t)
+		_exit_cross_file_budget(c, xf_guard)
 		if prop, ok := ct.object_find_prop(&c.store, ct.store_object(&c.store, inst_id), item.name); ok {
 			prop.type_id = pt
 		}
@@ -419,7 +428,8 @@ _run_deferred_class_inferences :: proc(
 	}
 	for item in d.getters {
 		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, item.file_id) {
+		if _should_suppress_diags_for_file(c, item.file_id) ||
+			(c.cur_file != binder.FILE_ID_NONE && item.file_id != c.cur_file) {
 			c.diags = nil
 		}
 		setter_t := ct.TYPE_NONE
@@ -455,7 +465,8 @@ _run_deferred_class_inferences :: proc(
 				continue
 			}
 			save_diags := c.diags
-			if _should_suppress_diags_for_file(c, item.file_id) {
+			if _should_suppress_diags_for_file(c, item.file_id) ||
+				(c.cur_file != binder.FILE_ID_NONE && item.file_id != c.cur_file) {
 				c.diags = nil
 			}
 			ctx_ret := ct.TYPE_NONE

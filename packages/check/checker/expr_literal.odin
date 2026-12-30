@@ -1896,6 +1896,15 @@ _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -
 	if ctx == ct.TYPE_NONE || depth >= 8 {
 		return false
 	}
+	save_diags := c.diags
+	save_limit_hits := c.instantiation_limit_hits
+	if depth == 0 {
+		c.diags = nil
+	}
+	defer if depth == 0 {
+		c.diags = save_diags
+		c.instantiation_limit_hits = save_limit_hits
+	}
 	f := ct.store_flags(&c.store, ctx)
 	if (f & (ct.TYPE_FLAGS_UNIT | ct.Type_Flags{.Type_Parameter, .Template_Literal, .Index})) != {} {
 		return true

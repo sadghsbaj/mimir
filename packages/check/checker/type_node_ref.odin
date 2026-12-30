@@ -226,6 +226,7 @@ _resolve_and_check_type_args_buf :: proc(
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 	stack_buf: []ct.Type_Id,
 	report: bool = true,
+	arg_mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
 ) -> (args: []ct.Type_Id, on_heap: bool, ok: bool) {
 	provided := 0
 	if ta_node != nil {
@@ -288,17 +289,30 @@ _resolve_and_check_type_args_buf :: proc(
 			}
 			return args, on_heap, true
 		}
-		args[i] = get_type_from_type_node(c, file_id, ta_node.params[i])
+		a := get_type_from_type_node(c, file_id, ta_node.params[i])
+		if arg_mapper != ct.MAPPER_ID_NONE {
+			a = instantiate_type(c, a, arg_mapper)
+		}
+		args[i] = a
 	}
-	// Fill defaulted type arguments (instantiating previous type params in defaults!).
+	// Fill defaulted type arguments (instantiating previous type params in defaults against
+	// already-substituted concrete `args[:i]` to avoid redundant generic DAG duplication!).
 	for i in provided ..< len(tparams) {
 		def_t := get_type_param_default(c, tparams[i])
 		if def_t == ct.TYPE_NONE {
 			def_t = ct.TYPE_ANY
 		}
 		if i > 0 && def_t != ct.TYPE_NONE {
-			mapper, _ := ct.make_array_mapper(&c.store, tparams[:i], args[:i])
-			def_t = instantiate_type(c, def_t, mapper)
+			if ta_node == nil && provided == 0 && arg_mapper != ct.MAPPER_ID_NONE {
+				m_prev, _ := ct.make_shadow_array_mapper(&c.store, tparams[:i], args[:i])
+				m_merged, _ := ct.merge_mappers(&c.store, m_prev, arg_mapper)
+				def_t = instantiate_type(c, def_t, m_merged)
+			} else {
+				mapper, _ := ct.make_array_mapper(&c.store, tparams[:i], args[:i])
+				def_t = instantiate_type(c, def_t, mapper)
+			}
+		} else if ta_node == nil && provided == 0 && arg_mapper != ct.MAPPER_ID_NONE && def_t != ct.TYPE_NONE && def_t != ct.TYPE_ANY {
+			def_t = instantiate_type(c, def_t, arg_mapper)
 		}
 		args[i] = def_t
 	}
@@ -902,7 +916,7 @@ _try_instantiate_alias_ref_with_mapper :: proc(
 	save_diags := c.diags
 	c.diags = nil
 	args_stack: [8]ct.Type_Id = ---
-	args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
+	args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:], arg_mapper = mapper)
 	c.diags = save_diags
 	defer if args_heap {
 		delete(args, c.heap_alloc)
@@ -911,9 +925,6 @@ _try_instantiate_alias_ref_with_mapper :: proc(
 		return ct.TYPE_NONE, false
 	}
 
-	for a, i in args {
-		args[i] = instantiate_type(c, a, mapper)
-	}
 	return _instantiate_type_alias_body(c, sym.id, tparams, args, file_id, ref.span), true
 }
 
@@ -2984,6 +2995,9 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 	if c.draining_deferred_depth > 0 {
 		return
 	}
+	prev_active_cond_base := c.active_cond_base
+	c.active_cond_base = nil
+	defer c.active_cond_base = prev_active_cond_base
 	MAX_DRAIN_ROUNDS :: 1024
 	for round := 0; len(c.pending_deferred_types) > 0 && round < MAX_DRAIN_ROUNDS; round += 1 {
 		batch, err := make([]Pending_Deferred_Type, len(c.pending_deferred_types), c.heap_alloc)

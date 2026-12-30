@@ -166,7 +166,10 @@ _validate_indexed_access_type :: proc(
 				}
 			}
 		}
+		prev_active_cond_base := c.active_cond_base
+		c.active_cond_base = nil
 		base_con := get_base_constraint_type(c, obj_t)
+		c.active_cond_base = prev_active_cond_base
 		if base_con == ct.TYPE_ANY || base_con == ct.TYPE_ERROR || base_con == ct.TYPE_NEVER {
 			return true
 		}

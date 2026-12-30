@@ -2127,9 +2127,10 @@ _flatten_boundary_mapper :: proc(
 	need_unchanged_args: bool = false,
 ) -> (arg_list: ct.Type_List_Id, flat_mapper: ct.Mapper_Id, cached_res: ct.Type_Id, changed: bool, can_use_canonical: bool, ok: bool) {
 	// Guard against nested eager boundary-flattening cascades (e.g. 14^k instantiation explosion
-	// on deeply parameterized state machines): bail cleanly so callers fall back to O(1) lazy
-	// `ct.combine_mappers`.
-	if c.flatten_mapper_depth >= 2 || c.instantiation_depth >= 12 {
+	// on deeply parameterized state machines): allow depth 2 for low-arity mappers (`zod-v4` `v3`,
+	// `type-fest`), while bailing at depth 2 for high-arity mappers (`>= 6` params) so callers fall
+	// back to O(1) lazy `ct.combine_mappers`.
+	if c.flatten_mapper_depth >= 3 || c.instantiation_depth >= 12 {
 		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
 	}
 	c.flatten_mapper_depth += 1
@@ -2141,6 +2142,9 @@ _flatten_boundary_mapper :: proc(
 	}
 
 	outer_slice := ct.store_type_list(&c.store, outer_list)
+	if c.flatten_mapper_depth >= 3 && (len(outer_slice) >= 6 || len(own_params) >= 6) {
+		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
+	}
 
 	params_stack: [32]ct.Type_Id = ---
 	params_len := 0
@@ -2465,7 +2469,7 @@ _remap_mapper_targets :: proc(
 	outer_mapper: ct.Mapper_Id,
 	depth: int = 0,
 ) -> (ct.Mapper_Id, bool, bool) {
-	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 || c.flatten_mapper_depth >= 2 || c.instantiation_depth >= 12 {
+	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 || c.flatten_mapper_depth >= 3 || c.instantiation_depth >= 12 {
 		return inner_mapper, false, false
 	}
 	if depth == 0 {
@@ -2499,6 +2503,9 @@ _remap_mapper_targets :: proc(
 		return nm, true, true
 	case .Array:
 		m_srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		if c.flatten_mapper_depth >= 2 && len(m_srcs) >= 6 {
+			return inner_mapper, false, false
+		}
 		m_tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
 		srcs_stack: [8]ct.Type_Id = ---
 		tgts_stack: [8]ct.Type_Id = ---
