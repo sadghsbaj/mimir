@@ -1307,6 +1307,19 @@ _relate_type_level_deferred :: proc(
 	in_target_intersection: bool = false,
 ) -> ct.Ternary {
 	// 4. Mapped types: resolve mapped object/tuple/array if concrete, or relate deferred homomorphic mapped types.
+	// Unilateral mapped nesting cutoff: if we reach 6 levels of nesting for the same
+	// mapped type on either source or target, assume it is an infinitely expanding
+	// recursive mapped type and bail out with `.Maybe`.
+	if sk == .Mapped && is_deeply_nested_type(c, source, c.relater.source_stack[:], 6, _relater_source_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
+	if tk == .Mapped && is_deeply_nested_type(c, target, c.relater.target_stack[:], 6, _relater_target_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
 	if sk == .Mapped && tk == .Mapped {
 		// O(1) structural-identity short-circuit for identical lazy/deferred mapped types with distinct Type_Ids.
 		if smd := ct.store_mapped(&c.store, source); smd != nil {
@@ -1927,6 +1940,43 @@ _relate_type_level_deferred :: proc(
 				if t_true != ct.TYPE_NONE && t_true != target {
 					rt := _relate_types(c, source, t_true, kind, false, in_target_intersection = in_target_intersection)
 					if rt != .False {
+						// Exact `tsgo` `relater.go:3585-3597` `skipFalse` for non-distributive `target`
+						// conditionals without `infer` params: skip the unreachable false branch when
+						// `extends` is `unknown`/`any`, or when `extends` is `never`/`[never]` and
+						// `check <: extends` holds via strict subtype with no unreliable cutoff.
+						if tc_sf := ct.store_conditional(&c.store, target); tc_sf != nil && !tc_sf.is_distributive && len(tc_sf.infer_params) == 0 {
+							sf_data := tc_sf^
+							sf_ext := instantiate_type(c, sf_data.extends_type, sf_data.mapper)
+							if sf_ext == ct.TYPE_UNKNOWN || sf_ext == ct.TYPE_ANY {
+								return rt
+							}
+							ext_is_never := sf_ext == ct.TYPE_NEVER
+							if !ext_is_never && ct.store_kind(&c.store, sf_ext) == .Tuple {
+								if tup := ct.store_tuple(&c.store, sf_ext); tup != nil &&
+									len(tup.elem_types) == 1 && len(tup.elem_flags) == 1 &&
+									(tup.elem_flags[0] & {.Optional, .Rest, .Variadic}) == {} &&
+									tup.elem_types[0] == ct.TYPE_NEVER {
+									ext_is_never = true
+								}
+							}
+							if ext_is_never {
+								sf_chk := instantiate_type(c, sf_data.check_type, sf_data.mapper)
+								if sf_chk != ct.TYPE_NONE && sf_chk != ct.TYPE_ERROR {
+									saved_maybe := len(c.relater.maybe_keys)
+									saved_unreliable := c.relater.had_unreliable_cutoff
+									c.relater.had_unreliable_cutoff = false
+									chk_sub := _relate_types(c, sf_chk, sf_ext, .Strict_Subtype, false)
+									hit_unreliable := c.relater.had_unreliable_cutoff
+									if len(c.relater.maybe_keys) > saved_maybe {
+										resize(&c.relater.maybe_keys, saved_maybe)
+									}
+									c.relater.had_unreliable_cutoff = saved_unreliable
+									if chk_sub == .True && !hit_unreliable {
+										return rt
+									}
+								}
+							}
+						}
 						t_false := get_conditional_false_type(c, target)
 						if t_false != ct.TYPE_NONE && t_false != target {
 							rf := _relate_types(c, source, t_false, kind, false, in_target_intersection = in_target_intersection)
@@ -2063,7 +2113,8 @@ _relate_type_level_deferred :: proc(
 	}
 	if sk == .Indexed_Access {
 		base_ia := get_indexed_access_base_constraint(c, source)
-		if base_ia != source && base_ia != ct.TYPE_NONE && base_ia != ct.TYPE_UNKNOWN {
+		has_usable_base := base_ia != source && base_ia != ct.TYPE_NONE && base_ia != ct.TYPE_UNKNOWN
+		if has_usable_base {
 			if r := _relate_types(c, base_ia, target, kind, false); r != .False {
 				return r
 			}
@@ -2072,11 +2123,33 @@ _relate_type_level_deferred :: proc(
 					return r
 				}
 			}
+		}
+		if sia := ct.store_indexed_access(&c.store, source); sia != nil && ct.store_kind(&c.store, sia.object_type) == .Mapped {
+			s_obj := sia.object_type
+			s_idx := sia.index_type
+			// One-step mapped template substitution (`{ [P in K]: F<P> }[I]` -> `F<I>`):
+			// `base_ia` aggressively widens `F<I>` (e.g. conditionals / nested indexed accesses),
+			// so relate the un-reduced one-step template substitution against `target` first.
+			if md := _ensure_mapped_template_populated(c, s_obj); md != nil &&
+				md.name_type == ct.TYPE_NONE && md.template_type != ct.TYPE_NONE {
+				con := md.constraint_type
+				if con != ct.TYPE_NONE && _index_assignable_to_mapped_constraint(c, s_idx, con) {
+					if sub := substitute_indexed_mapped_type(c, s_obj, s_idx); sub != ct.TYPE_NONE && sub != source && sub != base_ia {
+						saved_maybe := len(c.relater.maybe_keys)
+						saved_unreliable := c.relater.had_unreliable_cutoff
+						if r := _relate_types(c, sub, target, kind, false); r != .False {
+							return r
+						}
+						if len(c.relater.maybe_keys) > saved_maybe {
+							resize(&c.relater.maybe_keys, saved_maybe)
+						}
+						c.relater.had_unreliable_cutoff = saved_unreliable
+					}
+				}
+			}
 			// Distributive mapped indexed access fallback (`Funcs[K] <: Funcs[keyof ArgMap]`):
 			// when `source` is `{ [P in ConcreteK]: F<P> }[K]`, also check `Funcs[base_constraint(K)]`!
-			if sia := ct.store_indexed_access(&c.store, source); sia != nil && ct.store_kind(&c.store, sia.object_type) == .Mapped {
-				s_obj := sia.object_type
-				s_idx := sia.index_type
+			if has_usable_base {
 				base_idx := get_base_constraint_type(c, s_idx)
 				if base_idx != ct.TYPE_NONE && base_idx != s_idx && base_idx != ct.TYPE_UNKNOWN {
 					expanded := eval_indexed_access_type(c, s_obj, base_idx)
@@ -2085,6 +2158,8 @@ _relate_type_level_deferred :: proc(
 					}
 				}
 			}
+		}
+		if has_usable_base {
 			return .False
 		}
 	}

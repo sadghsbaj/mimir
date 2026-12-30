@@ -2488,6 +2488,35 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 		}
 		return ct.TYPE_ERROR
 	}
+
+	// Check `T extends U ? never : ...` via `.Strict_Subtype` BEFORE bailing on
+	// unconstrained `base_check == TYPE_UNKNOWN` so `Exclude<T, T>` yields `never`
+	// even for unconstrained `T` (while `.Strict_Subtype` keeps `Exclude<T, any>` sound).
+	inst_ext := ct.TYPE_NONE
+	if len(data.infer_params) == 0 && inst_check != ct.TYPE_ANY {
+		true_is_never := data.true_type == ct.TYPE_NEVER
+		if !true_is_never && data.true_type == ct.TYPE_NONE {
+			if t_ast, _, ok := _get_conditional_branch_ast(c, data.decl, true); ok && t_ast != nil {
+				_, true_is_never = _unwrap_paren_type_ast(t_ast).(^ast.Ts_Never_Keyword)
+			}
+		}
+		if true_is_never {
+			c.eval_depth += 1
+			inst_ext = instantiate_type(c, data.extends_type, data.mapper)
+			if inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR {
+				saved_diags_nv := c.diags
+				c.diags = nil
+				chk_sub := _relate_types(c, inst_check, inst_ext, .Strict_Subtype, false) != .False
+				c.diags = saved_diags_nv
+				if chk_sub {
+					c.eval_depth -= 1
+					return ct.TYPE_NEVER
+				}
+			}
+			c.eval_depth -= 1
+		}
+	}
+
 	if base_check == ct.TYPE_NONE || base_check == inst_check || base_check == ct.TYPE_UNKNOWN {
 		return ct.TYPE_NONE
 	}
@@ -2504,24 +2533,8 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 	c.eval_depth += 1
 	defer c.eval_depth -= 1
 
-	inst_ext := instantiate_type(c, data.extends_type, data.mapper)
-	if len(data.infer_params) == 0 && inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
-		inst_check != ct.TYPE_ANY {
-		true_is_never := data.true_type == ct.TYPE_NEVER
-		if !true_is_never && data.true_type == ct.TYPE_NONE {
-			if t_ast, _, ok := _get_conditional_branch_ast(c, data.decl, true); ok && t_ast != nil {
-				_, true_is_never = _unwrap_paren_type_ast(t_ast).(^ast.Ts_Never_Keyword)
-			}
-		}
-		if true_is_never {
-			saved_diags_nv := c.diags
-			c.diags = nil
-			chk_sub := _relate_types(c, inst_check, inst_ext, .Strict_Subtype, false) != .False
-			c.diags = saved_diags_nv
-			if chk_sub {
-				return ct.TYPE_NEVER
-			}
-		}
+	if inst_ext == ct.TYPE_NONE {
+		inst_ext = instantiate_type(c, data.extends_type, data.mapper)
 	}
 	if _ext_has_strict_unit_subtype(c, base_check, inst_ext) {
 		return ct.TYPE_NONE

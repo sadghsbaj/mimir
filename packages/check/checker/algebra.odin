@@ -80,15 +80,18 @@ _bump_instantiation_budget :: proc(c: ^Checker, span: sp.Span = {}) -> bool {
 			c.oom = true
 			_emit_complexity_limit_once(c, span, "checker_memory_limit")
 		}
+		c.instantiation_limit_hits += 1
 		return false
 	}
 	c.instantiation_count += 1
 	c.file_instantiation_count += 1
 	if c.file_instantiation_count > FILE_INSTANTIATION_BUDGET {
+		c.instantiation_limit_hits += 1
 		_abort_file_complexity(c, span, "file_instantiation_budget_limit")
 		return false
 	}
 	if c.instantiation_count > INSTANTIATION_COUNT_BUDGET {
+		c.instantiation_limit_hits += 1
 		_emit_complexity_limit_once(c, span, "instantiation_budget_limit")
 		return false
 	}
@@ -98,6 +101,7 @@ _bump_instantiation_budget :: proc(c: ^Checker, span: sp.Span = {}) -> bool {
 		if ct.store_type_count(&c.store) > max_types || checker_estimated_bytes(c) > max_bytes {
 			c.oom = true
 			c.store.budget_exceeded = true
+			c.instantiation_limit_hits += 1
 			_emit_complexity_limit_once(c, span, "checker_memory_limit")
 			return false
 		}
@@ -1010,6 +1014,25 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 		ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
 		return ia
 	}
+
+	// Array / ReadonlyArray indexing: `T[][number]` -> `T`, `T[][`${number}`]` -> `T`, `T[]["length"]` -> `number`.
+	// Handle in O(1) before the `resolving_type_alias_depth > 0` deferral so array element indexing
+	// resolves directly during generic alias resolution without waiting for `Array<T>` member materialization.
+	if elem, _, is_arr := get_array_element_type(c, obj_t); is_arr {
+		idx_f := ct.store_flags(&c.store, idx_t)
+		if (.Number in idx_f) || (.Number_Literal in idx_f) || _is_numeric_string_template_type(c, idx_t) {
+			return elem
+		}
+		if lit := ct.store_literal(&c.store, idx_t); lit != nil && lit.kind == .String {
+			if lit.str_atom == c.atom_length {
+				return ct.TYPE_NUMBER
+			}
+			if parsed, ok := strconv.parse_int(lit.raw_text); ok && parsed >= 0 {
+				return elem
+			}
+		}
+	}
+
 	if obj_kind == .Object && c.resolving_type_alias_depth > 0 {
 		if oh := ct.store_header(&c.store, obj_t); oh != nil && (.Members_Resolved not_in oh.object_flags) &&
 			(.Instantiated not_in oh.object_flags) && _is_instantiable_type(c, obj_t) {
@@ -1080,22 +1103,6 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 			if has_variadic {
 				ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
 				return ia
-			}
-		}
-	}
-
-	// Array / ReadonlyArray indexing: `T[][number]` -> `T`, `T[][`${number}`]` -> `T`, `T[]["length"]` -> `number`.
-	if elem, _, is_arr := get_array_element_type(c, obj_t); is_arr {
-		idx_f := ct.store_flags(&c.store, idx_t)
-		if (.Number in idx_f) || (.Number_Literal in idx_f) || _is_numeric_string_template_type(c, idx_t) {
-			return elem
-		}
-		if lit := ct.store_literal(&c.store, idx_t); lit != nil && lit.kind == .String {
-			if lit.str_atom == c.atom_length {
-				return ct.TYPE_NUMBER
-			}
-			if parsed, ok := strconv.parse_int(lit.raw_text); ok && parsed >= 0 {
-				return elem
 			}
 		}
 	}
@@ -1675,7 +1682,7 @@ substitute_indexed_mapped_type :: proc(
 //      and `Index extends keyof Chunks` -> `UnknownArray`)
 //   3. Intersection base constraints `(A & B)[I]`
 //   4. Concrete-key `T["k"]` and index-signature fallbacks.
-@(private = "file", require_results)
+@(private = "package", require_results)
 _index_assignable_to_mapped_constraint :: proc(c: ^Checker, ia_idx, con: ct.Type_Id) -> bool {
 	if ia_idx == con || con == ct.TYPE_ANY {
 		return true

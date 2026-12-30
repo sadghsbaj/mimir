@@ -163,6 +163,21 @@ _get_type_param_variances_ex :: proc(
 		return nil, false
 	}
 
+	// Silence diagnostics and isolate `relation_count` at root variance measurement so
+	// internal type-graph inspection never emits spurious complexity errors (`T3156`)
+	// or trips an outer relater budget.
+	is_variance_root := len(c.variance_cache.stack) == 0
+	saved_diags := c.diags
+	saved_rel_count := c.relater.relation_count
+	if is_variance_root {
+		c.diags = nil
+		c.relater.relation_count = 0
+	}
+	defer if is_variance_root {
+		c.diags = saved_diags
+		c.relater.relation_count = saved_rel_count
+	}
+
 	// O(1) cache hit when all requested parameter positions are already measured.
 	cached_entry := _variance_cache_get_ptr(&c.variance_cache, sym_id)
 	existing_out: []ct.Variance_Flags
@@ -1058,6 +1073,19 @@ _walk_sig_for_variance :: proc(
 			if _ctx_mentions_target_tp(ctx, con) {
 				ctx.acc.unreliable = true
 				break
+			}
+		}
+	}
+
+	// Match `tsgo` `relater.go:1522-1526`: a non-array rest parameter (tuple, conditional,
+	// union, type parameter, etc.) whose type mentions `target_tp` can alter signature arity
+	// across instantiations, so structural variance is unreliable and must fall back on failure.
+	if !ctx.acc.unreliable && param_count > 0 {
+		last_p := ct.store_signature(&c.store, sig_id).params[param_count - 1]
+		if last_p.is_rest && last_p.type_id != ct.TYPE_NONE {
+			_, _, is_plain_arr := get_array_element_type(c, last_p.type_id)
+			if !is_plain_arr && _ctx_mentions_target_tp(ctx, last_p.type_id) {
+				ctx.acc.unreliable = true
 			}
 		}
 	}
@@ -2525,6 +2553,156 @@ _resolve_this_indexed_access :: proc(
 }
 
 @(private = "file", require_results)
+_mapper_binds_tp :: proc "contextless" (
+	s: ^ct.Type_Store,
+	mapper_id: ct.Mapper_Id,
+	tp_id: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 32 {
+		return false
+	}
+	m_ptr := ct.store_mapper(s, mapper_id)
+	if m_ptr == nil {
+		return false
+	}
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return tp_id == ct.Type_Id(m.a)
+	case .Array:
+		srcs := ct.store_type_list(s, ct.Type_List_Id(m.a))
+		for src in srcs {
+			if src == tp_id {
+				return true
+			}
+		}
+		return false
+	case .Merged, .Composite:
+		return _mapper_binds_tp(s, ct.Mapper_Id(m.a), tp_id, depth + 1) ||
+			_mapper_binds_tp(s, ct.Mapper_Id(m.b), tp_id, depth + 1)
+	}
+	return false
+}
+
+// Pure read-only check for whether type parameter `tp_id`, when viewed through `mapper_id`,
+// mentions `target_tp` — zero `instantiate_type` calls when walking `.Simple`/`.Array`/`.Composite`/`.Merged`
+// mappers (including polymorphic-`this` mappers).
+// Returns `(mentions, bound)` where `bound` is true iff `mapper_id` explicitly binds `tp_id`.
+@(private = "package", require_results)
+_tp_under_mapper_mentions_target_tp :: proc(
+	c: ^Checker,
+	tp_id: ct.Type_Id,
+	target_tp: ct.Type_Id,
+	mapper_id: ct.Mapper_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+	cutoff: ^bool,
+	root_this_tp: ct.Type_Id,
+	root_obj: ct.Type_Id,
+	depth_cutoff: ^bool,
+	mapper_depth: int = 0,
+	outer_mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
+) -> (mentions: bool, bound: bool) {
+	if mapper_id == ct.MAPPER_ID_NONE || mapper_depth >= 32 {
+		if mapper_depth >= 32 {
+			if cutoff != nil {
+				cutoff^ = true
+			}
+			if depth_cutoff != nil {
+				depth_cutoff^ = true
+			}
+		}
+		return false, false
+	}
+	m_ptr := ct.store_mapper(&c.store, mapper_id)
+	if m_ptr == nil {
+		return false, false
+	}
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return false, false
+
+	case .Simple:
+		if tp_id != ct.Type_Id(m.a) {
+			return false, false
+		}
+		tgt := ct.Type_Id(m.b)
+		if tgt < ct.TYPE_FIRST_DYNAMIC {
+			return false, true
+		}
+		if outer_mapper != ct.MAPPER_ID_NONE {
+			return _type_mentions_target_tp(c, tgt, target_tp, outer_mapper, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff), true
+		}
+		if tgt == target_tp {
+			return true, true
+		}
+		if tgt == tp_id {
+			return false, true
+		}
+		return _type_mentions_target_tp(c, tgt, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff), true
+
+	case .Array:
+		srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		for src, idx in srcs {
+			if src == tp_id {
+				tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+				tgt := tgts[idx] if idx < len(tgts) else ct.TYPE_ANY
+				if tgt < ct.TYPE_FIRST_DYNAMIC {
+					return false, true
+				}
+				if outer_mapper != ct.MAPPER_ID_NONE {
+					return _type_mentions_target_tp(c, tgt, target_tp, outer_mapper, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff), true
+				}
+				if tgt == target_tp {
+					return true, true
+				}
+				if tgt == tp_id {
+					return false, true
+				}
+				return _type_mentions_target_tp(c, tgt, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff), true
+			}
+		}
+		return false, false
+
+	case .Merged:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
+		if mentions1, bound1 := _tp_under_mapper_mentions_target_tp(
+			c, tp_id, target_tp, m1, depth, visited, cutoff, root_this_tp, root_obj, depth_cutoff, mapper_depth + 1, outer_mapper,
+		); bound1 {
+			return mentions1, true
+		}
+		return _tp_under_mapper_mentions_target_tp(
+			c, tp_id, target_tp, m2, depth, visited, cutoff, root_this_tp, root_obj, depth_cutoff, mapper_depth + 1, outer_mapper,
+		)
+
+	case .Composite:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
+		if _mapper_binds_tp(&c.store, m1, tp_id, 0) {
+			next_outer := m2
+			if outer_mapper != ct.MAPPER_ID_NONE {
+				next_outer = outer_mapper if m2 == ct.MAPPER_ID_NONE else next_outer
+				if m2 != ct.MAPPER_ID_NONE {
+					next_outer, _ = ct.combine_mappers(&c.store, m2, outer_mapper)
+				}
+			}
+			if mentions1, bound1 := _tp_under_mapper_mentions_target_tp(
+				c, tp_id, target_tp, m1, depth, visited, cutoff, root_this_tp, root_obj, depth_cutoff, mapper_depth + 1, next_outer,
+			); bound1 {
+				return mentions1, true
+			}
+		}
+		return _tp_under_mapper_mentions_target_tp(
+			c, tp_id, target_tp, m2, depth, visited, cutoff, root_this_tp, root_obj, depth_cutoff, mapper_depth + 1, outer_mapper,
+		)
+	}
+	return false, false
+}
+
+@(private = "file", require_results)
 _type_mentions_target_tp :: proc(
 	c: ^Checker,
 	tid: ct.Type_Id,
@@ -2553,8 +2731,8 @@ _type_mentions_target_tp :: proc(
 		if mapper_id == ct.MAPPER_ID_NONE {
 			return true
 		}
-		mapped := instantiate_type(c, tid, mapper_id)
-		return mapped == target_tp || (mapped != tid && _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff))
+		mentions, bound := _tp_under_mapper_mentions_target_tp(c, tid, target_tp, mapper_id, depth, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
+		return mentions if bound else true
 	}
 	h := ct.store_header(&c.store, tid)
 	if h == nil {
@@ -2563,10 +2741,8 @@ _type_mentions_target_tp :: proc(
 	kind := h.kind
 	if kind == .Type_Parameter {
 		if mapper_id != ct.MAPPER_ID_NONE {
-			mapped := instantiate_type(c, tid, mapper_id)
-			if mapped != tid {
-				return _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
-			}
+			mentions, _ := _tp_under_mapper_mentions_target_tp(c, tid, target_tp, mapper_id, depth, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
+			return mentions
 		}
 		return false
 	}
