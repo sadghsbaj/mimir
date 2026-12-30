@@ -703,6 +703,22 @@ _narrow_single_by_type_facts_and_implied :: proc(
 		}
 		return ct.TYPE_NEVER
 	}
+	// Deferred conditional type: narrow its base constraint and intersect back with `m`
+	// (e.g. `typeof x === 'object'` on `T extends ... ? MyObj | string : MyObj` -> `m & MyObj`).
+	if ct.store_kind(&c.store, m) == .Conditional {
+		bc := get_base_constraint_type(c, m)
+		if bc != ct.TYPE_NONE && bc != m && bc != ct.TYPE_UNKNOWN && bc != ct.TYPE_ANY && bc != ct.TYPE_ERROR {
+			nb := _narrow_by_type_facts_and_implied(c, bc, implied_t, facts)
+			if nb == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if nb != bc {
+				inter, _ := ct.make_intersection2(&c.store, m, nb)
+				return inter
+			}
+			return m
+		}
+	}
 	// If constituent is already a subtype of `implied_t` (e.g. `"hello" <: string`, `{ a: 1 } <: object`, `() => void <: Function`).
 	// Note: `{}` is a SUPERTYPE of `object` (since `{}` allows primitives), so `typeof x === "object"` on `{}` must narrow to `object`!
 	if !(implied_t == ct.TYPE_NON_PRIMITIVE_OBJECT && _is_empty_anonymous_object(c, m)) &&
@@ -2218,9 +2234,9 @@ _get_narrowed_type :: proc(
 			}
 			kept_len := 0
 			for m in snap {
-				excluded := (.Any not_in ct.store_flags(&c.store, m)) && _is_excluded_in_false_branch(c, m, candidate, check_derived)
-				if !excluded && kept_len < len(kept_buf) {
-					kept_buf[kept_len] = m
+				nm := _get_narrowed_type(c, m, candidate, false, check_derived)
+				if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+					kept_buf[kept_len] = nm
 					kept_len += 1
 				}
 			}
@@ -2229,6 +2245,22 @@ _get_narrowed_type :: proc(
 		}
 		if _is_excluded_in_false_branch(c, t, candidate, check_derived) {
 			return ct.TYPE_NEVER
+		}
+		// Narrow constrained Type_Parameter / Substitution / Conditional in the false branch of
+		// a type predicate by excluding `candidate` from its base constraint and intersecting back!
+		tk := ct.store_kind(&c.store, t)
+		if tk == .Type_Parameter || tk == .Substitution || tk == .Conditional {
+			con := get_base_constraint_type(c, t)
+			if con != ct.TYPE_NONE && con != t && con != ct.TYPE_UNKNOWN && con != ct.TYPE_ANY && con != ct.TYPE_ERROR {
+				ncon := _get_narrowed_type(c, con, candidate, false, check_derived)
+				if ncon == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+				if ncon != con {
+					inter, _ := ct.make_intersection2(&c.store, t, ncon)
+					return inter
+				}
+			}
 		}
 		return t
 	}
@@ -2941,6 +2973,20 @@ _get_adjusted_type_with_facts :: proc(
 		}
 		return t
 	}
+	if tk == .Conditional {
+		bc := get_base_constraint_type(c, t)
+		if bc != ct.TYPE_NONE && bc != t && bc != ct.TYPE_UNKNOWN && bc != ct.TYPE_ANY && bc != ct.TYPE_ERROR {
+			nb := _get_adjusted_type_with_facts(c, bc, facts)
+			if nb == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if nb != bc {
+				inter, _ := ct.make_intersection2(&c.store, t, nb)
+				return inter
+			}
+			return t
+		}
+	}
 	if tk == .Type_Parameter || tk == .Substitution || tk == .Indexed_Access {
 		base_tp := t
 		if tk == .Substitution {
@@ -2960,11 +3006,20 @@ _get_adjusted_type_with_facts :: proc(
 			}
 			return t
 		}
-		if tk == .Type_Parameter && c.opts.strict_null_checks {
+		if (tk == .Type_Parameter || tk == .Substitution) && c.opts.strict_null_checks {
 			narrowed_unk := _get_adjusted_type_with_facts(c, ct.TYPE_UNKNOWN, facts)
 			if narrowed_unk != ct.TYPE_UNKNOWN && narrowed_unk != ct.TYPE_NEVER {
-				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_unk, false)
-				return sub_t
+				// For `!= null` / truthiness (`narrowed_unk == {}`), preserve `.Substitution(T, {})`
+				// so `for..in` over narrowed `T | null | undefined` keeps generic `keyof T` indexing
+				// while `relater` still treats `Substitution(T, {}) <: T & {}` (`NonNullable<T>`).
+				// For `!== undefined` (`{} | null`) and `!== null` (`{} | undefined`), intersect
+				// directly (`U & ({} | null)`) so union distribution and assignability match `tsgo`!
+				if narrowed_unk == ct.TYPE_EMPTY_OBJECT {
+					sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_unk, false)
+					return sub_t
+				}
+				inter, _ := ct.make_intersection2(&c.store, base_tp, narrowed_unk)
+				return inter
 			}
 		}
 	}

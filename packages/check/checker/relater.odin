@@ -485,7 +485,17 @@ _relate_entry :: proc(
 		c.relater.report_errors = report
 		c.relater.had_unreliable_cutoff = false
 		clear(&c.relater.maybe_keys)
-		return _relate_types(c, source, target, kind, true, true)
+		res := _relate_types(c, source, target, kind, true, true)
+		if c.members_resolving_depth == 0 &&
+			c.resolving_type_alias_depth == 0 &&
+			len(c.variance_cache.stack) == 0 &&
+			len(c.pending_heritage_merges) == 0 &&
+			len(c.pending_constraint_checks) > 0 {
+			saved_mismatch := c.relater.mismatch
+			_drain_pending_constraint_checks(c)
+			c.relater.mismatch = saved_mismatch
+		}
+		return res
 	}
 	// Re-entrant call (e.g. from eval_conditional_type / resolve_mapped_type / variance probe):
 	// take the O(1) simple fast path and preserve outer mismatch/report state when `!report`.
@@ -958,6 +968,24 @@ _relate_types :: proc(
 					} else {
 						sub_res = .False
 					}
+					// If `target` is an `.Intersection` (e.g. `NonNullable<U>` = `U & {}`), `Substitution(U, {})`
+					// satisfies every constituent (`U` via `s_base`, `{}` via `s_con`) even though neither
+					// `s_base` nor `s_con` alone satisfies the entire intersection!
+					if sub_res == .False && tk_pre == .Intersection {
+						if t_inter := ct.store_intersection(&c.store, target); t_inter != nil && len(t_inter.types) > 0 {
+							t_types := t_inter.types
+							acc := ct.Ternary.True
+							for tm in t_types {
+								mr := _relate_types(c, source, tm, kind, false, in_target_intersection = true)
+								if mr == .False {
+									acc = .False
+									break
+								}
+								acc = ct.ternary_and(acc, mr)
+							}
+							sub_res = acc
+						}
+					}
 				}
 			}
 			_ = pop(&c.relater.active_deferred)
@@ -1329,6 +1357,46 @@ _relate_types :: proc(
 				return .True
 			}
 		}
+		// `unknown` (and unconstrained instantiable types whose base constraint is `unknown`) is
+		// equivalent to `{} | null | undefined` under strictNullChecks (or `{}` otherwise):
+		// e.g. `unknown <: {} | null | undefined` or `T <: NonNullable<T> | null | undefined`.
+		if kind != .Identity && len(u_types) >= 2 {
+			is_unk_src := source == ct.TYPE_UNKNOWN
+			if !is_unk_src && (ct.store_flags(&c.store, source) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+				base_src := get_base_constraint_type(c, source)
+				is_unk_src = base_src == ct.TYPE_UNKNOWN || (sk_pre == .Type_Parameter && base_src == ct.TYPE_NONE)
+			}
+			if is_unk_src {
+				unk_maybe_start := len(c.relater.maybe_keys)
+				unk_unreliable_start := c.relater.had_unreliable_cutoff
+				r_obj := _relate_types(c, ct.TYPE_EMPTY_OBJECT, target, kind, false, in_target_intersection = in_target_intersection)
+				if r_obj != .False {
+					if !c.opts.strict_null_checks {
+						c.relater.mismatch = saved_mismatch
+						if can_cache_compound && _can_cache_relation(c, hits_before) && r_obj == .True {
+							_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
+						}
+						return r_obj
+					}
+					r_null := _relate_types(c, ct.TYPE_NULL, target, kind, false, in_target_intersection = in_target_intersection)
+					if r_null != .False {
+						r_undef := _relate_types(c, ct.TYPE_UNDEFINED, target, kind, false, in_target_intersection = in_target_intersection)
+						if r_undef != .False {
+							res_unk := ct.ternary_and(ct.ternary_and(r_obj, r_null), r_undef)
+							c.relater.mismatch = saved_mismatch
+							if can_cache_compound && _can_cache_relation(c, hits_before) && res_unk == .True {
+								_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
+							}
+							return res_unk
+						}
+					}
+				}
+				if len(c.relater.maybe_keys) > unk_maybe_start {
+					resize(&c.relater.maybe_keys, unk_maybe_start)
+				}
+				c.relater.had_unreliable_cutoff = unk_unreliable_start
+			}
+		}
 		// If `source` is a deferred/constrained/intersection type (Conditional, Mapped, Indexed_Access,
 		// Type_Parameter, Template_Literal, String_Mapping, Intersection, Substitution), its constituents
 		// or base constraint may match different constituents of `target` (e.g.
@@ -1492,6 +1560,37 @@ _relate_types :: proc(
 				}
 			}
 		}
+		// When `target` is an Object with index signatures (other than permissive `{ [k: string]: any }`),
+		// a single implicitly-indexable intersection constituent `m` (e.g. `{ a: number }` in
+		// `{ a: number } & { b: string }`) must NOT short-circuit `source <: { [k: string]: number }`:
+		// only allow the single-member shortcut if `m` has explicit compatible index signatures!
+		target_has_idx := false
+		target_all_any_str_idx := false
+		if tk_pre == .Object && kind != .Comparable {
+			t_owner, t_lazy := _obj_shape_owner(c, target)
+			if tobj := ct.store_object(&c.store, t_owner); tobj != nil {
+				t_idxs := ct.object_index_infos(&c.store, tobj)
+				if len(t_idxs) > 0 {
+					target_has_idx = true
+					t_ref_m := _build_base_ref_mapper(c, target, t_owner) if t_lazy else ct.MAPPER_ID_NONE
+					has_str_any := false
+					all_any := true
+					for ii in t_idxs {
+						kt := instantiate_type(c, ii.key_type, t_ref_m) if (t_lazy && t_ref_m != ct.MAPPER_ID_NONE) else ii.key_type
+						vt := instantiate_type(c, ii.value_type, t_ref_m) if (t_lazy && t_ref_m != ct.MAPPER_ID_NONE) else ii.value_type
+						if vt != ct.TYPE_ANY {
+							all_any = false
+							break
+						}
+						if kt == ct.TYPE_STRING {
+							has_str_any = true
+						}
+					}
+					target_all_any_str_idx = all_any && has_str_any
+				}
+			}
+		}
+
 		saved_mismatch := c.relater.mismatch
 		loop_maybe_start := len(c.relater.maybe_keys)
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
@@ -1505,6 +1604,15 @@ _relate_types :: proc(
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			r := _relate_types(c, m, target, kind, false, in_target_intersection = in_target_intersection)
+			if r != .False && target_has_idx && !target_all_any_str_idx &&
+				!_constituent_has_explicit_index_sigs_for_target(c, m, target, kind) {
+				if len(c.relater.maybe_keys) > saved_maybe {
+					resize(&c.relater.maybe_keys, saved_maybe)
+				}
+				c.relater.had_unreliable_cutoff = saved_unreliable
+				c.relater.mismatch = saved_mismatch
+				continue
+			}
 			if r == .True {
 				// Guard against optional-property conflicts across intersection constituents:
 				// `{ __typename?: "TypeTwo" } & { a: boolean }` must NOT pass `{ __typename?: "TypeOne" }`

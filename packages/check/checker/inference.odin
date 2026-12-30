@@ -1651,6 +1651,20 @@ infer_call_type_arguments :: proc(
 	}
 
 	param_idx := 0
+	inferred_variadic_rest := false
+	_Deferred_Generic_Fn_Arg :: struct {
+		expr:      ast.Expr,
+		at:        ct.Type_Id,
+		pt:        ct.Type_Id,
+		param_idx: int,
+	}
+	def_gen_stack: [4]_Deferred_Generic_Fn_Arg
+	def_gen_count := 0
+	def_gen_heap: [dynamic]_Deferred_Generic_Fn_Arg
+	def_gen_use_heap := false
+	defer if def_gen_use_heap {
+		delete(def_gen_heap)
+	}
 	// Infer from explicit `this: T` parameter using the call receiver type (e.g. `Array.prototype.flat<A, D>(this: A, depth?: D)`).
 	if sig.this_param != ct.TYPE_NONE && this_arg_type != ct.TYPE_NONE && !_is_no_infer_type(c, sig.this_param) {
 		_infer_types_entry(c, infos, this_arg_type, sig.this_param, u16(Inference_Priority.Direct), false)
@@ -1665,6 +1679,7 @@ infer_call_type_arguments :: proc(
 		// If we've reached a variadic/tuple rest parameter, collect remaining args as a tuple!
 		if has_variadic_rest && param_idx >= fixed_param_count {
 			_infer_variadic_rest_args(c, file_id, infos, sig.params[len(sig.params) - 1].type_id, args[arg_i:], pre_arg_types, arg_i)
+			inferred_variadic_rest = true
 			break
 		}
 
@@ -1791,6 +1806,33 @@ infer_call_type_arguments :: proc(
 						at = pass1_ctx
 					}
 				}
+				// Defer non-context-sensitive generic function arguments (e.g. `call(b, f)` / `callRev(f, b)`
+				// with `f: <T>(...) => ...` against `(obj: TObj, ...args: TArgs) => TRet`) until after Pass 1
+				// (including empty variadic rest inference) finishes so all sibling type params are ready!
+				if _should_defer_generic_fn_arg(c, at, pt, infos) {
+					item := _Deferred_Generic_Fn_Arg{
+						expr      = a,
+						at        = at,
+						pt        = pt,
+						param_idx = param_idx - 1,
+					}
+					if !def_gen_use_heap {
+						if def_gen_count < len(def_gen_stack) {
+							def_gen_stack[def_gen_count] = item
+							def_gen_count += 1
+						} else {
+							def_gen_heap, _ = make([dynamic]_Deferred_Generic_Fn_Arg, 0, 8, c.heap_alloc)
+							for di in 0 ..< def_gen_count {
+								_, _ = append(&def_gen_heap, def_gen_stack[di])
+							}
+							_, _ = append(&def_gen_heap, item)
+							def_gen_use_heap = true
+						}
+					} else {
+						_, _ = append(&def_gen_heap, item)
+					}
+					continue
+				}
 				// Instantiate a passed generic function (e.g. `xs.map(identity)`, `compose(list, box)`,
 				// `const f: <A>(x: A) => A[] = wrap(list)`) against the partial Pass-0/Pass-1 contextual
 				// parameter type so higher-order generic callbacks infer their type parameters cleanly!
@@ -1807,6 +1849,29 @@ infer_call_type_arguments :: proc(
 				// inside a context-sensitive object or array literal (e.g. `{ state: { count: 0 }, getter: s => s.count }`)!
 				_infer_non_sensitive_subexprs(c, file_id, infos, a, pt, 0)
 			}
+		}
+	}
+
+	// Infer empty tuple `[]` for a variadic rest type parameter when zero rest arguments were passed
+	// (e.g. `call(b, f)` where `call<TObj, TArgs extends any[], TRet>(obj: TObj, fn: (obj: TObj, ...args: TArgs) => TRet, ...args: TArgs)`).
+	if has_variadic_rest && !inferred_variadic_rest && param_idx >= fixed_param_count {
+		rest_t := sig.params[len(sig.params) - 1].type_id
+		if !_is_no_infer_type(c, rest_t) {
+			in_const := _param_references_const_param(c, rest_t, infos, 0)
+			empty_tup := eval_tuple_type(c, nil, nil, nil, in_const)
+			_infer_types_entry(c, infos, empty_tup, rest_t, u16(Inference_Priority.Direct), false)
+		}
+	}
+
+	// Run deferred generic function arguments now that Pass 1 (including empty variadic rest inference) has populated sibling infos.
+	def_gen_slice := def_gen_heap[:] if def_gen_use_heap else def_gen_stack[:def_gen_count]
+	for &dg in def_gen_slice {
+		dg_at := dg.at
+		if inst_at, ok := _try_instantiate_generic_fn_arg_with_partial_ctx(c, dg_at, dg.pt, tparams, infos, sig); ok {
+			dg_at = inst_at
+		}
+		if !_try_infer_pass1_arg_from_alias_origin(c, file_id, dg.expr, dg_at, sig, dg.param_idx, infos, &any_infer_tainted) {
+			_infer_types_entry(c, infos, dg_at, dg.pt, u16(Inference_Priority.Direct), false, false, false, &any_infer_tainted)
 		}
 	}
 

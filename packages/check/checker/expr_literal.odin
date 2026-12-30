@@ -480,6 +480,11 @@ _check_object_expr :: proc(
 					_check_spread_overwrites_own_props(c, file_id, cur_own, spread_t)
 				}
 			}
+			if ct.store_kind(&c.store, spread_t) == .Mapped && !could_contain_type_variables(c, spread_t) {
+				if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
+					spread_t = resolved
+				}
+			}
 			if ct.store_kind(&c.store, spread_t) == .Union {
 				collapsed_t, collapsed_opt, can_collapse := _try_collapse_nullable_union_spread(c, spread_t)
 				if can_collapse {
@@ -1015,6 +1020,12 @@ _merge_optional_spread_props :: proc(
 	}
 	if sk == .Intersection {
 		_merge_intersection_spread_props(c, mark, fresh_diffs, spread_t, true, nil)
+		return
+	}
+	if sk == .Mapped && !could_contain_type_variables(c, spread_t) {
+		if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
+			_merge_optional_spread_props(c, mark, fresh_diffs, resolved)
+		}
 	}
 }
 

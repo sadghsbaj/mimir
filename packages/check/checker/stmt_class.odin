@@ -141,11 +141,32 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 	}
 
 	// 2. Validate abstract, override, and member-compatibility rules against base class.
+	// Resolve the class's OWN `extends` superclass explicitly when `cls` merges with interfaces
+	// (e.g. `interface Q extends TypedQB, QueryPromise {} class Q extends QueryPromise {}`)
+	// instead of assuming `ibases[0]`, which may come from a merged interface declaration!
 	base_t := ct.TYPE_NONE
 	if inst_obj := ct.store_object(&c.store, inst_t); inst_obj != nil {
-		if ibases := ct.object_base_types(&c.store, inst_obj); len(ibases) > 0 {
-			base_t = ibases[0]
+		ibases := ct.object_base_types(&c.store, inst_obj)
+		if cls.super_class != nil {
+			is_merged_multi := cls_sym != binder.SYMBOL_ID_NONE && binder.symbol_has_multiple_decls(binder.get_symbol(c.pb, cls_sym))
+			if !is_merged_multi && len(ibases) > 0 {
+				base_t = ibases[0]
+			} else {
+				save_diags := c.diags
+				c.diags = nil
+				own_base := _resolve_heritage_expr_as_type(c, file_id, cls.id, cls.super_class, cls.super_type_arguments, cls_sym, ast.expr_span(cls.super_class), true)
+				c.diags = save_diags
+				if own_base != ct.TYPE_NONE && own_base != ct.TYPE_ERROR {
+					base_t = own_base
+				} else if len(ibases) > 0 && !is_merged_multi {
+					base_t = ibases[0]
+				}
+			}
+		}
+		if len(ibases) > 0 {
 			_check_extends_member_compat(c, file_id, inst_t, cls.span, true)
+		}
+		if base_t != ct.TYPE_NONE {
 			_check_static_extends_compat(c, file_id, ctor_t, base_t, cls.span)
 			// TS2675: Cannot extend a class whose constructor is marked as private.
 			if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) && cls.super_class != nil {
@@ -257,6 +278,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			if el.value != nil {
 				c.in_class_field_init = true
 				ann_t := get_type_from_type_annotation(c, file_id, el.type_annotation)
+				if ann_t != ct.TYPE_NONE && (.Optional in el.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					ann_t, _ = ct.make_union2(&c.store, ann_t, ct.TYPE_UNDEFINED)
+				}
 				val_t := check_expr(c, file_id, el.value, ann_t)
 				if ann_t != ct.TYPE_NONE {
 					_ = check_type_assignable_to(c, val_t, ann_t, file_id, el.span)
@@ -294,6 +318,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			if el.value != nil {
 				c.in_class_field_init = true
 				ann_t := get_type_from_type_annotation(c, file_id, el.type_annotation)
+				if ann_t != ct.TYPE_NONE && (.Optional in el.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					ann_t, _ = ct.make_union2(&c.store, ann_t, ct.TYPE_UNDEFINED)
+				}
 				val_t := check_expr(c, file_id, el.value, ann_t)
 				if ann_t != ct.TYPE_NONE {
 					_ = check_type_assignable_to(c, val_t, ann_t, file_id, el.span)
@@ -1056,21 +1083,19 @@ _check_override_flag :: proc(
 			if bp, found := ct.object_find_prop(&c.store, bobj, key_atom); found && bp != nil {
 				exists_on_base = true
 				base_is_abstract = .Abstract in bp.flags
-			} else {
-				_ensure_globals_cached(c)
-				if c.global_object_sym != binder.SYMBOL_ID_NONE {
-					// Every class extending a non-null base implicitly inherits `Object.prototype`
-					// members (`toString`, `valueOf`, `hasOwnProperty`, etc.), even when the base
-					// interface (e.g. `interface Error` in `lib.es5.d.ts`) omits `extends Object`.
-					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-					ensure_object_members_resolved(c, obj_t)
-					if gobj := ct.store_object(&c.store, obj_t); gobj != nil {
-						if gbp, gfound := ct.object_find_prop(&c.store, gobj, key_atom); gfound && gbp != nil {
-							exists_on_base = true
-						}
+			} else if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR {
+				// Every class extending a non-null base implicitly inherits `Object.prototype`
+				// members (`toString`, `valueOf`, `hasOwnProperty`, etc.), even when the base
+				// interface (e.g. `interface Error` in `lib.es5.d.ts`) omits `extends Object`.
+				if gobj := ct.store_object(&c.store, obj_t); gobj != nil {
+					if gbp, gfound := ct.object_find_prop(&c.store, gobj, key_atom); gfound && gbp != nil {
+						exists_on_base = true
 					}
 				}
 			}
+		} else if bp, found := get_property_of_type(c, lookup_t, key_atom); found {
+			exists_on_base = true
+			base_is_abstract = .Abstract in bp.flags
 		}
 	}
 	if has_override && !exists_on_base {

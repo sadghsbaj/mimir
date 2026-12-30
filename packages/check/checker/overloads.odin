@@ -821,7 +821,7 @@ _check_signature_call :: proc(
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
 				sp_ok, sp_unbounded := _check_spread_arg(
-					c, file_id, call_span, a.span, st, &sig, leading_min, eff_unbounded, &param_idx, rel_kind, report, &emitted_arity_err,
+					c, file_id, call_span, a.span, st, &sig, leading_min, eff_unbounded, &param_idx, rel_kind, report && all_ok, &emitted_arity_err,
 				)
 				if sp_unbounded {
 					has_unbounded_spread = true
@@ -852,11 +852,11 @@ _check_signature_call :: proc(
 				_ctx_alias_pop()
 			}
 			if has_param {
-				if report {
+				if report && all_ok {
 					if !_check_arg_assignable_with_elaboration(c, file_id, a, at, param_t) {
 						all_ok = false
 					}
-				} else if !_arg_matches_param(c, at, param_t, rel_kind) {
+				} else if !report && !_arg_matches_param(c, at, param_t, rel_kind) {
 					all_ok = false
 				}
 			} else if !eff_unbounded {
@@ -878,7 +878,7 @@ _check_signature_call :: proc(
 			)
 			if !spread_ok {
 				all_ok = false
-			} else if report {
+			} else if report && all_ok {
 				err_span := call_span
 				if len(rest_args) == 1 {
 					err_span = ast.argument_span(rest_args[0])
@@ -890,7 +890,7 @@ _check_signature_call :: proc(
 				if !check_type_assignable_to(c, spread_t, non_arr_rest, file_id, err_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
 					all_ok = false
 				}
-			} else if !_arg_matches_param(c, spread_t, non_arr_rest, rel_kind) {
+			} else if !report && !_arg_matches_param(c, spread_t, non_arr_rest, rel_kind) {
 				all_ok = false
 			}
 		}

@@ -82,6 +82,9 @@ _type_from_type_reference :: proc(
 	if base_type == ct.TYPE_NONE || base_type == ct.TYPE_ERROR {
 		return ct.TYPE_ERROR
 	}
+	if base_type == ct.TYPE_ANY {
+		return ct.TYPE_ANY
+	}
 
 	// Check generic type parameters on interfaces / classes.
 	base_obj := ct.store_object(&c.store, base_type)
@@ -150,7 +153,8 @@ _type_from_type_reference :: proc(
 		return inst_id
 	}
 
-	if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 {
+	if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 &&
+		base_type != ct.TYPE_ANY && base_type != ct.TYPE_ERROR {
 		emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
 	}
 	return base_type
@@ -262,35 +266,38 @@ _resolve_and_check_type_args_buf :: proc(
 			if args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
 				continue
 			}
-			inst_constraint := instantiate_type(c, raw_con, mapper)
 			// In `Foo<infer U>`, a bare `infer U` (no explicit `extends` clause in AST) inherits
 			// `Foo`'s concrete constraint and NEVER emits T3144 — even when the same `infer U`
 			// appears multiple times across unions in a conditional `extends` clause!
+			is_bare_infer := false
 			if ta_node != nil && i < len(ta_node.params) {
 				if infer_n, is_infer := _unwrap_paren_type_ast_tn(ta_node.params[i]).(^ast.Ts_Infer_Type); is_infer {
 					has_explicit_con := infer_n != nil && infer_n.type_parameter != nil && infer_n.type_parameter.constraint != nil
-					if !has_explicit_con {
-						infer_tp_check := ct.store_type_param(&c.store, args[i])
-						if infer_tp_check != nil && inst_constraint != ct.TYPE_NONE && inst_constraint != args[i] &&
-							!_constraint_mentions_any_infer_arg(c, inst_constraint, ta_node, args) {
-							if infer_tp_check.constraint == ct.TYPE_NONE {
-								if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil {
-									infer_tp.constraint = inst_constraint
-								}
-							} else if infer_tp_check.constraint != inst_constraint {
-								// Match `tsgo` `getInferredTypeParameterConstraint` (`checker.go:17212-17277`):
-								// multiple `infer T` occurrences intersect their implied constraints.
-								narrowed, _ := ct.make_intersection2(&c.store, infer_tp_check.constraint, inst_constraint)
-								if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil {
-									infer_tp.constraint = narrowed
-								}
-							}
-						}
-						continue
-					}
+					is_bare_infer = !has_explicit_con
 				}
 			}
+			if is_bare_infer {
+				inst_constraint := instantiate_type(c, raw_con, mapper)
+				infer_tp_check := ct.store_type_param(&c.store, args[i])
+				if infer_tp_check != nil && inst_constraint != ct.TYPE_NONE && inst_constraint != args[i] &&
+					!_constraint_mentions_any_infer_arg(c, inst_constraint, ta_node, args) {
+					if infer_tp_check.constraint == ct.TYPE_NONE {
+						if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil {
+							infer_tp.constraint = inst_constraint
+						}
+					} else if infer_tp_check.constraint != inst_constraint {
+						// Match `tsgo` `getInferredTypeParameterConstraint` (`checker.go:17212-17277`):
+						// multiple `infer T` occurrences intersect their implied constraints.
+						narrowed, _ := ct.make_intersection2(&c.store, infer_tp_check.constraint, inst_constraint)
+						if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil {
+							infer_tp.constraint = narrowed
+						}
+					}
+				}
+				continue
+			}
 			if !report {
+				inst_constraint := instantiate_type(c, raw_con, mapper)
 				check_con := get_type_with_this_argument(c, inst_constraint, args[i])
 				if !is_type_assignable_to(c, args[i], check_con) {
 					if on_heap {
@@ -300,14 +307,19 @@ _resolve_and_check_type_args_buf :: proc(
 				}
 			} else if c.diags != nil {
 				arg_span := ast.ts_type_span(ta_node.params[i])
-				if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
+				if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 || len(c.pending_heritage_merges) > 0 {
+					// Defer instantiation of `raw_con` (e.g. `keyof T`) until active member/alias/heritage
+					// resolutions finish so we never bake a half-built `keyof`!
 					_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
-						file_id    = file_id,
-						span       = arg_span,
-						arg        = args[i],
-						constraint = inst_constraint,
+						file_id        = file_id,
+						span           = arg_span,
+						arg            = args[i],
+						constraint     = ct.TYPE_NONE,
+						raw_constraint = raw_con,
+						mapper         = mapper,
 					})
 				} else {
+					inst_constraint := instantiate_type(c, raw_con, mapper)
 					check_con := get_type_with_this_argument(c, inst_constraint, args[i])
 					if !is_type_assignable_to(c, args[i], check_con) {
 						emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], check_con, "type_arg_constraint")
@@ -483,10 +495,12 @@ _instantiate_type_alias_ref :: proc(
 		return get_declared_type_of_symbol(c, sym.id)
 	}
 	if decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
-		if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 {
+		base_type := get_declared_type_of_symbol(c, sym.id)
+		if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 &&
+			base_type != ct.TYPE_ANY && base_type != ct.TYPE_ERROR {
 			emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
 		}
-		return get_declared_type_of_symbol(c, sym.id)
+		return base_type
 	}
 
 	tp_stack: [8]ct.Type_Id = ---
@@ -1979,6 +1993,9 @@ _type_from_import_type :: proc(
 	if base_type == ct.TYPE_NONE || base_type == ct.TYPE_ERROR {
 		return ct.TYPE_ERROR
 	}
+	if base_type == ct.TYPE_ANY {
+		return ct.TYPE_ANY
+	}
 
 	base_obj := ct.store_object(&c.store, base_type)
 	base_tparams := ct.object_type_params(&c.store, base_obj)
@@ -2018,10 +2035,12 @@ _instantiate_type_alias_with_args :: proc(
 		return get_declared_type_of_symbol(c, sym.id)
 	}
 	if decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
-		if ta_node != nil && len(ta_node.params) > 0 {
+		base_type := get_declared_type_of_symbol(c, sym.id)
+		if ta_node != nil && len(ta_node.params) > 0 &&
+			base_type != ct.TYPE_ANY && base_type != ct.TYPE_ERROR {
 			emit_diag(c, file_id, span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
 		}
-		return get_declared_type_of_symbol(c, sym.id)
+		return base_type
 	}
 
 	tp_stack: [8]ct.Type_Id = ---
@@ -2921,6 +2940,13 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 					if tp_decl, ok := f.nodes[entry.node].(^ast.Ts_Type_Parameter_Declaration); ok && tp_decl != nil {
 						c.members_resolving_depth += 1
 						tparams := _resolve_type_param_list(c, entry.file_id, tp_decl)
+						if entry.type_id != ct.TYPE_NONE {
+							if oh := ct.store_header(&c.store, entry.type_id); oh != nil && oh.symbol != binder.SYMBOL_ID_NONE {
+								if osym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, oh.symbol)); osym != nil && binder.symbol_has_multiple_decls(osym) {
+									_resolve_merged_type_param_bounds(c, osym, tp_decl, tparams)
+								}
+							}
+						}
 						delete(tparams, c.heap_alloc)
 						c.members_resolving_depth -= 1
 					}

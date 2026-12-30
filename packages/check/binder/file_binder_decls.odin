@@ -358,7 +358,7 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 	_bind_type_param_decl(b, fn.type_parameters, fn.id, fn.id)
 	_bind_this_param(b, fn.this_param, fn.id)
 	allow_pp := b.in_constructor && fn.body != nil && !b.in_ambient
-	_bind_formal_params(b, fn.params, fn.id, fn.id, allow_pp, !b.in_ambient, fn.body != nil)
+	_bind_formal_params(b, fn.params, fn.id, fn.id, allow_pp, !b.in_ambient, fn.body != nil, fn.return_type)
 	_bind_type_annotation(b, fn.return_type, fn.id)
 
 	if fn.body != nil {
@@ -504,6 +504,263 @@ _bind_this_param :: proc(b: ^File_Binder, tp: ^ast.Ts_This_Parameter, parent_id:
 	_bind_type_annotation(b, tp.type_annotation, tp.id)
 }
 
+@(private = "file", require_results)
+_ts_type_has_type_query :: proc "contextless" (ty: ast.Ts_Type, depth: int = 0) -> bool {
+	if ty == nil {
+		return false
+	}
+	if depth >= 32 {
+		// Conservative fallback on deeply nested types: keep full param symbols.
+		return true
+	}
+	switch t in ty {
+	case ^ast.Invalid_Ts_Type,
+		^ast.Ts_Any_Keyword,
+		^ast.Ts_BigInt_Keyword,
+		^ast.Ts_Boolean_Keyword,
+		^ast.Ts_Intrinsic_Keyword,
+		^ast.Ts_Never_Keyword,
+		^ast.Ts_Null_Keyword,
+		^ast.Ts_Number_Keyword,
+		^ast.Ts_Object_Keyword,
+		^ast.Ts_String_Keyword,
+		^ast.Ts_Symbol_Keyword,
+		^ast.Ts_This_Type,
+		^ast.Ts_Undefined_Keyword,
+		^ast.Ts_Unknown_Keyword,
+		^ast.Ts_Void_Keyword,
+		^ast.Jsdoc_Unknown_Type,
+		^ast.Ts_Literal_Type:
+		return false
+	case ^ast.Ts_Type_Query:
+		return t != nil
+	case ^ast.Ts_Array_Type:
+		return t != nil && _ts_type_has_type_query(t.element_type, depth + 1)
+	case ^ast.Ts_Parenthesized_Type:
+		return t != nil && _ts_type_has_type_query(t.type_annotation, depth + 1)
+	case ^ast.Ts_Type_Operator:
+		return t != nil && _ts_type_has_type_query(t.type_annotation, depth + 1)
+	case ^ast.Ts_Type_Predicate:
+		return t != nil && _ts_type_has_type_query(t.type_annotation, depth + 1)
+	case ^ast.Jsdoc_Nullable_Type:
+		return t != nil && _ts_type_has_type_query(t.type_annotation, depth + 1)
+	case ^ast.Jsdoc_Non_Nullable_Type:
+		return t != nil && _ts_type_has_type_query(t.type_annotation, depth + 1)
+	case ^ast.Ts_Indexed_Access_Type:
+		return t != nil && (_ts_type_has_type_query(t.object_type, depth + 1) || _ts_type_has_type_query(t.index_type, depth + 1))
+	case ^ast.Ts_Conditional_Type:
+		return t != nil && (
+			_ts_type_has_type_query(t.check_type, depth + 1) ||
+			_ts_type_has_type_query(t.extends_type, depth + 1) ||
+			_ts_type_has_type_query(t.true_type, depth + 1) ||
+			_ts_type_has_type_query(t.false_type, depth + 1)
+		)
+	case ^ast.Ts_Infer_Type:
+		if t != nil && t.type_parameter != nil {
+			return _ts_type_has_type_query(t.type_parameter.constraint, depth + 1) ||
+				_ts_type_has_type_query(t.type_parameter.default_type, depth + 1)
+		}
+		return false
+	case ^ast.Ts_Mapped_Type:
+		if t == nil {
+			return false
+		}
+		if t.type_parameter != nil {
+			if _ts_type_has_type_query(t.type_parameter.constraint, depth + 1) ||
+				_ts_type_has_type_query(t.type_parameter.default_type, depth + 1) {
+				return true
+			}
+		}
+		return _ts_type_has_type_query(t.name_type, depth + 1) || _ts_type_has_type_query(t.type_annotation, depth + 1)
+	case ^ast.Ts_Union_Type:
+		if t != nil {
+			for sub in t.types {
+				if _ts_type_has_type_query(sub, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case ^ast.Ts_Intersection_Type:
+		if t != nil {
+			for sub in t.types {
+				if _ts_type_has_type_query(sub, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case ^ast.Ts_Template_Literal_Type:
+		if t != nil {
+			for sub in t.types {
+				if _ts_type_has_type_query(sub, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case ^ast.Ts_Tuple_Type:
+		if t != nil {
+			for elem in t.element_types {
+				if _ts_tuple_elem_has_type_query(elem, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case ^ast.Ts_Named_Tuple_Member:
+		return t != nil && _ts_tuple_elem_has_type_query(t.element_type, depth + 1)
+	case ^ast.Ts_Type_Reference:
+		if t != nil && t.type_arguments != nil {
+			for arg in t.type_arguments.params {
+				if _ts_type_has_type_query(arg, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case ^ast.Ts_Import_Type:
+		if t != nil && t.type_arguments != nil {
+			for arg in t.type_arguments.params {
+				if _ts_type_has_type_query(arg, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case ^ast.Ts_Function_Type:
+		if t == nil {
+			return false
+		}
+		if t.this_param != nil && _ts_type_has_type_query(t.this_param.type_annotation, depth + 1) {
+			return true
+		}
+		return _ts_type_params_has_type_query(t.type_parameters, depth + 1) ||
+			_formal_params_has_type_query(t.params, depth + 1) ||
+			_ts_type_has_type_query(t.return_type, depth + 1)
+	case ^ast.Ts_Constructor_Type:
+		if t == nil {
+			return false
+		}
+		return _ts_type_params_has_type_query(t.type_parameters, depth + 1) ||
+			_formal_params_has_type_query(t.params, depth + 1) ||
+			_ts_type_has_type_query(t.return_type, depth + 1)
+	case ^ast.Ts_Type_Literal:
+		if t != nil {
+			for m in t.members {
+				switch s in m {
+				case ^ast.Ts_Property_Signature:
+					if s != nil && _ts_type_has_type_query(s.type_annotation, depth + 1) {
+						return true
+					}
+				case ^ast.Ts_Method_Signature:
+					if s != nil {
+						if (s.this_param != nil && _ts_type_has_type_query(s.this_param.type_annotation, depth + 1)) ||
+							_ts_type_params_has_type_query(s.type_parameters, depth + 1) ||
+							_formal_params_has_type_query(s.params, depth + 1) ||
+							_ts_type_has_type_query(s.return_type, depth + 1) {
+							return true
+						}
+					}
+				case ^ast.Ts_Call_Signature_Declaration:
+					if s != nil {
+						if (s.this_param != nil && _ts_type_has_type_query(s.this_param.type_annotation, depth + 1)) ||
+							_ts_type_params_has_type_query(s.type_parameters, depth + 1) ||
+							_formal_params_has_type_query(s.params, depth + 1) ||
+							_ts_type_has_type_query(s.return_type, depth + 1) {
+							return true
+						}
+					}
+				case ^ast.Ts_Construct_Signature_Declaration:
+					if s != nil {
+						if _ts_type_params_has_type_query(s.type_parameters, depth + 1) ||
+							_formal_params_has_type_query(s.params, depth + 1) ||
+							_ts_type_has_type_query(s.return_type, depth + 1) {
+							return true
+						}
+					}
+				case ^ast.Ts_Index_Signature:
+					if s != nil {
+						if _ts_type_has_type_query(s.type_annotation, depth + 1) {
+							return true
+						}
+						for p in s.parameters {
+							if p != nil && _ts_type_has_type_query(p.type_annotation, depth + 1) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ts_tuple_elem_has_type_query :: proc "contextless" (elem: ast.Ts_Tuple_Elem, depth: int) -> bool {
+	if e, is_opt := elem.(^ast.Ts_Optional_Type); is_opt {
+		return e != nil && _ts_type_has_type_query(e.type_annotation, depth + 1)
+	}
+	if e, is_rest := elem.(^ast.Ts_Rest_Type); is_rest {
+		return e != nil && _ts_type_has_type_query(e.type_annotation, depth + 1)
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(elem); ok {
+		return _ts_type_has_type_query(ty, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ts_type_params_has_type_query :: proc "contextless" (tpd: ^ast.Ts_Type_Parameter_Declaration, depth: int) -> bool {
+	if tpd == nil {
+		return false
+	}
+	for &tp in tpd.params {
+		if _ts_type_has_type_query(tp.constraint, depth + 1) || _ts_type_has_type_query(tp.default_type, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_formal_params_has_type_query :: proc "contextless" (params: ^ast.Formal_Parameters, depth: int) -> bool {
+	if params == nil {
+		return false
+	}
+	for &p in params.items {
+		if _ts_type_has_type_query(p.type_annotation, depth + 1) {
+			return true
+		}
+	}
+	if params.rest != nil && _ts_type_has_type_query(params.rest.type_annotation, depth + 1) {
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_dts_sig_needs_param_syms :: proc "contextless" (
+	b: ^File_Binder,
+	params: ^ast.Formal_Parameters,
+	return_type: ast.Ts_Type,
+) -> bool {
+	if params == nil {
+		return false
+	}
+	for &p in params.items {
+		if p.initializer != nil {
+			return true
+		}
+	}
+	if b.program != nil && .Ts_Type_Query not_in b.program.present_kinds {
+		return false
+	}
+	return _formal_params_has_type_query(params, 0) || _ts_type_has_type_query(return_type, 0)
+}
+
 @(private = "file")
 _bind_formal_params :: proc(
 	b: ^File_Binder,
@@ -513,11 +770,16 @@ _bind_formal_params :: proc(
 	allow_param_props: bool,
 	check_strict_params: bool = false,
 	allow_initializers: bool = true,
+	return_type: ast.Ts_Type = nil,
 ) {
 	if params == nil {
 		return
 	}
 	_record_node(b, params.id, params, parent_id)
+	// Perf Opt 2a: In ambient `.d.ts` bodyless signatures without `typeof param` or initializers,
+	// skip allocating per-signature `Symbol_Table` containers and `Check_Symbol` entries for formal
+	// parameters while still recording AST nodes and binding all type annotations cleanly.
+	skip_param_syms := b.is_declaration_file && !allow_param_props && !allow_initializers && !_dts_sig_needs_param_syms(b, params, return_type)
 	for &p in params.items {
 		_record_node(b, p.id, &p, params.id)
 		for dec in p.decorators {
@@ -536,28 +798,30 @@ _bind_formal_params :: proc(
 		}
 		if bi, is_ident := p.pattern.(^ast.Binding_Ident); is_ident && bi != nil {
 			_record_node(b, bi.id, bi, p.id)
-			if check_strict_params {
-				_check_strict_binding_name(b, bi.name, bi.span)
-			}
-			atom := _intern_copy(b, bi.name)
-			tbl := _ensure_locals(b, scope_container)
-			sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, param_flags, SYMBOL_EXCLUDES_PARAMETER, p.id)
-			_set_node_symbol(b, p.id, sym_id)
-			_set_node_symbol(b, bi.id, sym_id)
+			if !skip_param_syms {
+				if check_strict_params {
+					_check_strict_binding_name(b, bi.name, bi.span)
+				}
+				atom := _intern_copy(b, bi.name)
+				tbl := _ensure_locals(b, scope_container)
+				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, param_flags, SYMBOL_EXCLUDES_PARAMETER, p.id)
+				_set_node_symbol(b, p.id, sym_id)
+				_set_node_symbol(b, bi.id, sym_id)
 
-			// Constructor parameter property: `constructor(public x: number)`
-			is_param_prop := allow_param_props && has_param_prop_mod
-			if is_param_prop && b.class_sym != SYMBOL_ID_NONE {
-				prop_flags := Check_Symbol_Flags{.Property}
-				prop_flags |= _accessibility_to_flag(p.accessibility)
-				if .Readonly in p.flags {
-					prop_flags += {.Readonly}
+				// Constructor parameter property: `constructor(public x: number)`
+				is_param_prop := allow_param_props && has_param_prop_mod
+				if is_param_prop && b.class_sym != SYMBOL_ID_NONE {
+					prop_flags := Check_Symbol_Flags{.Property}
+					prop_flags |= _accessibility_to_flag(p.accessibility)
+					if .Readonly in p.flags {
+						prop_flags += {.Readonly}
+					}
+					if .Optional in p.flags {
+						prop_flags += {.Optional}
+					}
+					mem_tbl := _ensure_members(b, b.class_sym)
+					_ = _declare_in_table(b, mem_tbl, b.class_sym, atom, prop_flags, SYMBOL_EXCLUDES_PROPERTY, p.id, true, false, .Class_Body)
 				}
-				if .Optional in p.flags {
-					prop_flags += {.Optional}
-				}
-				mem_tbl := _ensure_members(b, b.class_sym)
-				_ = _declare_in_table(b, mem_tbl, b.class_sym, atom, prop_flags, SYMBOL_EXCLUDES_PROPERTY, p.id, true, false, .Class_Body)
 			}
 		} else {
 			if has_param_prop_mod && allow_param_props && !b.is_declaration_file {
@@ -584,17 +848,35 @@ _bind_formal_params :: proc(
 		}
 		if r.rest != nil {
 			_record_node(b, r.rest.id, r.rest, r.id)
-			_bind_binding_pattern(
-				b,
-				r.rest.argument,
-				r.rest.id,
-				scope_container,
-				{.Function_Scoped_Variable},
-				SYMBOL_EXCLUDES_PARAMETER,
-				false,
-				true,
-				check_strict_params,
-			)
+			if skip_param_syms {
+				if bi, is_ident := r.rest.argument.(^ast.Binding_Ident); is_ident && bi != nil {
+					_record_node(b, bi.id, bi, r.rest.id)
+				} else {
+					_bind_binding_pattern(
+						b,
+						r.rest.argument,
+						r.rest.id,
+						scope_container,
+						{.Function_Scoped_Variable},
+						SYMBOL_EXCLUDES_PARAMETER,
+						false,
+						true,
+						check_strict_params,
+					)
+				}
+			} else {
+				_bind_binding_pattern(
+					b,
+					r.rest.argument,
+					r.rest.id,
+					scope_container,
+					{.Function_Scoped_Variable},
+					SYMBOL_EXCLUDES_PARAMETER,
+					false,
+					true,
+					check_strict_params,
+				)
+			}
 		}
 		_bind_type_annotation(b, r.type_annotation, r.id)
 	}
@@ -2387,7 +2669,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		}
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false, s.return_type)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -2399,7 +2681,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false, s.return_type)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -2410,7 +2692,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		save_scope := _push_scope(b, s.id)
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false, s.return_type)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -2486,23 +2768,25 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 		}
 	case ^ast.Ts_Conditional_Type:
 		if t != nil {
-			save_scope := _push_scope(b, t.id)
+			// TS spec: `infer` type parameters declared inside `extends_type` are in scope
+			// ONLY within `extends_type` and `true_type` — NEVER in `check_type` or `false_type`.
 			_record_node(b, t.id, t, parent_id)
 			_bind_ts_type(b, t.check_type, t.id)
+			save_scope := _push_scope(b, t.id)
 			save_cond := b.conditional_node
 			b.conditional_node = t.id
 			_bind_ts_type(b, t.extends_type, t.id)
 			b.conditional_node = save_cond
 			_bind_ts_type(b, t.true_type, t.id)
-			_bind_ts_type(b, t.false_type, t.id)
 			b.current_scope = save_scope
+			_bind_ts_type(b, t.false_type, t.id)
 		}
 	case ^ast.Ts_Constructor_Type:
 		if t != nil {
 			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
-			_bind_formal_params(b, t.params, t.id, t.id, false, !b.in_ambient, false)
+			_bind_formal_params(b, t.params, t.id, t.id, false, !b.in_ambient, false, t.return_type)
 			_bind_type_annotation(b, t.return_type, t.id)
 			b.current_scope = save_scope
 		}
@@ -2512,7 +2796,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
 			_bind_this_param(b, t.this_param, t.id)
-			_bind_formal_params(b, t.params, t.id, t.id, false, !b.in_ambient, false)
+			_bind_formal_params(b, t.params, t.id, t.id, false, !b.in_ambient, false, t.return_type)
 			_bind_type_annotation(b, t.return_type, t.id)
 			b.current_scope = save_scope
 		}

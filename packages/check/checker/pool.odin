@@ -164,6 +164,25 @@ partition_cursor_steal_back :: proc "contextless" (
 // Gate-Safe Worker Scaling
 // =============================================================================
 
+// Compute auto-scaled worker count for `check_program_parallel`, avoiding multi-worker
+// thread/arena cold thrash on tiny and small repos while keeping 4..8 workers for larger repos.
+@(require_results)
+pool_auto_worker_count :: proc "contextless" (
+	cores: int,
+	file_count: int,
+	total_weight: f64 = 0.0,
+	generic_heavy_files: int = 0,
+) -> int {
+	if file_count <= 12 || total_weight < 15_000.0 {
+		return 1
+	}
+	c := cores if cores > 0 else DEFAULT_CHECK_FALLBACK_WORKERS
+	if file_count <= 32 || total_weight < 60_000.0 {
+		return clamp(min(c, 2), 1, MAX_CHECK_WORKERS)
+	}
+	return default_worker_count(cores, file_count, total_weight, generic_heavy_files)
+}
+
 // Compute auto-scaled worker count from host cores, checkable file count,
 // total structural AST weight, and count of files containing type-level algebra.
 @(require_results)
@@ -1064,7 +1083,7 @@ _resolve_check_worker_count :: proc(prog: ^program.Program, check_files: []binde
 			generic_heavy += 1
 		}
 	}
-	return default_worker_count(cores, file_count, total_weight, generic_heavy)
+	return pool_auto_worker_count(cores, file_count, total_weight, generic_heavy)
 }
 
 // Compute thief weight cap: `min(2x global_mean, 3x lower_median)`.

@@ -1223,12 +1223,23 @@ _reference_resolve_name_parents :: proc(
 	f := get_file(pb, file_id)
 	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.parents) {
 		cur := node_id
+		prev_child := syntax.NODE_ID_NONE
 		for cur != syntax.NODE_ID_NONE && int(cur) < len(f.parents) {
-			if locals_id := f.node_locals[cur]; locals_id != SYMBOL_TABLE_ID_NONE {
-				if sym_id, ok := symbol_table_pool_get(&pb.tables, locals_id, name); ok {
-					canon := get_canonical_symbol(pb, sym_id)
-					if sym := get_symbol(pb, canon); sym != nil && _ref_matches_meaning(sym, meaning) {
-						return canon
+			allow_locals := true
+			if cond_node, is_cond := f.nodes[cur].(^ast.Ts_Conditional_Type); is_cond && cond_node != nil {
+				// TS spec: `infer` locals on a conditional type are in scope ONLY in `extends_type` and `true_type`.
+				allow_locals = prev_child != syntax.NODE_ID_NONE && int(prev_child) < len(f.nodes) && (
+					f.nodes[prev_child] == ast.ts_type_to_node(cond_node.extends_type) ||
+					f.nodes[prev_child] == ast.ts_type_to_node(cond_node.true_type)
+				)
+			}
+			if allow_locals {
+				if locals_id := f.node_locals[cur]; locals_id != SYMBOL_TABLE_ID_NONE {
+					if sym_id, ok := symbol_table_pool_get(&pb.tables, locals_id, name); ok {
+						canon := get_canonical_symbol(pb, sym_id)
+						if sym := get_symbol(pb, canon); sym != nil && _ref_matches_meaning(sym, meaning) {
+							return canon
+						}
 					}
 				}
 			}
@@ -1266,6 +1277,7 @@ _reference_resolve_name_parents :: proc(
 					next_parent = f.parents[next_parent]
 				}
 			}
+			prev_child = cur
 			cur = next_parent
 		}
 	}
@@ -2509,4 +2521,145 @@ test_declare_module_augmentation_reexport_and_star_chains :: proc(t: ^testing.T)
 	added_atom, _ := str.interner_lookup(&pb.interner, "AddedOnCycle")
 	added_id, added_amb := resolve_module_export(&pb, f_cyc_a.id, added_atom)
 	testing.expect(t, !added_amb && added_id != SYMBOL_ID_NONE)
+}
+
+@(test)
+test_conditional_infer_scope_no_check_or_false_leak :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	pb: Program_Binder
+	testing.expect_value(t, program_binder_init(&pb), nil)
+	defer program_binder_destroy(&pb)
+
+	f := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "cond_infer_scope.ts", `
+		type MyParams<T> = T extends (...args: infer P) => any ? P : never;
+		type DataLast<F> = MyParams<F> extends [infer Data, ...infer MyParams] ? [Data, MyParams] : never;
+		interface TCodec<A, B> { a: A; b: B; }
+		type StaticType<Type> = Type extends TCodec<infer Type, infer D> ? [Type, D] : Type;
+	`, source.descriptor_ts(.Module))
+	testing.expect_value(t, program_binder_link(&pb), nil)
+
+	bf := get_file(&pb, f.id)
+	testing.expect(t, bf != nil)
+
+	// Locate `DataLast`'s outer `MyParams` alias symbol and verify `check_type` resolves to it
+	// while `true_type` resolves to `infer MyParams` (a Type_Parameter).
+	my_params_atom, has_mp := str.interner_lookup(&pb.interner, "MyParams")
+	testing.expect(t, has_mp)
+	type_atom, has_ty := str.interner_lookup(&pb.interner, "Type")
+	testing.expect(t, has_ty)
+
+	checked_data_last := false
+	checked_static_type := false
+	for stmt in bf.program.body {
+		ta, is_ta := stmt.(^ast.Ts_Type_Alias_Declaration)
+		if !is_ta || ta == nil || ta.name == nil {
+			continue
+		}
+		cond, is_cond := ta.type_annotation.(^ast.Ts_Conditional_Type)
+		if !is_cond || cond == nil {
+			continue
+		}
+		if ta.name.name == "DataLast" {
+			check_ref, ok_c := cond.check_type.(^ast.Ts_Type_Reference)
+			testing.expect(t, ok_c && check_ref != nil)
+			check_sym := resolve_name(&pb, f.id, check_ref.id, my_params_atom, SYMBOL_TYPE_MASK)
+			testing.expect(t, check_sym != SYMBOL_ID_NONE)
+			testing.expect(t, .Type_Alias in get_symbol(&pb, check_sym).flags, "check_type MyParams must resolve to outer Type_Alias, not infer param")
+
+			true_tup, ok_t := cond.true_type.(^ast.Ts_Tuple_Type)
+			testing.expect(t, ok_t && true_tup != nil && len(true_tup.element_types) == 2)
+			true_ref_ty, ok_tr := ast.ts_tuple_elem_as_type(true_tup.element_types[1])
+			testing.expect(t, ok_tr)
+			true_ref, ok_tr2 := true_ref_ty.(^ast.Ts_Type_Reference)
+			testing.expect(t, ok_tr2 && true_ref != nil)
+			true_sym := resolve_name(&pb, f.id, true_ref.id, my_params_atom, SYMBOL_TYPE_MASK)
+			testing.expect(t, true_sym != SYMBOL_ID_NONE)
+			testing.expect(t, .Type_Parameter in get_symbol(&pb, true_sym).flags, "true_type MyParams must resolve to infer Type_Parameter")
+			testing.expect(t, true_sym != check_sym)
+			checked_data_last = true
+		} else if ta.name.name == "StaticType" {
+			outer_tp_sym := bf.node_symbol[ta.type_parameters.params[0].id]
+			testing.expect(t, outer_tp_sym != SYMBOL_ID_NONE)
+
+			check_ref, ok_c := cond.check_type.(^ast.Ts_Type_Reference)
+			testing.expect(t, ok_c && check_ref != nil)
+			check_sym := resolve_name(&pb, f.id, check_ref.id, type_atom, SYMBOL_TYPE_MASK)
+			testing.expect_value(t, check_sym, outer_tp_sym)
+
+			true_tup, ok_t := cond.true_type.(^ast.Ts_Tuple_Type)
+			testing.expect(t, ok_t && true_tup != nil && len(true_tup.element_types) == 2)
+			true_ref_ty, ok_tr := ast.ts_tuple_elem_as_type(true_tup.element_types[0])
+			testing.expect(t, ok_tr)
+			true_ref, ok_tr2 := true_ref_ty.(^ast.Ts_Type_Reference)
+			testing.expect(t, ok_tr2 && true_ref != nil)
+			true_sym := resolve_name(&pb, f.id, true_ref.id, type_atom, SYMBOL_TYPE_MASK)
+			testing.expect(t, true_sym != SYMBOL_ID_NONE && true_sym != outer_tp_sym, "true_type Type must resolve to infer Type")
+
+			false_ref, ok_f := cond.false_type.(^ast.Ts_Type_Reference)
+			testing.expect(t, ok_f && false_ref != nil)
+			false_sym := resolve_name(&pb, f.id, false_ref.id, type_atom, SYMBOL_TYPE_MASK)
+			testing.expect_value(t, false_sym, outer_tp_sym)
+			checked_static_type = true
+		}
+	}
+	testing.expect(t, checked_data_last)
+	testing.expect(t, checked_static_type)
+}
+
+@(test)
+test_dts_bodyless_sig_skips_param_locals_unless_type_query :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	pb: Program_Binder
+	testing.expect_value(t, program_binder_init(&pb), nil)
+	defer program_binder_destroy(&pb)
+
+	f_plain := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "plain.d.ts", `
+		declare function plainFn(alpha: number, beta: string, ...rest: boolean[]): void;
+		interface PlainIface {
+			method(gamma: number): string;
+		}
+	`, source.descriptor_dts(.Script))
+
+	f_query := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "query.d.ts", `
+		declare function queryFn(alpha: number, copy: typeof alpha): typeof alpha;
+		declare function siblingFn(delta: number): string;
+	`, source.descriptor_dts(.Script))
+
+	testing.expect_value(t, program_binder_link(&pb), nil)
+
+	// 1. Plain `.d.ts` without `typeof`: zero locals Symbol_Table allocated on `plainFn` and `method`,
+	//    while AST nodes for parameters & type annotations are still recorded.
+	bf_plain := get_file(&pb, f_plain.id)
+	fn_plain := bf_plain.program.body[0].(^ast.Function_Node)
+	testing.expect_value(t, bf_plain.node_locals[fn_plain.id], SYMBOL_TABLE_ID_NONE)
+	testing.expect_value(t, bf_plain.node_symbol[fn_plain.params.items[0].id], SYMBOL_ID_NONE)
+	testing.expect(t, bf_plain.nodes[fn_plain.params.items[0].id] != nil)
+	testing.expect(t, bf_plain.nodes[fn_plain.params.rest.id] != nil)
+
+	iface_plain := bf_plain.program.body[1].(^ast.Ts_Interface_Declaration)
+	ms_plain := iface_plain.body.body[0].(^ast.Ts_Method_Signature)
+	testing.expect_value(t, bf_plain.node_locals[ms_plain.id], SYMBOL_TABLE_ID_NONE)
+	testing.expect_value(t, bf_plain.node_symbol[ms_plain.params.items[0].id], SYMBOL_ID_NONE)
+
+	// 2. `.d.ts` WITH `typeof`: `queryFn` keeps its param symbols so `typeof alpha` resolves cleanly,
+	//    while `siblingFn` in the same file (no `typeof` in its signature) still skips param locals!
+	bf_query := get_file(&pb, f_query.id)
+	fn_query := bf_query.program.body[0].(^ast.Function_Node)
+	fn_sibling := bf_query.program.body[1].(^ast.Function_Node)
+	testing.expect(t, bf_query.node_locals[fn_query.id] != SYMBOL_TABLE_ID_NONE, "signature with typeof param must keep param locals")
+	testing.expect(t, bf_query.node_symbol[fn_query.params.items[0].id] != SYMBOL_ID_NONE)
+	testing.expect_value(t, bf_query.node_locals[fn_sibling.id], SYMBOL_TABLE_ID_NONE)
+
+	alpha_atom, has_alpha := str.interner_lookup(&pb.interner, "alpha")
+	testing.expect(t, has_alpha)
+	ret_tq, ok_tq := fn_query.return_type.(^ast.Ts_Type_Query)
+	testing.expect(t, ok_tq && ret_tq != nil)
+	resolved := resolve_name(&pb, f_query.id, ret_tq.id, alpha_atom, SYMBOL_VALUE_MASK)
+	testing.expect_value(t, resolved, bf_query.node_symbol[fn_query.params.items[0].id])
 }

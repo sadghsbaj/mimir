@@ -47,6 +47,14 @@ is_deeply_nested_type :: proc(
 		}
 		return false
 	}
+	// Fast-skip scanning `stack` when `target` has no `alias_symbol` and is not a recursive
+	// `.Reference` / `.Instantiated` / `.Mapped` / `.Conditional` (eliminates stack scans on plain objects/unions/tuples).
+	if th.alias_symbol == binder.SYMBOL_ID_NONE &&
+		th.kind != .Mapped &&
+		th.kind != .Conditional &&
+		!(th.kind == .Object && ((.Reference in th.object_flags) || (.Instantiated in th.object_flags))) {
+		return false
+	}
 	id_key, has_id := _recursion_identity_key(c, target)
 	if !has_id {
 		return false
@@ -1670,6 +1678,9 @@ _recursion_identity_key :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> (u
 			}
 			return (u64(1) << 56) | u64(obj.target), true
 		}
+		if h.alias_symbol != binder.SYMBOL_ID_NONE {
+			return (u64(2) << 56) | u64(h.alias_symbol), true
+		}
 		if h.symbol != binder.SYMBOL_ID_NONE {
 			return (u64(1) << 56) | u64(h.symbol), true
 		}
@@ -1677,13 +1688,22 @@ _recursion_identity_key :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> (u
 			return (u64(3) << 56) | (u64(obj.decl.file) << 32) | u64(obj.decl.node), true
 		}
 	case .Mapped:
+		if h.alias_symbol != binder.SYMBOL_ID_NONE {
+			return (u64(2) << 56) | u64(h.alias_symbol), true
+		}
 		if md := ct.store_mapped(&c.store, t); md != nil && md.decl != binder.NODE_REF_NONE && md.decl.node != 0 {
 			return (u64(4) << 56) | (u64(md.decl.file) << 32) | u64(md.decl.node), true
 		}
 	case .Conditional:
+		if h.alias_symbol != binder.SYMBOL_ID_NONE {
+			return (u64(2) << 56) | u64(h.alias_symbol), true
+		}
 		if cd := ct.store_conditional(&c.store, t); cd != nil && cd.decl != binder.NODE_REF_NONE && cd.decl.node != 0 {
 			return (u64(5) << 56) | (u64(cd.decl.file) << 32) | u64(cd.decl.node), true
 		}
+	}
+	if h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return (u64(2) << 56) | u64(h.alias_symbol), true
 	}
 	return 0, false
 }

@@ -14,6 +14,39 @@ import ct "mimir_check:types"
 // Signature Relation (Contravariant params / Method Bivariance / Void Return)
 // =============================================================================
 
+// Return true iff `tsig` is a TypeScript "top signature": non-generic, no `this` param,
+// no type predicate, single unbounded `any` rest parameter (`...args: any[]` / `...args: any`),
+// and return type `any` or `unknown`. Every non-abstract signature (or matching abstract ctor)
+// is assignable/subtype/comparable to a top signature!
+@(private = "file", require_results)
+_is_top_signature :: proc(c: ^Checker, tsig: ^ct.Signature) -> bool {
+	if tsig == nil {
+		return false
+	}
+	if len(tsig.type_params) != 0 || tsig.this_param != ct.TYPE_NONE || tsig.predicate.kind != .None {
+		return false
+	}
+	if !tsig.has_rest || len(tsig.params) != 1 {
+		return false
+	}
+	if tsig.return_type != ct.TYPE_ANY && tsig.return_type != ct.TYPE_UNKNOWN {
+		return false
+	}
+	rest_t := tsig.params[0].type_id
+	if rest_t == ct.TYPE_ANY {
+		return true
+	}
+	if elem, _, is_arr := get_array_element_type(c, rest_t); is_arr {
+		return elem == ct.TYPE_ANY
+	}
+	if ct.store_kind(&c.store, rest_t) == .Tuple {
+		if tup := ct.store_tuple(&c.store, rest_t); tup != nil && len(tup.elem_types) == 1 && (.Rest in tup.elem_flags[0]) {
+			return _rest_param_elem_type(c, rest_t) == ct.TYPE_ANY
+		}
+	}
+	return false
+}
+
 @(private = "package", require_results)
 _relate_signatures :: proc(
 	c: ^Checker,
@@ -32,6 +65,10 @@ _relate_signatures :: proc(
 		// Fast-reject incompatible abstract/arity BEFORE erasing any type parameters!
 		if ssig0.is_abstract && !tsig0.is_abstract && kind != .Comparable {
 			return .False
+		}
+		if _is_top_signature(c, tsig0) &&
+			!(kind == .Strict_Subtype && tsig0.return_type == ct.TYPE_UNKNOWN && ssig0.return_type == ct.TYPE_ANY) {
+			return .True
 		}
 		if !tsig0.has_rest && _raw_sig_exceeds_fixed_arity(&c.store, src_sig_id, len(tsig0.params)) {
 			return .False
@@ -114,6 +151,15 @@ _relate_signatures :: proc(
 	// Copy signature headers by value because recursive relation calls may grow `c.store.signatures`.
 	s := ssig^
 	t := tsig^
+
+	if kind != .Identity && _is_top_signature(c, &t) {
+		if s.is_abstract && !t.is_abstract && kind != .Comparable {
+			return .False
+		}
+		if !(kind == .Strict_Subtype && t.return_type == ct.TYPE_UNKNOWN && s.return_type == ct.TYPE_ANY) {
+			return .True
+		}
+	}
 
 	// Alpha-rename matching generic signature type parameters (`<K1>(x: K1)` vs `<K2>(x: K2)`)
 	// when constraints are compatible, or instantiate generic source signature against target
@@ -2149,6 +2195,25 @@ _make_homomorphic_mapped_array_base :: proc(
 //   `{ [P in allKeys<T>]?: string[] }` <: `{ [k: string]: string[] | undefined; [k: number]: ...; [k: symbol]: ... }`
 //   `{ [k in keyof S & string]: k }`   <: `Readonly<Record<string, string | number>>`
 @(private = "file", require_results)
+_mapped_key_bound :: proc(c: ^Checker, t_in: ct.Type_Id) -> ct.Type_Id {
+	t := t_in
+	if ct.store_kind(&c.store, t) == .Conditional {
+		t = eval_conditional_type(c, t)
+	}
+	if t == ct.TYPE_NONE || t == ct.TYPE_ERROR {
+		return t
+	}
+	if !could_contain_type_variables(c, t) {
+		return t
+	}
+	bc := get_base_constraint_type(c, t)
+	if bc != ct.TYPE_NONE && bc != ct.TYPE_ERROR && bc != ct.TYPE_UNKNOWN {
+		return bc
+	}
+	return t
+}
+
+@(private = "package", require_results)
 _relate_deferred_mapped_to_object_index :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
@@ -2181,20 +2246,38 @@ _relate_deferred_mapped_to_object_index :: proc(
 		}
 	}
 
-	// Exact `tsgo` template value (`relater.go:4622`): instantiate template with `s_md.mapper`
-	// keeping `s_md.type_param` intact (preserving its constraint `s_con_inst`, e.g. `Pick<Shape, ...>`
-	// where `Shape[P]` has base constraint `$ZodType` even when `Shape` only has a string indexer!).
-	s_val_raw := instantiate_type(c, s_md.template_type, s_md.mapper)
-	if s_md.optional_mod == .Add && c.opts.strict_null_checks {
-		s_val_raw, _ = ct.make_union2(&c.store, s_val_raw, ct.TYPE_UNDEFINED)
-	}
-
-	// Compute source's constraint base and template value type with `P := base_constraint(C)`
-	// (with lazy fallback to `P := C` for conditional constraints like `Extract<keyof T, K>`).
+	// Compute source's instantiated constraint `C` and its base constraint `base(C)`.
 	s_con_inst := instantiate_type(c, s_md.constraint_type, s_md.mapper)
 	s_con_base := get_base_constraint_type(c, s_con_inst)
 	if s_con_base == ct.TYPE_NONE || s_con_base == ct.TYPE_ERROR || s_con_base == ct.TYPE_UNKNOWN {
 		s_con_base = s_con_inst
+	}
+
+	// Preserve `s_md.type_param` with its instantiated constraint (`Substitution(K, s_con_inst)`)
+	// so conditional templates like `ProvidedSourceMap`:
+	//   `{ [K in keyof TDeclared]: K extends keyof TProvided ? TProvided[K] : TDeclared[K] }`
+	// narrow `K` to `Substitution(K, keyof TDeclared & keyof TProvided)` in the true branch while
+	// keeping `keyof TDeclared` in the false branch!
+	raw_mapper := s_md.mapper
+	if s_md.type_param != ct.TYPE_NONE && s_con_inst != ct.TYPE_NONE &&
+		s_con_inst != ct.TYPE_ERROR && s_con_inst != ct.TYPE_UNKNOWN &&
+		s_con_inst != get_type_param_constraint(c, s_md.type_param) {
+		if sub_k, sk_err := ct.make_substitution_type(&c.store, s_md.type_param, s_con_inst, false); sk_err == nil && sub_k != ct.TYPE_NONE {
+			if pm_raw, pm_err := ct.make_simple_mapper(&c.store, s_md.type_param, sub_k); pm_err == nil && pm_raw != ct.MAPPER_ID_NONE {
+				raw_mapper, _ = ct.merge_mappers(&c.store, pm_raw, raw_mapper)
+			}
+		}
+	}
+	s_val_raw := instantiate_type(c, s_md.template_type, raw_mapper)
+	if s_md.optional_mod == .Add && c.opts.strict_null_checks {
+		s_val_raw, _ = ct.make_union2(&c.store, s_val_raw, ct.TYPE_UNDEFINED)
+	}
+	s_val_raw_orig := s_val_raw
+	if raw_mapper != s_md.mapper {
+		s_val_raw_orig = instantiate_type(c, s_md.template_type, s_md.mapper)
+		if s_md.optional_mod == .Add && c.opts.strict_null_checks {
+			s_val_raw_orig, _ = ct.make_union2(&c.store, s_val_raw_orig, ct.TYPE_UNDEFINED)
+		}
 	}
 
 	val_mapper := s_md.mapper
@@ -2209,15 +2292,89 @@ _relate_deferred_mapped_to_object_index :: proc(
 	}
 	s_val_inst := ct.TYPE_NONE
 	s_val_inst_computed := false
+	s_val_narrowed := ct.TYPE_NONE
 
+	// Support key-remapped `as` clauses (`s_md.name_type != TYPE_NONE`), including conditional
+	// key filters such as `K extends Filter ? OutKey : never` or `T[K] extends V ? K : never`!
 	s_key_base := s_con_base
+	s_key_alt := ct.TYPE_NONE
 	if s_md.name_type != ct.TYPE_NONE {
 		s_name := instantiate_type(c, s_md.name_type, val_mapper)
-		s_name_base := get_base_constraint_type(c, s_name)
-		if s_name_base == ct.TYPE_NONE || s_name_base == ct.TYPE_ERROR || s_name_base == ct.TYPE_UNKNOWN {
-			s_name_base = s_name
+		s_key_base = _mapped_key_bound(c, s_name)
+
+		s_name_raw := instantiate_type(c, s_md.name_type, raw_mapper)
+		if ct.store_kind(&c.store, s_name_raw) == .Conditional {
+			if ncd := ct.store_conditional(&c.store, s_name_raw); ncd != nil {
+				n_check := instantiate_type(c, ncd.check_type, ncd.mapper)
+				n_ext := instantiate_type(c, ncd.extends_type, ncd.mapper)
+				n_true := get_conditional_true_type(c, s_name_raw)
+				n_false := get_conditional_false_type(c, s_name_raw)
+				if n_false == ct.TYPE_NEVER {
+					if n_true != ct.TYPE_NONE && n_true != ct.TYPE_ERROR {
+						s_key_alt = _mapped_key_bound(c, n_true)
+					}
+					// Subcase 1: `K extends Filter ? OutKey : never` -> narrow `K` to `Substitution(K, C & Filter)`.
+					check_is_k := s_md.type_param != ct.TYPE_NONE && (n_check == s_md.type_param ||
+						(ct.store_kind(&c.store, n_check) == .Substitution &&
+							ct.store_substitution(&c.store, n_check) != nil &&
+							ct.store_substitution(&c.store, n_check).base_type == s_md.type_param))
+					if check_is_k && n_ext != ct.TYPE_NONE && n_ext != ct.TYPE_ERROR && n_ext != ct.TYPE_UNKNOWN {
+						// Compute concrete output key bound by substituting `K -> n_ext` into `s_md.name_type`
+						// and evaluating the conditional (`K extends string ? `col_${K}` : never` -> `` `col_${string}` ``!).
+						if ext_m, em_err := ct.make_simple_mapper(&c.store, s_md.type_param, n_ext); em_err == nil && ext_m != ct.MAPPER_ID_NONE {
+							ext_full, _ := ct.merge_mappers(&c.store, ext_m, s_md.mapper)
+							ext_name := instantiate_type(c, s_md.name_type, ext_full)
+							if ext_name != ct.TYPE_NONE && ext_name != ct.TYPE_ERROR {
+								s_key_alt = _mapped_key_bound(c, ext_name)
+							}
+						}
+						narrowed_k_con := n_ext
+						if s_con_inst != ct.TYPE_NONE && s_con_inst != ct.TYPE_ERROR && s_con_inst != ct.TYPE_UNKNOWN {
+							narrowed_k_con, _ = ct.make_intersection2(&c.store, s_con_inst, n_ext)
+						}
+						if sub_nk, nk_err := ct.make_substitution_type(&c.store, s_md.type_param, narrowed_k_con, false); nk_err == nil && sub_nk != ct.TYPE_NONE {
+							if nk_m, nm_err := ct.make_simple_mapper(&c.store, s_md.type_param, sub_nk); nm_err == nil && nk_m != ct.MAPPER_ID_NONE {
+								nk_full, _ := ct.merge_mappers(&c.store, nk_m, s_md.mapper)
+								s_val_narrowed = instantiate_type(c, s_md.template_type, nk_full)
+								if s_md.optional_mod == .Add && c.opts.strict_null_checks {
+									s_val_narrowed, _ = ct.make_union2(&c.store, s_val_narrowed, ct.TYPE_UNDEFINED)
+								}
+							}
+						}
+					} else if n_ext != ct.TYPE_NONE && n_ext != ct.TYPE_ERROR && n_ext != ct.TYPE_UNKNOWN {
+						// Subcase 2: `T[K] extends V ? K : never` with template `T[K]` -> value is narrowed to `T[K] & V`!
+						base_tmpl := instantiate_type(c, s_md.template_type, raw_mapper)
+						if n_check == base_tmpl || is_type_identical_to(c, n_check, base_tmpl) {
+							if sub_v, sv_err := ct.make_substitution_type(&c.store, base_tmpl, n_ext, false); sv_err == nil && sub_v != ct.TYPE_NONE {
+								s_val_narrowed = sub_v
+								if s_md.optional_mod == .Add && c.opts.strict_null_checks {
+									s_val_narrowed, _ = ct.make_union2(&c.store, s_val_narrowed, ct.TYPE_UNDEFINED)
+								}
+							}
+						}
+					}
+				} else if n_true == ct.TYPE_NEVER && n_false != ct.TYPE_NONE && n_false != ct.TYPE_ERROR {
+					s_key_alt = _mapped_key_bound(c, n_false)
+				}
+			}
+		} else if s_name_raw != ct.TYPE_NONE && s_name_raw != s_name {
+			s_key_alt = _mapped_key_bound(c, s_name_raw)
 		}
-		s_key_base = s_name_base
+		// Sound upper bound for key remapping over generic `keyof T`: every key in `keyof T` is a
+		// subtype of `string | number | symbol`, so substituting `P -> string | number | symbol` into
+		// `s_md.name_type` (e.g. `K extends string ? `col_${K}` : never` -> `` `col_${string}` ``,
+		// or `` `col_${K & string}` `` -> `` `col_${string}` ``) yields a concrete output key upper bound!
+		if s_md.type_param != ct.TYPE_NONE && ct.store_kind(&c.store, s_con_base) == .Index {
+			if pkey_u, pk_err := ct.make_union(&c.store, []ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}); pk_err == nil {
+				if pkm, pkm_err := ct.make_simple_mapper(&c.store, s_md.type_param, pkey_u); pkm_err == nil && pkm != ct.MAPPER_ID_NONE {
+					pk_full, _ := ct.merge_mappers(&c.store, pkm, s_md.mapper)
+					pk_name := instantiate_type(c, s_md.name_type, pk_full)
+					if pk_name != ct.TYPE_NONE && pk_name != ct.TYPE_ERROR {
+						s_key_alt = _mapped_key_bound(c, pk_name)
+					}
+				}
+			}
+		}
 	}
 
 	t_ref_mapper := ct.MAPPER_ID_NONE
@@ -2252,17 +2409,29 @@ _relate_deferred_mapped_to_object_index :: proc(
 			key_ok := false
 			if t_idx.key_type == ct.TYPE_NUMBER {
 				key_ok = (_relate_types(c, s_key_base, ct.TYPE_NUMBER, kind, false) != .False) ||
-					(_relate_types(c, s_key_base, ct.TYPE_STRING, kind, false) != .False)
+					(_relate_types(c, s_key_base, ct.TYPE_STRING, kind, false) != .False) ||
+					(s_key_alt != ct.TYPE_NONE && ((_relate_types(c, s_key_alt, ct.TYPE_NUMBER, kind, false) != .False) ||
+						(_relate_types(c, s_key_alt, ct.TYPE_STRING, kind, false) != .False)))
 			} else {
-				key_ok = _relate_types(c, s_key_base, t_idx.key_type, kind, false) != .False
+				key_ok = (_relate_types(c, s_key_base, t_idx.key_type, kind, false) != .False) ||
+					(s_key_alt != ct.TYPE_NONE && _relate_types(c, s_key_alt, t_idx.key_type, kind, false) != .False)
 			}
 			if !key_ok {
 				return .False
 			}
 		}
 
-		vr := _relate_types(c, s_val_raw, t_idx.value_type, kind, false)
-		if vr == .False && s_val != s_val_raw {
+		vr := ct.Ternary.False
+		if s_val_narrowed != ct.TYPE_NONE {
+			vr = _relate_types(c, s_val_narrowed, t_idx.value_type, kind, false)
+		}
+		if vr == .False {
+			vr = _relate_types(c, s_val_raw, t_idx.value_type, kind, false)
+		}
+		if vr == .False && s_val_raw_orig != s_val_raw {
+			vr = _relate_types(c, s_val_raw_orig, t_idx.value_type, kind, false)
+		}
+		if vr == .False && s_val != s_val_raw && s_val != s_val_raw_orig {
 			vr = _relate_types(c, s_val, t_idx.value_type, kind, false)
 		}
 		if vr == .False && s_con_inst != s_con_base && s_md.type_param != ct.TYPE_NONE {
@@ -2277,7 +2446,7 @@ _relate_deferred_mapped_to_object_index :: proc(
 					s_val_inst, _ = ct.make_union2(&c.store, s_val_inst, ct.TYPE_UNDEFINED)
 				}
 			}
-			if s_val_inst != ct.TYPE_NONE && s_val_inst != s_val && s_val_inst != s_val_raw {
+			if s_val_inst != ct.TYPE_NONE && s_val_inst != s_val && s_val_inst != s_val_raw && s_val_inst != s_val_raw_orig {
 				vr = _relate_types(c, s_val_inst, t_idx.value_type, kind, false)
 			}
 		}
@@ -2300,8 +2469,17 @@ _relate_deferred_mapped_to_object_index :: proc(
 		if c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
 			t_pt, _ = ct.make_union2(&c.store, t_pt, ct.TYPE_UNDEFINED)
 		}
-		pr := _relate_types(c, s_val_raw, t_pt, kind, false)
-		if pr == .False && s_val != s_val_raw {
+		pr := ct.Ternary.False
+		if s_val_narrowed != ct.TYPE_NONE {
+			pr = _relate_types(c, s_val_narrowed, t_pt, kind, false)
+		}
+		if pr == .False {
+			pr = _relate_types(c, s_val_raw, t_pt, kind, false)
+		}
+		if pr == .False && s_val_raw_orig != s_val_raw {
+			pr = _relate_types(c, s_val_raw_orig, t_pt, kind, false)
+		}
+		if pr == .False && s_val != s_val_raw && s_val != s_val_raw_orig {
 			pr = _relate_types(c, s_val, t_pt, kind, false)
 		}
 		if pr == .False {
@@ -2422,6 +2600,10 @@ _relate_erased_ref_signatures :: proc(
 	}
 	if ssig0.is_abstract && !tsig0.is_abstract && kind != .Comparable {
 		return .False
+	}
+	if t_mapper == ct.MAPPER_ID_NONE && kind != .Identity && _is_top_signature(c, tsig0) &&
+		!(kind == .Strict_Subtype && tsig0.return_type == ct.TYPE_UNKNOWN && ssig0.return_type == ct.TYPE_ANY) {
+		return .True
 	}
 	if !tsig0.has_rest && _raw_sig_exceeds_fixed_arity(&c.store, raw_ssig, len(tsig0.params)) {
 		return .False

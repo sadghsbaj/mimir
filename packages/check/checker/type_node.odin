@@ -908,40 +908,54 @@ _populate_ts_signatures :: proc(
 			if val_t == ct.TYPE_NONE {
 				val_t = ct.TYPE_ANY
 			}
-			dup_explicit := false
-			for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
-				if ex_idx.key_type == key_t && _is_explicit_index_sig_decl(c, ex_idx.decl) {
-					if c.diags != nil {
-						emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_index_signature")
-					}
-					dup_explicit = true
-					break
+			keys_one := [1]ct.Type_Id{key_t}
+			keys_stack: [16]ct.Type_Id = ---
+			keys: []ct.Type_Id = keys_one[:]
+			keys_heap := false
+			if ct.store_kind(&c.store, key_t) == .Union {
+				if u := ct.store_union(&c.store, key_t); u != nil && len(u.types) > 0 {
+					keys, keys_heap = _stack_or_heap_copy(u.types, keys_stack[:], c.heap_alloc)
 				}
 			}
-			replaced_synth := false
-			if !dup_explicit {
-				// Explicit index signature takes priority over synthesized late-bound computed key index info,
-				// including across merged interface declarations (`mb_mark.indexes_base:`).
-				for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
-					if ex_idx.key_type == key_t && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
-						ex_idx = ct.Index_Info{
-							key_type    = key_t,
-							value_type  = val_t,
-							decl        = binder.Node_Ref{file = file_id, node = s.id},
-							is_readonly = s.readonly,
+			for k in keys {
+				dup_explicit := false
+				for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
+					if ex_idx.key_type == k && _is_explicit_index_sig_decl(c, ex_idx.decl) {
+						if c.diags != nil {
+							emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_index_signature")
 						}
-						replaced_synth = true
+						dup_explicit = true
 						break
 					}
 				}
+				replaced_synth := false
+				if !dup_explicit {
+					// Explicit index signature takes priority over synthesized late-bound computed key index info,
+					// including across merged interface declarations (`mb_mark.indexes_base:`).
+					for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
+						if ex_idx.key_type == k && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
+							ex_idx = ct.Index_Info{
+								key_type    = k,
+								value_type  = val_t,
+								decl        = binder.Node_Ref{file = file_id, node = s.id},
+								is_readonly = s.readonly,
+							}
+							replaced_synth = true
+							break
+						}
+					}
+				}
+				if !replaced_synth {
+					member_builder_add_index_info(c, mb_mark, ct.Index_Info{
+						key_type    = k,
+						value_type  = val_t,
+						decl        = binder.Node_Ref{file = file_id, node = s.id},
+						is_readonly = s.readonly,
+					})
+				}
 			}
-			if !replaced_synth {
-				member_builder_add_index_info(c, mb_mark, ct.Index_Info{
-					key_type    = key_t,
-					value_type  = val_t,
-					decl        = binder.Node_Ref{file = file_id, node = s.id},
-					is_readonly = s.readonly,
-				})
+			if keys_heap {
+				delete(keys, c.heap_alloc)
 			}
 		}
 	}
@@ -1400,7 +1414,7 @@ _resolve_type_param_list_buf :: proc(
 	}
 
 	c.members_resolving_depth -= 1
-	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
+	if _can_drain_pending_constraint_checks(c) {
 		_drain_pending_constraint_checks(c)
 	}
 
@@ -1450,7 +1464,7 @@ _get_or_make_type_param :: proc(
 	c.members_resolving_depth += 1
 	just_con, just_def := _resolve_type_param_bounds(c, file_id, tp, id)
 	c.members_resolving_depth -= 1
-	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
+	if _can_drain_pending_constraint_checks(c) {
 		_drain_pending_constraint_checks(c)
 	}
 	if just_con && c.diags != nil && tp.constraint != nil && _has_circular_type_param_constraint(c, id) {
@@ -1558,7 +1572,7 @@ get_type_param_default :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id {
 	return ct.TYPE_NONE
 }
 
-@(private = "file")
+@(private = "package")
 _resolve_type_param_bounds :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -1638,63 +1652,124 @@ get_type_param_constraint :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id 
 
 @(require_results)
 get_base_constraint_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
-	return _get_base_constraint_type_depth(c, id, 0)
+	hit_cutoff := false
+	return _get_base_constraint_type_depth(c, id, 0, &hit_cutoff)
 }
 
 @(private = "file", require_results)
-_get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> ct.Type_Id {
-	if depth >= 8 || id == ct.TYPE_NONE {
+_get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int, hit_cutoff: ^bool) -> ct.Type_Id {
+	if id == ct.TYPE_NONE {
 		return id
 	}
-	#partial switch ct.store_kind(&c.store, id) {
+	if depth >= 8 {
+		if hit_cutoff != nil {
+			hit_cutoff^ = true
+		}
+		return id
+	}
+	kind := ct.store_kind(&c.store, id)
+	#partial switch kind {
+	case .Object, .Intrinsic, .Literal, .Unique_Symbol, .Tuple:
+		return id
+	}
+
+	can_memo := false
+	#partial switch kind {
+	case .Substitution, .Union, .Intersection, .Index:
+		can_memo = true
+	case .Type_Parameter:
+		if tpd := ct.store_type_param(&c.store, id); tpd != nil {
+			if tpd.constraint == ct.TYPE_NONE && tpd.target == ct.TYPE_NONE {
+				return ct.TYPE_UNKNOWN
+			}
+			can_memo = true
+		} else {
+			return ct.TYPE_UNKNOWN
+		}
+	}
+
+	if can_memo {
+		if cached, hit := _steady_type_map_get(&c.base_constraint_memo, id); hit {
+			return cached
+		}
+		for i in 0 ..< c.base_constraint_active_len {
+			if c.base_constraint_active[i] == id {
+				if hit_cutoff != nil {
+					hit_cutoff^ = true
+				}
+				return id
+			}
+		}
+		if c.base_constraint_active_len >= len(c.base_constraint_active) {
+			if hit_cutoff != nil {
+				hit_cutoff^ = true
+			}
+			return id
+		}
+		c.base_constraint_active[c.base_constraint_active_len] = id
+		c.base_constraint_active_len += 1
+	}
+	defer if can_memo {
+		c.base_constraint_active_len -= 1
+	}
+
+	hits_before := c.instantiation_limit_hits
+	cycle_before := c.base_constraint_cycle_epoch
+	local_cutoff := false
+	res := id
+
+	#partial switch kind {
 	case .Type_Parameter:
 		if con := get_type_param_constraint(c, id); con != ct.TYPE_NONE && con != id {
-			next := _get_base_constraint_type_depth(c, con, depth + 1)
-			return next if next != ct.TYPE_NONE else con
+			next := _get_base_constraint_type_depth(c, con, depth + 1, &local_cutoff)
+			res = next if next != ct.TYPE_NONE else con
+		} else {
+			res = ct.TYPE_UNKNOWN
 		}
-		return ct.TYPE_UNKNOWN
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, id); sub != nil {
-			base_c := _get_base_constraint_type_depth(c, sub.base_type, depth + 1)
-			if !sub.is_no_infer && sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != id {
-				con_c := _get_base_constraint_type_depth(c, sub.constraint, depth + 1)
+			sub_base := sub.base_type
+			sub_con := sub.constraint
+			sub_no_infer := sub.is_no_infer
+			base_c := _get_base_constraint_type_depth(c, sub_base, depth + 1, &local_cutoff)
+			if !sub_no_infer && sub_con != ct.TYPE_NONE && sub_con != ct.TYPE_UNKNOWN && sub_con != id {
+				con_c := _get_base_constraint_type_depth(c, sub_con, depth + 1, &local_cutoff)
 				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN ||
-					(base_c == sub.base_type && ct.store_kind(&c.store, sub.base_type) == .Type_Parameter) {
-					return con_c
+					(base_c == sub_base && ct.store_kind(&c.store, sub_base) == .Type_Parameter) {
+					res = con_c
+				} else if con_c == ct.TYPE_NONE || con_c == ct.TYPE_UNKNOWN {
+					res = base_c
+				} else if is_type_assignable_to(c, base_c, con_c) {
+					res = base_c
+				} else if is_type_assignable_to(c, con_c, base_c) {
+					res = con_c
+				} else {
+					res, _ = ct.make_intersection2(&c.store, base_c, con_c)
 				}
-				if con_c == ct.TYPE_NONE || con_c == ct.TYPE_UNKNOWN {
-					return base_c
-				}
-				if is_type_assignable_to(c, base_c, con_c) {
-					return base_c
-				}
-				if is_type_assignable_to(c, con_c, base_c) {
-					return con_c
-				}
-				inter, _ := ct.make_intersection2(&c.store, base_c, con_c)
-				return inter
+			} else {
+				res = base_c
 			}
-			return base_c
 		}
 	case .Index:
 		if idx := ct.store_index_type(&c.store, id); idx != nil {
-			tk := ct.store_kind(&c.store, idx.target)
+			idx_target := idx.target
+			tk := ct.store_kind(&c.store, idx_target)
 			if tk == .Mapped {
-				if remapped_con := get_index_of_remapped_mapped_constraint(c, idx.target); remapped_con != ct.TYPE_NONE && remapped_con != id {
-					return remapped_con
+				if remapped_con := get_index_of_remapped_mapped_constraint(c, idx_target); remapped_con != ct.TYPE_NONE && remapped_con != id {
+					res = remapped_con
 				}
 			} else if tk == .Indexed_Access || tk == .Substitution {
 				// Pure template-literal index-signature target (e.g. `SubSchema[P]` constrained to
 				// `{ [Method: `$${Lowercase<string>}`]: Endpoint }`): expose the template key constraint
 				// so nested homomorphic mapped types (`{ [M in keyof SubSchema[P]]: ... }`) satisfy template indexers.
-				base_tgt := _get_base_constraint_type_depth(c, idx.target, depth + 1)
-				if base_tgt != idx.target && base_tgt != ct.TYPE_NONE && ct.store_kind(&c.store, base_tgt) == .Object {
+				base_tgt := _get_base_constraint_type_depth(c, idx_target, depth + 1, &local_cutoff)
+				if base_tgt != idx_target && base_tgt != ct.TYPE_NONE && ct.store_kind(&c.store, base_tgt) == .Object {
 					ensure_object_members_resolved(c, base_tgt)
 					if bobj := ct.store_object(&c.store, base_tgt); bobj != nil &&
 						len(ct.object_props(&c.store, bobj)) == 0 {
 						bidxs := ct.object_index_infos(&c.store, bobj)
 						if len(bidxs) == 1 && ct.store_kind(&c.store, bidxs[0].key_type) == .Template_Literal {
-							return bidxs[0].key_type
+							res = bidxs[0].key_type
 						}
 					}
 				}
@@ -1702,15 +1777,16 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 		}
 	case .String_Mapping:
 		if base_sm := get_string_mapping_base_constraint(c, id); base_sm != id && base_sm != ct.TYPE_NONE {
-			return base_sm
+			res = base_sm
 		}
 	case .Template_Literal:
 		if base_tpl := get_template_literal_base_constraint(c, id); base_tpl != id && base_tpl != ct.TYPE_NONE {
-			return base_tpl
+			res = base_tpl
 		}
 	case .Indexed_Access:
 		if base_ia := get_indexed_access_base_constraint(c, id); base_ia != id && base_ia != ct.TYPE_NONE {
-			return base_ia
+			next := _get_base_constraint_type_depth(c, base_ia, depth + 1, &local_cutoff)
+			res = next if next != ct.TYPE_NONE else base_ia
 		}
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
@@ -1722,15 +1798,15 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 				}
 				changed := false
 				for m, i in members {
-					bm := _get_base_constraint_type_depth(c, m, depth + 1)
+					bm := _get_base_constraint_type_depth(c, m, depth + 1, &local_cutoff)
 					if bm != m && bm != ct.TYPE_NONE {
 						members[i] = bm
 						changed = true
 					}
 				}
 				if changed {
-					if res, err := ct.make_union(&c.store, members); err == nil && res != ct.TYPE_NONE {
-						return res
+					if u_res, err := ct.make_union(&c.store, members); err == nil && u_res != ct.TYPE_NONE {
+						res = u_res
 					}
 				}
 			}
@@ -1745,15 +1821,19 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 				}
 				changed := false
 				for m, i in members {
-					bm := _get_base_constraint_type_depth(c, m, depth + 1)
+					bm := _get_base_constraint_type_depth(c, m, depth + 1, &local_cutoff)
 					if bm != m && bm != ct.TYPE_NONE {
 						members[i] = bm
 						changed = true
 					}
 				}
 				if changed {
-					if res := make_reduced_intersection(c, members); res != ct.TYPE_NONE {
-						return res
+					if inter_res, err := ct.make_intersection(&c.store, members); err == nil && inter_res != ct.TYPE_NONE {
+						if ct.store_kind(&c.store, inter_res) == .Intersection {
+							res = make_reduced_intersection(c, members)
+						} else {
+							res = inter_res
+						}
 					}
 				}
 			}
@@ -1761,17 +1841,25 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 	case .Conditional:
 		base_c := get_conditional_base_constraint(c, id)
 		if base_c != id && base_c != ct.TYPE_NONE {
-			return base_c
+			res = base_c
 		}
 	case .Mapped:
 		if resolved := resolve_mapped_type(c, id); resolved != id && resolved != ct.TYPE_NONE {
-			return resolved
-		}
-		if base_m := get_mapped_base_constraint(c, id); base_m != id && base_m != ct.TYPE_NONE {
-			return base_m
+			res = resolved
+		} else if base_m := get_mapped_base_constraint(c, id); base_m != id && base_m != ct.TYPE_NONE {
+			res = base_m
 		}
 	}
-	return id
+
+	if local_cutoff || c.base_constraint_cycle_epoch != cycle_before {
+		if hit_cutoff != nil {
+			hit_cutoff^ = true
+		}
+	} else if can_memo && _can_steady_cache(c, hits_before) && c.resolving_type_alias_depth == 0 &&
+		res != ct.TYPE_NONE && res != ct.TYPE_ERROR {
+		_steady_type_map_put(&c.base_constraint_memo, id, res)
+	}
+	return res
 }
 
 // =============================================================================
@@ -1874,30 +1962,75 @@ _property_key_atom_or_type :: proc(
 			}
 		} else {
 			// In type-level computed property keys (`Ts_Property_Signature` / `Ts_Method_Signature`),
-			// a `unique symbol` imported via `import type tag` is valid in type position and must NOT
-			// emit `T3119 type_only_import_as_value`!
+			// a `unique symbol` imported via `import type tag` OR accessed through a type-only
+			// namespace/object import (`import type * as symbols; [symbols.override]: ...`) is valid
+			// in type position and must NOT emit `T3119 type_only_import_as_value`!
 			kt := ct.TYPE_NONE
 			handled_type_only_sym := false
-			if ident, is_ident := expr.(^ast.Ident_Ref); is_ident && ident != nil {
-				if f := binder.get_file(c.pb, file_id); f != nil && int(ident.id) < len(f.parents) {
-					par_id := f.parents[ident.id]
-					is_type_sig_key := false
-					if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
-						#partial switch _ in f.nodes[par_id] {
-						case ^ast.Ts_Property_Signature, ^ast.Ts_Method_Signature:
-							is_type_sig_key = true
-						}
+			key_node_id := syntax.NODE_ID_NONE
+			#partial switch ke in expr {
+			case ^ast.Ident_Ref:
+				if ke != nil {
+					key_node_id = ke.id
+				}
+			case ^ast.Static_Member_Expr:
+				if ke != nil {
+					key_node_id = ke.id
+				}
+			}
+			if f := binder.get_file(c.pb, file_id); f != nil && key_node_id != syntax.NODE_ID_NONE && int(key_node_id) < len(f.parents) {
+				par_id := f.parents[key_node_id]
+				is_type_sig_key := false
+				if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+					#partial switch _ in f.nodes[par_id] {
+					case ^ast.Ts_Property_Signature, ^ast.Ts_Method_Signature:
+						is_type_sig_key = true
 					}
-					if is_type_sig_key {
-						if pb_atom, in_pb := lookup_pb_atom(c, ident.name); in_pb {
-							if sym_id := binder.resolve_name(c.pb, file_id, ident.id, pb_atom, binder.SYMBOL_VALUE_MASK | {.Alias}); sym_id != binder.SYMBOL_ID_NONE {
+				}
+				if is_type_sig_key {
+					// Walk Static_Member_Expr chain down to root Ident_Ref (collecting member names in reverse).
+					chain_names: [16]string
+					chain_len := 0
+					cur_e := expr
+					root_ident: ^ast.Ident_Ref = nil
+					for {
+						if id_ref, is_id := cur_e.(^ast.Ident_Ref); is_id && id_ref != nil {
+							root_ident = id_ref
+							break
+						}
+						if sm, is_sm := cur_e.(^ast.Static_Member_Expr); is_sm && sm != nil && !sm.optional && len(sm.property.name) > 0 && chain_len < len(chain_names) {
+							chain_names[chain_len] = sm.property.name
+							chain_len += 1
+							cur_e = sm.object
+							continue
+						}
+						break
+					}
+					if root_ident != nil {
+						if pb_atom, in_pb := lookup_pb_atom(c, root_ident.name); in_pb {
+							if sym_id := binder.resolve_name(c.pb, file_id, root_ident.id, pb_atom, binder.SYMBOL_VALUE_MASK | {.Alias}); sym_id != binder.SYMBOL_ID_NONE {
 								if sym := binder.get_symbol(c.pb, sym_id); sym != nil && (.Alias in sym.flags) && binder.symbol_is_type_only_alias(sym) {
 									handled_type_only_sym = true
+									cur_t := ct.TYPE_ANY
 									if target_sym, alias_ok := _resolve_alias(c, sym_id); alias_ok {
-										kt = get_type_of_symbol(c, target_sym)
-									} else {
-										kt = ct.TYPE_ANY
+										cur_t = get_type_of_symbol(c, target_sym)
 									}
+									for ci := chain_len - 1; ci >= 0; ci -= 1 {
+										if cur_t == ct.TYPE_ANY || cur_t == ct.TYPE_ERROR {
+											break
+										}
+										prop_atom := intern_str(c, chain_names[ci])
+										if prop, found := get_property_of_type(c, cur_t, prop_atom); found {
+											cur_t = prop.type_id
+										} else {
+											if c.diags != nil {
+												emit_diag(c, file_id, ast.expr_span(expr), diag.DIAG_T_PROPERTY_NOT_EXIST, "property_not_exist", type_string(c, cur_t), chain_names[ci])
+											}
+											cur_t = ct.TYPE_ERROR
+											break
+										}
+									}
+									kt = cur_t
 								}
 							}
 						}

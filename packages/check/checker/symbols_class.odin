@@ -180,26 +180,40 @@ _populate_class_instance_members :: proc(
 			if vt == ct.TYPE_NONE {
 				vt = ct.TYPE_ANY
 			}
-			replaced_synth := false
-			for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
-				if ex_idx.key_type == kt && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
-					ex_idx = ct.Index_Info{
-						key_type    = kt,
+			keys_one := [1]ct.Type_Id{kt}
+			keys_stack: [16]ct.Type_Id = ---
+			keys: []ct.Type_Id = keys_one[:]
+			keys_heap := false
+			if ct.store_kind(&c.store, kt) == .Union {
+				if u := ct.store_union(&c.store, kt); u != nil && len(u.types) > 0 {
+					keys, keys_heap = _stack_or_heap_copy(u.types, keys_stack[:], c.heap_alloc)
+				}
+			}
+			for k in keys {
+				replaced_synth := false
+				for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
+					if ex_idx.key_type == k && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
+						ex_idx = ct.Index_Info{
+							key_type    = k,
+							value_type  = vt,
+							decl        = binder.Node_Ref{file = file_id, node = el.id},
+							is_readonly = el.readonly,
+						}
+						replaced_synth = true
+						break
+					}
+				}
+				if !replaced_synth {
+					member_builder_add_index_info(c, mb_mark, ct.Index_Info{
+						key_type    = k,
 						value_type  = vt,
 						decl        = binder.Node_Ref{file = file_id, node = el.id},
 						is_readonly = el.readonly,
-					}
-					replaced_synth = true
-					break
+					})
 				}
 			}
-			if !replaced_synth {
-				member_builder_add_index_info(c, mb_mark, ct.Index_Info{
-					key_type    = kt,
-					value_type  = vt,
-					decl        = binder.Node_Ref{file = file_id, node = el.id},
-					is_readonly = el.readonly,
-				})
+			if keys_heap {
+				delete(keys, c.heap_alloc)
 			}
 
 		case ^ast.Property_Definition:
@@ -1224,25 +1238,39 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 						emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
 					}
 				}
-				new_ii := ct.Index_Info{
-					key_type    = kt,
-					value_type  = vt,
-					decl        = binder.Node_Ref{file = cls_file, node = el.id},
-					is_readonly = el.readonly,
-				}
-				// Own static index signature overrides any inherited base static index signature of the same key type.
-				updated_ii := false
-				if ctor_o := ct.store_object(&c.store, ctor_obj_id); ctor_o != nil {
-					for &existing_ii in ct.object_index_infos(&c.store, ctor_o) {
-						if existing_ii.key_type == kt {
-							existing_ii = new_ii
-							updated_ii = true
-							break
-						}
+				keys_one := [1]ct.Type_Id{kt}
+				keys_stack: [16]ct.Type_Id = ---
+				keys: []ct.Type_Id = keys_one[:]
+				keys_heap := false
+				if ct.store_kind(&c.store, kt) == .Union {
+					if u := ct.store_union(&c.store, kt); u != nil && len(u.types) > 0 {
+						keys, keys_heap = _stack_or_heap_copy(u.types, keys_stack[:], c.heap_alloc)
 					}
 				}
-				if !updated_ii {
-					_ = ct.object_add_index_info(&c.store, ctor_obj_id, new_ii, true)
+				for k in keys {
+					new_ii := ct.Index_Info{
+						key_type    = k,
+						value_type  = vt,
+						decl        = binder.Node_Ref{file = cls_file, node = el.id},
+						is_readonly = el.readonly,
+					}
+					// Own static index signature overrides any inherited base static index signature of the same key type.
+					updated_ii := false
+					if ctor_o := ct.store_object(&c.store, ctor_obj_id); ctor_o != nil {
+						for &existing_ii in ct.object_index_infos(&c.store, ctor_o) {
+							if existing_ii.key_type == k {
+								existing_ii = new_ii
+								updated_ii = true
+								break
+							}
+						}
+					}
+					if !updated_ii {
+						_ = ct.object_add_index_info(&c.store, ctor_obj_id, new_ii, true)
+					}
+				}
+				if keys_heap {
+					delete(keys, c.heap_alloc)
 				}
 
 			case ^ast.Property_Definition:

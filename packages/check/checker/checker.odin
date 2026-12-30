@@ -41,12 +41,14 @@ Pending_Heritage_Merge :: struct {
 }
 
 Pending_Constraint_Check :: struct {
-	file_id:    binder.File_Id,
-	span:       sp.Span,
-	arg:        ct.Type_Id,
-	constraint: ct.Type_Id,
-	code:       diag.Diag_Code,
-	tag:        string,
+	file_id:        binder.File_Id,
+	span:           sp.Span,
+	arg:            ct.Type_Id,
+	constraint:     ct.Type_Id,
+	raw_constraint: ct.Type_Id,
+	mapper:         ct.Mapper_Id,
+	code:           diag.Diag_Code,
+	tag:            string,
 }
 
 Cond_Flow_Check_Kind :: enum u8 {
@@ -288,8 +290,14 @@ Checker :: struct {
 	cond_inst_cache:           Canonical_Inst_Cache,
 	mapped_inst_cache:         Canonical_Inst_Cache,
 	sig_inst_cache:            Sig_Inst_Cache,
-	index_type_memo:           Steady_Type_Map,
-	cond_base_constraint_memo: Steady_Type_Map,   // deferred conditional -> default constraint (`true | false`)
+	index_type_memo:            Steady_Type_Map,
+	base_constraint_memo:        Steady_Type_Map,
+	base_constraint_active:      [16]ct.Type_Id,
+	base_constraint_active_len:  int,
+	base_constraint_cycle_epoch: u32,
+	global_object_type:         ct.Type_Id,
+	global_function_type:       ct.Type_Id,
+	cond_base_constraint_memo:  Steady_Type_Map,   // deferred conditional -> default constraint (`true | false`)
 	mapped_homomorphic_src:    Steady_Type_Map,   // lazy non-direct-keyof mapped (`Pick`/`Omit`) -> homomorphic source
 	lazy_mapped_props:         Lazy_Mapped_Table, // `(mapped_id, key_atom)` -> lazily resolved Prop_Info
 	indexed_access_union_memo: Steady_Pair_Map,
@@ -473,11 +481,18 @@ checker_init :: proc(
 	c.has_diag_bag = diags != nil
 	c.cur_file = binder.FILE_ID_NONE
 
+	user_file_count := 0
+	for meta in prog.files {
+		if meta.kind != .Lib && !meta.is_external_lib {
+			user_file_count += 1
+		}
+	}
+
 	checker_arena_opts := arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = 4 * mem.Megabyte,
 	}
-	if len(prog.files) >= 64 {
+	if user_file_count >= 128 {
 		checker_arena_opts.reserve_size = 16 * mem.Megabyte
 		checker_arena_opts.commit_size = 2 * mem.Megabyte
 		checker_arena_opts.advise_huge_pages = true
@@ -492,7 +507,7 @@ checker_init :: proc(
 	// the frozen shared `pb.interner` (O(1) startup, zero re-hashing across workers!);
 	// only checker-only synthetic strings are interned into `c.interner` (arena-backed!) at offset `pb_atom_count`.
 	pb_count := u32(len(c.pb.interner.entries))
-	intern_cap := u32(1024) if len(prog.files) >= 64 else (u32(256) if len(prog.files) >= 16 else u32(64))
+	intern_cap := u32(1024) if user_file_count >= 128 else (u32(256) if user_file_count >= 32 else u32(64))
 	if i_err := str.interner_init(&c.interner, str.Interner_Options{
 		initial_cap = intern_cap,
 	}, a_alloc); i_err != nil {
@@ -518,6 +533,7 @@ checker_init :: proc(
 	c.mapped_inst_cache.alloc = allocator
 	c.sig_inst_cache.alloc = allocator
 	c.index_type_memo.alloc = allocator
+	c.base_constraint_memo.alloc = allocator
 	c.cond_base_constraint_memo.alloc = allocator
 	c.mapped_homomorphic_src.alloc = allocator
 	c.lazy_mapped_props.alloc = allocator
@@ -653,6 +669,7 @@ checker_destroy :: proc(c: ^Checker) {
 	_lazy_mapped_table_destroy(&c.lazy_mapped_props)
 	_steady_type_map_destroy(&c.mapped_homomorphic_src)
 	_steady_type_map_destroy(&c.cond_base_constraint_memo)
+	_steady_type_map_destroy(&c.base_constraint_memo)
 	_steady_type_map_destroy(&c.index_type_memo)
 	_sig_inst_cache_destroy(&c.sig_inst_cache)
 	_canonical_inst_cache_destroy(&c.mapped_inst_cache)
@@ -705,6 +722,7 @@ checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
 	total += uint(len(c.mapped_inst_cache.entries)) * size_of(Canonical_Inst_Entry)
 	total += uint(len(c.sig_inst_cache.entries)) * size_of(Sig_Inst_Entry)
 	total += uint(len(c.index_type_memo.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.base_constraint_memo.entries)) * size_of(Steady_Type_Entry)
 	total += uint(len(c.cond_base_constraint_memo.entries)) * size_of(Steady_Type_Entry)
 	total += uint(len(c.mapped_homomorphic_src.entries)) * size_of(Steady_Type_Entry)
 	total += uint(len(c.lazy_mapped_props.entries)) * size_of(Lazy_Mapped_Entry)
@@ -1048,6 +1066,12 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 		c.mapped_eval_depth = 0
 		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)
+		if _can_drain_pending_constraint_checks(c) {
+			_drain_pending_constraint_checks(c)
+		}
+	}
+	if _can_drain_pending_constraint_checks(c) {
+		_drain_pending_constraint_checks(c)
 	}
 
 	if !_is_declaration_file(c, file_id) && _is_cjs_module_file(c, file_id) {

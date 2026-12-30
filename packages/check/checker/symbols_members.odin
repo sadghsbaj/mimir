@@ -180,8 +180,11 @@ _register_and_resolve_object_type_params :: proc(
 	c.members_resolving_depth += 1
 	tparams := _resolve_type_param_list(c, file_id, tp_decl)
 	delete(tparams, c.heap_alloc)
+	if binder.symbol_has_multiple_decls(sym) {
+		_resolve_merged_type_param_bounds(c, sym, tp_decl, shells[outer_n:])
+	}
 	c.members_resolving_depth -= 1
-	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
+	if _can_drain_pending_constraint_checks(c) {
 		_drain_pending_constraint_checks(c)
 	}
 }
@@ -221,7 +224,77 @@ _unify_merged_type_params :: proc(c: ^Checker, sym: ^binder.Check_Symbol, canoni
 			if psym != binder.SYMBOL_ID_NONE && int(psym) < len(c.declared_types) && c.declared_types[psym] == ct.TYPE_NONE {
 				c.declared_types[psym] = canonical[idx]
 			}
+			if param.default_type != nil {
+				if tpd := ct.store_type_param(&c.store, canonical[idx]); tpd != nil && !tpd.has_default {
+					tpd.has_default = true
+				}
+			}
 		}
+	}
+}
+
+// Populate missing constraints and defaults on canonical type parameters from secondary
+// merged `interface` / `class` declarations (e.g. `interface Foo<T extends Bar = Baz>`
+// merged with `class Foo<T>`).
+@(private = "package")
+_resolve_merged_type_param_bounds :: proc(
+	c: ^Checker,
+	sym: ^binder.Check_Symbol,
+	primary_tp_decl: ^ast.Ts_Type_Parameter_Declaration,
+	canonical: []ct.Type_Id,
+) {
+	if len(canonical) == 0 || sym == nil || !binder.symbol_has_multiple_decls(sym) {
+		return
+	}
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it) {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		sec_tp_decl: ^ast.Ts_Type_Parameter_Declaration
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Ts_Interface_Declaration:
+			if d != nil {
+				sec_tp_decl = d.type_parameters
+			}
+		case ^ast.Class_Node:
+			if d != nil {
+				sec_tp_decl = d.type_parameters
+			}
+		}
+		if sec_tp_decl == nil || sec_tp_decl == primary_tp_decl {
+			continue
+		}
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
+		}
+		// Resolve constraints before defaults so defaults referencing earlier params see their constraints.
+		for &param, idx in sec_tp_decl.params {
+			if idx >= len(canonical) {
+				break
+			}
+			if param.constraint == nil {
+				continue
+			}
+			if tpd := ct.store_type_param(&c.store, canonical[idx]); tpd != nil && tpd.constraint == ct.TYPE_NONE {
+				_, _ = _resolve_type_param_bounds(c, ref.file, &param, canonical[idx], true, false)
+			}
+		}
+		for &param, idx in sec_tp_decl.params {
+			if idx >= len(canonical) {
+				break
+			}
+			if param.default_type == nil {
+				continue
+			}
+			if tpd := ct.store_type_param(&c.store, canonical[idx]); tpd != nil && tpd.default_type == ct.TYPE_NONE {
+				tpd.has_default = true
+				_, _ = _resolve_type_param_bounds(c, ref.file, &param, canonical[idx], false, true)
+			}
+		}
+		c.diags = save_diags
 	}
 }
 
@@ -291,12 +364,22 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	// Once all active object member & type alias resolutions have unwound, run deferred type-arg
 	// constraint checks so mutually recursive interfaces and aliases are 100% complete!
-	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
+	if _can_drain_pending_constraint_checks(c) {
 		_drain_pending_constraint_checks(c)
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
+_can_drain_pending_constraint_checks :: #force_inline proc "contextless" (c: ^Checker) -> bool {
+	return c.members_resolving_depth == 0 &&
+		c.resolving_type_alias_depth == 0 &&
+		len(c.variance_cache.stack) == 0 &&
+		_is_relater_root(&c.relater) &&
+		len(c.pending_heritage_merges) == 0 &&
+		len(c.pending_constraint_checks) > 0
+}
+
+@(private = "package", require_results)
 _has_pending_heritage_dst :: proc "contextless" (c: ^Checker, dst_id: ct.Type_Id) -> bool {
 	for entry in c.pending_heritage_merges {
 		if entry.dst == dst_id {
@@ -367,7 +450,7 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 
 @(private = "package")
 _drain_pending_constraint_checks :: proc(c: ^Checker) {
-	if c.diags == nil {
+	if c.diags == nil || !_can_drain_pending_constraint_checks(c) {
 		return
 	}
 	MAX_CONSTRAINT_DRAIN_ROUNDS :: 256
@@ -389,7 +472,14 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 			if c.diags == nil {
 				continue
 			}
-			check_con := get_type_with_this_argument(c, chk.constraint, chk.arg)
+			con := chk.constraint
+			if chk.raw_constraint != ct.TYPE_NONE {
+				con = instantiate_type(c, chk.raw_constraint, chk.mapper) if chk.mapper != ct.MAPPER_ID_NONE else chk.raw_constraint
+			}
+			if con == ct.TYPE_NONE || con == ct.TYPE_ERROR || con == ct.TYPE_ANY {
+				continue
+			}
+			check_con := get_type_with_this_argument(c, con, chk.arg)
 			if !is_type_assignable_to(c, chk.arg, check_con) {
 				err_code := chk.code if chk.code != 0 else diag.DIAG_T_TYPE_ARG_CONSTRAINT
 				err_tag := chk.tag if len(chk.tag) > 0 else "type_arg_constraint"
@@ -1068,37 +1158,53 @@ _resolve_heritage_for_symbol :: proc(
 	_, _ = append(&c.resolution_stack, Resolution_Entry{sym = sym.id, kind = .Heritage})
 	defer _ = pop(&c.resolution_stack)
 
+	// Pass 1: Resolve `Class_Node` `extends` BEFORE any merged `Ts_Interface_Declaration` `extends`
+	// so `object_base_types[0]` is ALWAYS the class's own runtime superclass (`super.foo()`, `super()`,
+	// `override`, and static inheritance all observe the true superclass even when an `interface`
+	// declaration appears earlier in the file!).
+	if .Class in sym.flags {
+		cls_it := binder.symbol_decl_iter(c.pb, sym)
+		for ref in binder.symbol_decl_next(&cls_it) {
+			f := binder.get_file(c.pb, ref.file)
+			if f == nil || int(ref.node) >= len(f.nodes) {
+				continue
+			}
+			d, is_cls := f.nodes[ref.node].(^ast.Class_Node)
+			if !is_cls || d == nil || d.super_class == nil {
+				continue
+			}
+			save_diags := c.diags
+			if _should_suppress_diags_for_file(c, ref.file) {
+				c.diags = nil
+			}
+			base_t := _resolve_heritage_expr_as_type(c, ref.file, d.id, d.super_class, d.super_type_arguments, sym.id, ast.expr_span(d.super_class), true)
+			if base_t != ct.TYPE_NONE && base_t != ct.TYPE_ERROR {
+				_merge_base_type_into_object(c, obj_id, base_t, 0, mb_mark)
+			}
+			c.diags = save_diags
+		}
+	}
+
+	// Pass 2: Resolve merged `Ts_Interface_Declaration` `extends` clauses.
 	it := binder.symbol_decl_iter(c.pb, sym)
 	for ref in binder.symbol_decl_next(&it) {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue
 		}
+		d, is_iface := f.nodes[ref.node].(^ast.Ts_Interface_Declaration)
+		if !is_iface || d == nil {
+			continue
+		}
 		save_diags := c.diags
 		if _should_suppress_diags_for_file(c, ref.file) {
 			c.diags = nil
 		}
-		#partial switch d in f.nodes[ref.node] {
-		case ^ast.Ts_Interface_Declaration:
-			if d == nil {
-				c.diags = save_diags
+		for ext in d.extends {
+			if ext == nil {
 				continue
 			}
-			for ext in d.extends {
-				if ext == nil {
-					continue
-				}
-				base_t := _resolve_heritage_expr_as_type(c, ref.file, ext.id, ext.expression, ext.type_arguments, sym.id, ext.span)
-				if base_t != ct.TYPE_NONE && base_t != ct.TYPE_ERROR {
-					_merge_base_type_into_object(c, obj_id, base_t, 0, mb_mark)
-				}
-			}
-		case ^ast.Class_Node:
-			if d == nil || d.super_class == nil {
-				c.diags = save_diags
-				continue
-			}
-			base_t := _resolve_heritage_expr_as_type(c, ref.file, d.id, d.super_class, d.super_type_arguments, sym.id, ast.expr_span(d.super_class), true)
+			base_t := _resolve_heritage_expr_as_type(c, ref.file, ext.id, ext.expression, ext.type_arguments, sym.id, ext.span)
 			if base_t != ct.TYPE_NONE && base_t != ct.TYPE_ERROR {
 				_merge_base_type_into_object(c, obj_id, base_t, 0, mb_mark)
 			}

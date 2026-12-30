@@ -90,11 +90,17 @@ _validate_indexed_access_type :: proc(
 			return
 		}
 		if base_con != ct.TYPE_NONE && ct.store_kind(&c.store, base_con) == .Object {
+			if _has_pending_heritage_dst(c, base_con) {
+				return
+			}
 			bh := ct.store_header(&c.store, base_con)
 			if bh != nil && (.Members_Resolving in bh.object_flags) {
 				return
 			}
 			if bobj := ct.store_object(&c.store, base_con); bobj != nil && bobj.target != ct.TYPE_NONE {
+				if _has_pending_heritage_dst(c, bobj.target) {
+					return
+				}
 				if th := ct.store_header(&c.store, bobj.target); th != nil && (.Members_Resolving in th.object_flags) {
 					return
 				}
@@ -2499,6 +2505,11 @@ _check_branch_type_ref :: proc(
 	if sym == nil {
 		return
 	}
+	// Unresolved import alias (e.g. missing module or shorthand ambient module): bail out
+	// without emitting cascading `T3143 type_not_generic`.
+	if (.Alias in sym.flags) && (sym.flags & binder.SYMBOL_TYPE_MASK) == {} {
+		return
+	}
 
 	if (.Alias not_in sym.flags) &&
 	   (sym.flags & binder.SYMBOL_TYPE_MASK) == {} &&
@@ -2558,7 +2569,13 @@ _check_branch_type_ref :: proc(
 		}
 		if decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
 			if ref.type_arguments != nil && len(ref.type_arguments.params) > 0 {
-				emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
+				saved_diags := c.diags
+				c.diags = nil
+				base_t := get_declared_type_of_symbol(c, sym.id)
+				c.diags = saved_diags
+				if base_t != ct.TYPE_ANY && base_t != ct.TYPE_ERROR {
+					emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic")
+				}
 			}
 			return
 		}
@@ -2592,7 +2609,7 @@ _check_branch_type_ref :: proc(
 		c.diags = nil
 		base_type := get_declared_type_of_symbol(c, sym_id)
 		c.diags = saved_diags
-		if base_type == ct.TYPE_NONE || base_type == ct.TYPE_ERROR {
+		if base_type == ct.TYPE_NONE || base_type == ct.TYPE_ERROR || base_type == ct.TYPE_ANY {
 			return
 		}
 		base_obj := ct.store_object(&c.store, base_type)

@@ -302,7 +302,7 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 		if len(c.pending_deferred_types) > 0 {
 			_drain_pending_deferred_types(c)
 		}
-		if c.members_resolving_depth == 0 && len(c.pending_constraint_checks) > 0 {
+		if _can_drain_pending_constraint_checks(c) {
 			_drain_pending_constraint_checks(c)
 		}
 	}
@@ -2444,6 +2444,15 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
 					name    = e.key,
 					type_id = eq_prop.type_id,
+					symbol  = esym_id,
+					flags   = {.Readonly},
+				})
+				continue
+			}
+			if _alias_targets_shorthand_ambient_module(c, raw_sym) {
+				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+					name    = e.key,
+					type_id = ct.TYPE_ANY,
 					symbol  = esym_id,
 					flags   = {.Readonly},
 				})

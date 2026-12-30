@@ -698,7 +698,7 @@ _match_infer_pattern :: proc(
 
 	// 5. Template literal pattern matching: `` S extends `${infer Head}-${infer Tail}` ``!
 	if th.kind == .Template_Literal {
-		return _match_infer_template_literal(c, source, target, infer_params, slots, depth + 1, contravariant)
+		return _match_infer_template_literal(c, source, target, infer_params, slots, depth + 1, contravariant, hit_instantiable)
 	}
 
 	// 6. Tuple / variadic tuple pattern matching: `[infer First, ...infer Rest]`, `[...infer Init, infer Last]`!
@@ -743,7 +743,11 @@ _match_infer_template_literal :: proc(
 	slots: []_Infer_Slot,
 	depth: int,
 	contravariant: bool,
+	hit_instantiable: ^bool = nil,
 ) -> bool {
+	if source == ct.TYPE_ANY && hit_instantiable == nil {
+		return true
+	}
 	ttpl := ct.store_template_literal(&c.store, target)
 	if ttpl == nil || len(ttpl.texts) == 0 {
 		return false
@@ -909,6 +913,9 @@ _match_infer_tuple :: proc(
 	contravariant: bool,
 	hit_instantiable: ^bool = nil,
 ) -> bool {
+	if source == ct.TYPE_ANY && hit_instantiable == nil {
+		return true
+	}
 	tt := ct.store_tuple(&c.store, target)
 	if tt == nil {
 		return false
@@ -1065,6 +1072,9 @@ _match_infer_object :: proc(
 	contravariant: bool,
 	hit_instantiable: ^bool = nil,
 ) -> bool {
+	if source == ct.TYPE_ANY && hit_instantiable == nil {
+		return true
+	}
 	sh := ct.store_header(&c.store, source)
 	th := ct.store_header(&c.store, target)
 	if sh == nil || th == nil {

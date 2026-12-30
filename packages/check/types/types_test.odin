@@ -1650,3 +1650,173 @@ test_printer_conditional_mapper_and_infer_shadowing :: proc(t: ^testing.T) {
 	})
 	check_str(t, &s, &it, cond_resolved, "string extends unknown ? T : boolean")
 }
+
+@(test)
+test_sort_types_keyed_parity_with_compare_types :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
+
+	// Build a rich pool of 90+ distinct types spanning intrinsics, objects, tuples,
+	// string literals (0/1/2/3-byte, shared 3-byte prefixes, NUL-byte suffix, enum literals, fresh/regular),
+	// number literals (negative, 0, positive, NaN), bigint literals, booleans, and type parameters.
+	pool := make([dynamic]Type_Id, 0, 128, context.allocator)
+	defer delete(pool)
+
+	append(&pool, TYPE_UNKNOWN, TYPE_UNDEFINED, TYPE_NULL, TYPE_VOID, TYPE_STRING, TYPE_NUMBER, TYPE_BIGINT, TYPE_BOOLEAN)
+	append(&pool, TYPE_TRUE, TYPE_FALSE, TYPE_ES_SYMBOL, TYPE_NON_PRIMITIVE_OBJECT, TYPE_EMPTY_OBJECT, TYPE_NEVER)
+
+	str_samples := [?]string{
+		"", "a", "a\x00", "ab", "abc", "abcd", "abce",
+		"prefix_z", "prefix_a", "prefix_m", "prefix_aa", "prefix_ab",
+		"z", "zz", "zzz", "0", "1", "10", "2",
+		"column_id", "column_name", "column_created_at", "column_updated_at",
+		"select", "insert", "update", "delete", "where", "from", "join", "limit",
+	}
+	for txt in str_samples {
+		atom, _ := str.interner_intern_slice(&it, txt)
+		lit, _ := make_string_literal(&s, atom, txt)
+		append(&pool, lit)
+		fresh, _ := make_fresh_literal(&s, lit)
+		append(&pool, fresh)
+	}
+	// Enum string literals sharing identical raw_text with distinct enum symbols.
+	atom_enum, _ := str.interner_intern_slice(&it, "dup_enum")
+	base_enum_lit, _ := make_string_literal(&s, atom_enum, "dup_enum")
+	e1, _ := make_enum_literal(&s, binder.Symbol_Id(50), base_enum_lit)
+	e2, _ := make_enum_literal(&s, binder.Symbol_Id(10), base_enum_lit)
+	append(&pool, e1, e2)
+
+	// Number literals including NaN, negatives, zero, and floats.
+	num_samples := [?]f64{math.nan_f64(), 100.0, -5.5, 0.0, 1.0, 2.5, -1000.0, 42.0}
+	for nv in num_samples {
+		nlit, _ := make_number_literal(&s, nv)
+		append(&pool, nlit)
+	}
+
+	// BigInt literals.
+	bi_samples := [?]string{"100", "2", "10", "-5", "0"}
+	for bv in bi_samples {
+		ba, _ := str.interner_intern_slice(&it, bv)
+		blit, _ := make_bigint_literal(&s, ba, bv)
+		append(&pool, blit)
+	}
+
+	// Objects and type parameters.
+	for i in 0 ..< 8 {
+		obj, _ := make_object_type(&s, {.Anonymous, .Members_Resolved})
+		append(&pool, obj)
+		tp, _ := make_type_param(&s, binder.Symbol_Id(100 + i), str.Atom(10 + i))
+		append(&pool, tp)
+	}
+
+	// Verify exact parity between `_sort_types` and naive `_insertion_sort_types` across
+	// every size tier: <=3, 4..24 (keyed insertion), 25..64 (keyed64 quicksort), 65..len (keyed256 quicksort).
+	test_sizes := [?]int{3, 4, 15, 24, 25, 48, 64, 65, len(pool)}
+	for sz in test_sizes {
+		n := min(sz, len(pool))
+		got := make([]Type_Id, n, context.allocator)
+		ref := make([]Type_Id, n, context.allocator)
+		defer delete(got)
+		defer delete(ref)
+
+		// Deterministic pseudo-shuffled permutation.
+		for i in 0 ..< n {
+			src_idx := (i * 37 + 13) % n
+			got[i] = pool[src_idx]
+			ref[i] = pool[src_idx]
+		}
+
+		_sort_types(&s, got)
+		_insertion_sort_types(&s, ref)
+
+		for i in 0 ..< n {
+			testing.expectf(
+				t,
+				got[i] == ref[i],
+				"sort mismatch at n=%d idx=%d: got=%v ref=%v",
+				n,
+				i,
+				got[i],
+				ref[i],
+			)
+		}
+	}
+}
+
+@(test)
+test_intersection_front_cache_order_and_unresolved_soundness :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, context.allocator), nil)
+	defer str.interner_destroy(&it)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
+
+	atom_kind, _ := str.interner_intern_slice(&it, "kind")
+	atom_a, _ := str.interner_intern_slice(&it, "a")
+	atom_b, _ := str.interner_intern_slice(&it, "b")
+	lit_a, _ := make_string_literal(&s, atom_a, "a")
+	lit_b, _ := make_string_literal(&s, atom_b, "b")
+
+	// 1. Order preservation: A & B must NOT collide with B & A in intersection_front_cache.
+	obj1, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	obj2, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+
+	ab1, err1 := make_intersection2(&s, obj1, obj2)
+	testing.expect_value(t, err1, nil)
+	testing.expect(t, s.intersection_front_cache != nil, "resolved 2-element intersection should populate front cache")
+
+	ab2, err2 := make_intersection2(&s, obj1, obj2)
+	testing.expect_value(t, err2, nil)
+	testing.expect_value(t, ab2, ab1)
+
+	ba1, err3 := make_intersection2(&s, obj2, obj1)
+	testing.expect_value(t, err3, nil)
+	testing.expect(t, ba1 != ab1, "intersection front cache must preserve left-to-right operand order")
+	ba_members := store_intersection(&s, ba1).types
+	testing.expect_value(t, len(ba_members), 2)
+	testing.expect_value(t, ba_members[0], obj2)
+	testing.expect_value(t, ba_members[1], obj1)
+
+	// 2. Unresolved object shells MUST NOT poison intersection_front_cache before members resolve.
+	shell_a, _ := make_object_type(&s, {.Anonymous})
+	shell_b, _ := make_object_type(&s, {.Anonymous})
+	before_resolve, err4 := make_intersection2(&s, shell_a, shell_b)
+	testing.expect_value(t, err4, nil)
+	testing.expect(t, before_resolve != TYPE_NEVER, "unresolved shells cannot be proven disjoint yet")
+
+	// Now resolve both shells with conflicting discriminants: next make_intersection2 MUST reduce to NEVER!
+	_ = object_add_prop(&s, shell_a, Prop_Info{name = atom_kind, type_id = lit_a})
+	_ = object_add_prop(&s, shell_b, Prop_Info{name = atom_kind, type_id = lit_b})
+	store_header(&s, shell_a).object_flags += {.Members_Resolved, .Base_Types_Resolved}
+	store_header(&s, shell_b).object_flags += {.Members_Resolved, .Base_Types_Resolved}
+
+	after_resolve, err5 := make_intersection2(&s, shell_a, shell_b)
+	testing.expect_value(t, err5, nil)
+	testing.expect_value(t, after_resolve, TYPE_NEVER)
+
+	// 3. Union dedup fast-path still collapses fresh + regular of the same literal while keeping distinct literals.
+	fresh_a, _ := make_fresh_literal(&s, lit_a)
+	u_dedup, err6 := make_union(&s, []Type_Id{fresh_a, lit_b, lit_a})
+	testing.expect_value(t, err6, nil)
+	u_members := store_union(&s, u_dedup).types
+	testing.expect_value(t, len(u_members), 2)
+	testing.expect_value(t, u_members[0], lit_a)
+	testing.expect_value(t, u_members[1], lit_b)
+}

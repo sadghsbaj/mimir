@@ -106,7 +106,7 @@ relation_cache_clear :: proc(c: ^Relation_Cache) {
 
 // Look up cached relation result for (source, target, state). Returns 0 (None) on miss.
 @(require_results)
-relation_cache_get :: proc "contextless" (
+relation_cache_get :: #force_inline proc "contextless" (
 	c: ^Relation_Cache,
 	source, target: Type_Id,
 	state: u8 = 0,
@@ -195,7 +195,7 @@ relation_cache_put :: proc(
 
 // Look up a 128-bit overflow / alpha-renamed generic relation key. Returns 0 on miss.
 @(require_results)
-relation_cache_get_128 :: proc "contextless" (c: ^Relation_Cache, hi, lo: u64) -> u8 {
+relation_cache_get_128 :: #force_no_inline proc "contextless" (c: ^Relation_Cache, hi, lo: u64) -> u8 {
 	if c == nil || len(c.overflow_slots) == 0 {
 		return 0
 	}

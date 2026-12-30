@@ -255,7 +255,7 @@ _check_computed_member :: proc(
 	return res_t
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_empty_non_nullish_object :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	if id == ct.TYPE_EMPTY_OBJECT {
 		return true
@@ -263,6 +263,12 @@ _is_empty_non_nullish_object :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	h := ct.store_header(&c.store, id)
 	if h == nil || h.kind != .Object || (.Anonymous not_in h.object_flags) {
 		return false
+	}
+	if .Members_Resolving in h.object_flags {
+		return false
+	}
+	if .Members_Resolved not_in h.object_flags {
+		ensure_object_members_resolved(c, id)
 	}
 	obj := ct.store_object(&c.store, id)
 	if obj == nil {
@@ -516,18 +522,21 @@ _lookup_property_access :: proc(
 
 	// Fallback for non-primitive `object` (`v.toString()`, etc.) -> global `Object` interface.
 	if !is_private_syntax && obj_t == ct.TYPE_NON_PRIMITIVE_OBJECT {
-		_ensure_globals_cached(c)
-		if c.global_object_sym != binder.SYMBOL_ID_NONE {
-			obj_iface := get_declared_type_of_symbol(c, c.global_object_sym)
-			if obj_iface != ct.TYPE_NONE && obj_iface != ct.TYPE_ERROR {
-				if prop, ok := get_property_of_type(c, obj_iface, prop_atom); ok {
-					pt := prop.type_id
-					if (.Optional in prop.flags) && c.opts.strict_null_checks {
-						pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
-					}
-					return pt
+		if obj_iface := _get_global_object_type(c); obj_iface != ct.TYPE_NONE && obj_iface != ct.TYPE_ERROR {
+			if prop, ok := get_property_of_type(c, obj_iface, prop_atom); ok {
+				pt := prop.type_id
+				if (.Optional in prop.flags) && c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
 				}
+				return pt
 			}
+		}
+	}
+
+	// Type parameter constrained to `any` or `error` (e.g. from an unresolved import): allow property access without cascading error.
+	if ct.store_kind(&c.store, obj_t) == .Type_Parameter {
+		if bc := get_base_constraint_type(c, obj_t); bc == ct.TYPE_ANY || bc == ct.TYPE_ERROR {
+			return bc
 		}
 	}
 
@@ -840,7 +849,10 @@ _lookup_element_access_inner :: proc(
 			tup := ct.store_tuple(&c.store, obj_t)
 			idx := int(lit.num_val)
 			if tup != nil && idx >= 0 && f64(idx) == lit.num_val {
-				if el, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
+				if el, is_opt, ok := _tuple_elem_type_at_variadic(c, obj_t, idx); ok {
+					if is_opt && c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
+						el, _ = ct.make_union2(&c.store, el, ct.TYPE_UNDEFINED)
+					}
 					return el, true
 				}
 				if report_errors {
@@ -887,7 +899,7 @@ _lookup_element_access_inner :: proc(
 	// 2. Tuple indexed by `number` or `any`.
 	if ct.store_kind(&c.store, obj_t) == .Tuple &&
 		(idx_t == ct.TYPE_ANY || (ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_NUMBER_LIKE) != {}) {
-		el := _tuple_element_union(c, obj_t)
+		el := _tuple_apparent_element_type(c, obj_t)
 		if c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
 			el, _ = ct.make_union2(&c.store, el, ct.TYPE_UNDEFINED)
 		}

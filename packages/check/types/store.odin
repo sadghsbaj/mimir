@@ -183,9 +183,10 @@ Type_Store :: struct {
 	str_lit_intern:        Intern_Table,
 	num_lit_intern:        Intern_Table,
 	bigint_lit_intern:     Intern_Table,
-	union_intern:          Intern_Table,
-	union_front_cache:     []Union_Front_Entry, // lazily allocated [1024] direct-mapped cache (16 KiB, pool_alloc)
-	intersection_intern:   Intern_Table,
+	union_intern:             Intern_Table,
+	union_front_cache:        []Union_Front_Entry, // lazily allocated [1024] direct-mapped cache (16 KiB, pool_alloc)
+	intersection_intern:      Intern_Table,
+	intersection_front_cache: []Union_Front_Entry, // lazily allocated [1024] ordered direct-mapped cache (16 KiB, pool_alloc)
 	tuple_intern:          Intern_Table,
 	ref_inst_cache:        Ref_Inst_Table,      // 4 B keyless open-addressed `(target, type_args)` cache (pool_alloc)
 	index_intern:          Intern_Table,
@@ -441,6 +442,7 @@ store_heap_bytes :: proc "contextless" (s: ^Type_Store) -> uint {
 	total += uint(len(s.union_intern.buckets)) * size_of(Intern_Bucket)
 	total += uint(len(s.union_front_cache)) * size_of(Union_Front_Entry)
 	total += uint(len(s.intersection_intern.buckets)) * size_of(Intern_Bucket)
+	total += uint(len(s.intersection_front_cache)) * size_of(Union_Front_Entry)
 	total += uint(len(s.tuple_intern.buckets)) * size_of(Intern_Bucket)
 	total += uint(len(s.ref_inst_cache.buckets)) * size_of(Type_Id)
 	total += uint(len(s.index_intern.buckets)) * size_of(Intern_Bucket)
@@ -567,6 +569,9 @@ store_destroy :: proc(s: ^Type_Store) {
 			delete(s.union_front_cache, s.pool_alloc)
 		}
 		_intern_destroy(&s.intersection_intern, s.pool_alloc)
+		if s.intersection_front_cache != nil {
+			delete(s.intersection_front_cache, s.pool_alloc)
+		}
 		_intern_destroy(&s.tuple_intern, s.pool_alloc)
 		if s.ref_inst_cache.buckets != nil {
 			delete(s.ref_inst_cache.buckets, s.pool_alloc)
@@ -2869,14 +2874,16 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 					}
 					// If both regular and fresh of same literal exist, keep the regular one.
 					prev_h := paged_pool_get(&s.headers, int(prev))
-					cur_h := paged_pool_get(&s.headers, int(t))
-					if get_regular_type(s, prev) == get_regular_type(s, t) &&
-						prev_h.kind == .Literal &&
-						cur_h.kind == .Literal {
-						if .Fresh_Literal in prev_h.object_flags {
-							items[dedup_idx - 1] = t
+					if prev_h.kind == .Literal {
+						cur_h := paged_pool_get(&s.headers, int(t))
+						if cur_h.kind == .Literal &&
+							((.Fresh_Literal in prev_h.object_flags) || (.Fresh_Literal in cur_h.object_flags)) &&
+							get_regular_type(s, prev) == get_regular_type(s, t) {
+							if .Fresh_Literal in prev_h.object_flags {
+								items[dedup_idx - 1] = t
+							}
+							continue
 						}
-						continue
 					}
 				}
 				items[dedup_idx] = t
@@ -2934,6 +2941,28 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 		return types[0], nil
 	}
 
+	// Fast direct-mapped front-cache for ordered 2-element intersections (`A & B`).
+	// Preserves left-to-right order (never swaps `a, b`).
+	can_front_cache := false
+	fc_a, fc_b: Type_Id
+	fc_slot: u32
+	if len(types) == 2 {
+		fc_a, fc_b = types[0], types[1]
+		if fc_a != TYPE_NONE && fc_b != TYPE_NONE {
+			if fc_a == fc_b {
+				return fc_a, nil
+			}
+			can_front_cache = true
+			fc_slot = _hash_u32_pair(u32(fc_a), u32(fc_b)) & UNION_FRONT_CACHE_MASK
+			if s.intersection_front_cache != nil {
+				fe := s.intersection_front_cache[fc_slot]
+				if fe.result != TYPE_NONE && fe.t2 == TYPE_NONE && fe.t0 == fc_a && fe.t1 == fc_b {
+					return fe.result, nil
+				}
+			}
+		}
+	}
+
 	stack_buf: [dynamic; 32]Type_Id
 	heap_buf: [dynamic]Type_Id
 	use_heap := false
@@ -2946,6 +2975,7 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 	has_any := false
 	any_id := TYPE_ANY
 	has_union := false
+	has_unresolved_obj := false
 	exceeded := false
 
 	for input_t in types {
@@ -2960,6 +2990,7 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 			&has_any,
 			&any_id,
 			&has_union,
+			&has_unresolved_obj,
 			&exceeded,
 		); err != nil {
 			return TYPE_NONE, err
@@ -2969,88 +3000,147 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 			return TYPE_ERROR, nil
 		}
 		if has_never {
-			return TYPE_NEVER, nil
+			break
 		}
 	}
 
-	if has_error {
-		return TYPE_ERROR, nil
-	}
-	if has_any {
-		return any_id, nil
-	}
-
-	items := heap_buf[:] if use_heap else stack_buf[:]
-	if len(items) == 0 {
-		return TYPE_UNKNOWN, nil
-	}
-
-	// Preserve left-to-right order while deduplicating exact repeats.
-	unique_len := 0
-	if len(items) > 64 {
-		seen, map_err := make(map[Type_Id]struct{}, len(items), s.pool_alloc)
-		if map_err != nil {
-			return TYPE_NONE, map_err
-		}
-		defer delete(seen)
-		for i in 0 ..< len(items) {
-			t := items[i]
-			if t not_in seen {
-				seen[t] = {}
-				items[unique_len] = t
-				unique_len += 1
-			}
-		}
+	result: Type_Id
+	if has_never {
+		result = TYPE_NEVER
+	} else if has_error {
+		result = TYPE_ERROR
+	} else if has_any {
+		result = any_id
 	} else {
-		for i in 0 ..< len(items) {
-			t := items[i]
-			dup := false
-			for j in 0 ..< unique_len {
-				if items[j] == t {
-					dup = true
-					break
+		items := heap_buf[:] if use_heap else stack_buf[:]
+		if len(items) == 0 {
+			result = TYPE_UNKNOWN
+		} else {
+			// Preserve left-to-right order while deduplicating exact repeats.
+			unique_len := 0
+			if len(items) > 64 {
+				seen, map_err := make(map[Type_Id]struct{}, len(items), s.pool_alloc)
+				if map_err != nil {
+					return TYPE_NONE, map_err
 				}
-			}
-			if !dup {
-				items[unique_len] = t
-				unique_len += 1
-			}
-		}
-	}
-	items = items[:unique_len]
-
-	if len(items) == 1 {
-		return items[0], nil
-	}
-
-	// Distribute bounded intersections over union constituents: (A | B) & C => (A & C) | (B & C).
-	// Also enforce TS2590 complexity cap when the cumulative union cross-product reaches MAX_UNION_CONSTITUENTS.
-	if has_union {
-		product := u64(1)
-		complexity_exceeded := false
-		for t in items {
-			th := paged_pool_get(&s.headers, int(t))
-			if th.kind == .Union {
-				u_len := u64(len(paged_pool_get(&s.unions, int(th.payload_idx)).types))
-				if u_len > 0 {
-					if u_len >= u64(MAX_UNION_CONSTITUENTS) ||
-					   product >= (u64(MAX_UNION_CONSTITUENTS) + u_len - 1) / u_len {
-						complexity_exceeded = true
-						break
+				defer delete(seen)
+				for i in 0 ..< len(items) {
+					t := items[i]
+					if t not_in seen {
+						seen[t] = {}
+						items[unique_len] = t
+						unique_len += 1
 					}
-					product *= u_len
+				}
+			} else {
+				for i in 0 ..< len(items) {
+					t := items[i]
+					dup := false
+					for j in 0 ..< unique_len {
+						if items[j] == t {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						items[unique_len] = t
+						unique_len += 1
+					}
 				}
 			}
-		}
-		if complexity_exceeded {
-			s.union_complexity_exceeded = true
-			return TYPE_ERROR, nil
-		}
-		if product <= u64(MAX_INTERSECTION_DISTRIBUTION) {
-			return _distribute_intersection_over_unions(s, items)
+			items = items[:unique_len]
+
+			if len(items) == 1 {
+				result = items[0]
+			} else if has_union {
+				// Distribute bounded intersections over union constituents: (A | B) & C => (A & C) | (B & C).
+				// Also enforce TS2590 complexity cap when the cumulative union cross-product reaches MAX_UNION_CONSTITUENTS.
+				product := u64(1)
+				complexity_exceeded := false
+				for t in items {
+					th := paged_pool_get(&s.headers, int(t))
+					if th.kind == .Union {
+						u_members := paged_pool_get(&s.unions, int(th.payload_idx)).types
+						u_len := u64(len(u_members))
+						if u_len > 0 {
+							if u_len >= u64(MAX_UNION_CONSTITUENTS) ||
+							   product >= (u64(MAX_UNION_CONSTITUENTS) + u_len - 1) / u_len {
+								complexity_exceeded = true
+								break
+							}
+							product *= u_len
+						}
+						if can_front_cache && !has_unresolved_obj {
+							for um in u_members {
+								if int(um) < paged_pool_len(&s.headers) {
+									uh := paged_pool_get(&s.headers, int(um))
+									if uh.kind == .Object && (.Members_Resolved not_in uh.object_flags) {
+										has_unresolved_obj = true
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+				if complexity_exceeded {
+					s.union_complexity_exceeded = true
+					return TYPE_ERROR, nil
+				}
+				if product <= u64(MAX_INTERSECTION_DISTRIBUTION) {
+					dist, dist_err := _distribute_intersection_over_unions(s, items)
+					if dist_err != nil {
+						return TYPE_NONE, dist_err
+					}
+					result = dist
+				} else {
+					result = _finish_non_union_intersection(s, items)
+					if result == TYPE_NONE {
+						return TYPE_NONE, .Out_Of_Memory
+					}
+				}
+			} else {
+				res, fin_err := _finish_non_union_intersection_err(s, items)
+				if fin_err != nil {
+					return TYPE_NONE, fin_err
+				}
+				result = res
+			}
 		}
 	}
 
+	if can_front_cache && result != TYPE_NONE && result != TYPE_ERROR && !s.union_complexity_exceeded &&
+		(!has_unresolved_obj || result == TYPE_NEVER) {
+		if s.intersection_front_cache == nil {
+			buf, fc_err := make([]Union_Front_Entry, UNION_FRONT_CACHE_SIZE, s.pool_alloc)
+			if fc_err == nil {
+				s.intersection_front_cache = buf
+			}
+		}
+		if s.intersection_front_cache != nil {
+			s.intersection_front_cache[fc_slot] = Union_Front_Entry{
+				t0     = fc_a,
+				t1     = fc_b,
+				t2     = TYPE_NONE,
+				result = result,
+			}
+		}
+	}
+	return result, nil
+}
+
+@(private = "file", require_results)
+_finish_non_union_intersection :: proc(s: ^Type_Store, items: []Type_Id) -> Type_Id {
+	res, err := _finish_non_union_intersection_err(s, items)
+	if err != nil {
+		return TYPE_NONE
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_finish_non_union_intersection_err :: proc(s: ^Type_Store, items_in: []Type_Id) -> (Type_Id, mem.Allocator_Error) {
+	items := items_in
 	// Check disjoint primitive/null/void/unit domains -> collapse to `never`.
 	if _intersection_is_disjoint(s, items) {
 		return TYPE_NEVER, nil
@@ -3739,6 +3829,7 @@ _intersection_collect :: proc(
 	has_any: ^bool,
 	any_id: ^Type_Id,
 	has_union: ^bool,
+	has_unresolved_obj: ^bool,
 	exceeded: ^bool,
 ) -> mem.Allocator_Error {
 	if exceeded^ || t == TYPE_NONE || int(t) >= paged_pool_len(&s.headers) {
@@ -3758,6 +3849,7 @@ _intersection_collect :: proc(
 				has_any,
 				any_id,
 				has_union,
+				has_unresolved_obj,
 				exceeded,
 			); err != nil {
 				return err
@@ -3788,6 +3880,8 @@ _intersection_collect :: proc(
 	}
 	if h.kind == .Union {
 		has_union^ = true
+	} else if h.kind == .Object && (.Members_Resolved not_in h.object_flags) {
+		has_unresolved_obj^ = true
 	}
 	if use_heap^ && len(heap_buf^) >= MAX_INTERSECTION_CONSTITUENTS {
 		exceeded^ = true
@@ -4242,21 +4336,172 @@ _intern_intersection_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id
 	return id, nil
 }
 
-// In-place zero-allocation deterministic sort using compare_types.
+// Precomputed monotone 64-bit sort key paired with Type_Id so `_sort_types` fetches
+// headers once in O(N) instead of twice per comparison in O(N log N).
+// Key layout:
+//   bits 32..63 (32b): transmute(u32)h.flags
+//   bits 26..31 (6b) : u8(h.kind)
+//   bits 24..25 (2b) : u8(lit.kind) (0 for non-literals)
+//   bits  0..23 (24b): 3-byte big-endian raw_text prefix for String/BigInt literals,
+//                      bool_val (0/1) for Boolean literals, 0 otherwise.
 @(private = "file")
+_Type_Sort_Key :: struct {
+	key: u64,
+	id:  Type_Id,
+}
+#assert(len(Type_Kind) <= 64)
+#assert(len(Literal_Kind) <= 4)
+
+@(private = "file", require_results)
+_compute_sort_key :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> u64 {
+	h := paged_pool_get(&s.headers, int(id))
+	key := (u64(transmute(u32)h.flags) << 32) | (u64(h.kind) << 26)
+	if h.kind == .Literal {
+		lit := paged_pool_get(&s.literals, int(h.payload_idx))
+		key |= u64(lit.kind) << 24
+		switch lit.kind {
+		case .String, .BigInt:
+			raw := lit.raw_text
+			n := len(raw)
+			if n >= 3 {
+				key |= (u64(raw[0]) << 16) | (u64(raw[1]) << 8) | u64(raw[2])
+			} else if n == 2 {
+				key |= (u64(raw[0]) << 16) | (u64(raw[1]) << 8)
+			} else if n == 1 {
+				key |= u64(raw[0]) << 16
+			}
+		case .Boolean:
+			if lit.bool_val {
+				key |= 1
+			}
+		case .Number:
+			// Leave low 24 bits 0 so NaN / float ties use full `compare_types`.
+		}
+	}
+	return key
+}
+
+@(private = "file", require_results)
+_compare_sort_key :: #force_inline proc "contextless" (s: ^Type_Store, a, b: _Type_Sort_Key) -> int {
+	if a.key != b.key {
+		return -1 if a.key < b.key else 1
+	}
+	if a.id == b.id {
+		return 0
+	}
+	if ((a.key >> 26) & 0x3F) == u64(Type_Kind.Literal) {
+		return compare_types(s, a.id, b.id)
+	}
+	return -1 if a.id < b.id else 1
+}
+
+// In-place zero-allocation deterministic sort using compare_types.
+// For `n >= 4` (`<= 256` stack fast-paths), precomputes monotone `(sort_key, Type_Id)` pairs
+// in O(N) so comparisons avoid repeated Paged_Pool header loads.
+@(private = "package")
 _sort_types :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
 	n := len(items)
 	if n <= 1 {
 		return
 	}
-	if n <= 24 {
+	if n < 4 {
 		_insertion_sort_types(s, items)
+		return
+	}
+	if n <= 64 {
+		_sort_types_keyed_64(s, items)
+		return
+	}
+	if n <= 256 {
+		_sort_types_keyed_256(s, items)
 		return
 	}
 	_quicksort_types(s, items)
 }
 
 @(private = "file")
+_sort_types_keyed_64 :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
+	n := len(items)
+	buf: [64]_Type_Sort_Key = ---
+	keys := buf[:n]
+	for id, i in items {
+		keys[i] = _Type_Sort_Key{key = _compute_sort_key(s, id), id = id}
+	}
+	if n <= 24 {
+		_insertion_sort_keys(s, keys)
+	} else {
+		_quicksort_keys(s, keys)
+	}
+	for k, i in keys {
+		items[i] = k.id
+	}
+}
+
+@(private = "file")
+_sort_types_keyed_256 :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
+	n := len(items)
+	buf: [256]_Type_Sort_Key = ---
+	keys := buf[:n]
+	for id, i in items {
+		keys[i] = _Type_Sort_Key{key = _compute_sort_key(s, id), id = id}
+	}
+	_quicksort_keys(s, keys)
+	for k, i in keys {
+		items[i] = k.id
+	}
+}
+
+@(private = "file")
+_insertion_sort_keys :: proc "contextless" (s: ^Type_Store, keys: []_Type_Sort_Key) {
+	for i in 1 ..< len(keys) {
+		cur := keys[i]
+		j := i - 1
+		for j >= 0 && _compare_sort_key(s, keys[j], cur) > 0 {
+			keys[j + 1] = keys[j]
+			j -= 1
+		}
+		keys[j + 1] = cur
+	}
+}
+
+@(private = "file")
+_quicksort_keys :: proc "contextless" (s: ^Type_Store, keys: []_Type_Sort_Key) {
+	n := len(keys)
+	if n <= 24 {
+		_insertion_sort_keys(s, keys)
+		return
+	}
+	mid := n / 2
+	if _compare_sort_key(s, keys[mid], keys[0]) < 0 {
+		keys[0], keys[mid] = keys[mid], keys[0]
+	}
+	if _compare_sort_key(s, keys[n - 1], keys[0]) < 0 {
+		keys[0], keys[n - 1] = keys[n - 1], keys[0]
+	}
+	if _compare_sort_key(s, keys[n - 1], keys[mid]) < 0 {
+		keys[mid], keys[n - 1] = keys[n - 1], keys[mid]
+	}
+	pivot := keys[mid]
+	i, j := 0, n - 1
+	for {
+		for _compare_sort_key(s, keys[i], pivot) < 0 {
+			i += 1
+		}
+		for _compare_sort_key(s, keys[j], pivot) > 0 {
+			j -= 1
+		}
+		if i >= j {
+			break
+		}
+		keys[i], keys[j] = keys[j], keys[i]
+		i += 1
+		j -= 1
+	}
+	_quicksort_keys(s, keys[:j + 1])
+	_quicksort_keys(s, keys[j + 1:])
+}
+
+@(private = "package")
 _insertion_sort_types :: proc "contextless" (s: ^Type_Store, items: []Type_Id) {
 	for i in 1 ..< len(items) {
 		key := items[i]

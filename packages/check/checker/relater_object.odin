@@ -1809,6 +1809,12 @@ _relate_intersection_source_to_object :: proc(
 	}
 	if len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
 		len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(ct.object_index_infos(&c.store, tobj)) == 0 {
+		// Under `strictNullChecks`, if we reached `_relate_intersection_source_to_object` for an
+		// empty object `{}` target, NO single constituent passed `m <: {}` (e.g. `U & null`,
+		// `U & undefined`, or `U & V` with unconstrained type parameters). Do NOT blindly return `.True`!
+		if c.opts.strict_null_checks && kind != .Comparable {
+			return .False
+		}
 		return .True
 	}
 
@@ -2006,7 +2012,323 @@ _relate_intersection_source_to_object_body :: proc(
 		}
 	}
 
+	// Check target index signatures against the intersection constituents & merged properties:
+	// Either (a) at least one constituent has an explicit compatible index signature for `t_idx`,
+	// OR (b) target has string index signature with value `any` (and no primitive constituent),
+	// OR (c) ALL constituents are implicitly indexable (anonymous/object-literal/mapped without
+	//        call/construct signatures, no interfaces/classes/primitives) AND every merged property
+	//        matching `t_idx.key_type` satisfies `t_idx.value_type`!
+	t_idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, target)))
+	if t_idx_count > 0 {
+		target_has_str_idx := false
+		for ti in 0 ..< t_idx_count {
+			if ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[ti].key_type == ct.TYPE_STRING {
+				target_has_str_idx = true
+				break
+			}
+		}
+
+		all_implicit_indexable := true
+		any_primitive := false
+		for m_raw in m_copy {
+			m := m_raw
+			if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_PRIMITIVE) != {} {
+				any_primitive = true
+				all_implicit_indexable = false
+				break
+			}
+			mk := ct.store_kind(&c.store, m)
+			if mk == .Mapped {
+				if resolved := resolve_mapped_type(c, m); resolved != m && resolved != ct.TYPE_NONE {
+					m = resolved
+					mk = ct.store_kind(&c.store, m)
+				} else {
+					// Deferred mapped types are implicitly indexable (verified below via `_relate_deferred_mapped_to_object_index`).
+					continue
+				}
+			}
+			if mk != .Object {
+				all_implicit_indexable = false
+				continue
+			}
+			m_owner, _ := _obj_shape_owner(c, m)
+			mobj := ct.store_object(&c.store, m_owner)
+			mflags := ct.store_object_flags(&c.store, m)
+			if mobj == nil {
+				all_implicit_indexable = false
+				continue
+			}
+			m_has_sigs := len(ct.object_call_sigs(&c.store, mobj)) > 0 || len(ct.object_construct_sigs(&c.store, mobj)) > 0
+			m_implicit := !m_has_sigs && ((.Anonymous in mflags) || (.Object_Literal in mflags))
+			if !m_implicit {
+				all_implicit_indexable = false
+			}
+		}
+
+		for i in 0 ..< t_idx_count {
+			t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
+
+			// (a) Explicit compatible index signature on at least one constituent.
+			explicit_res := ct.Ternary.False
+			has_explicit := false
+			for m in m_copy {
+				if s_val, found_idx := _find_constituent_explicit_index_value(c, m, t_idx.key_type, 0); found_idx {
+					r := _relate_types(c, s_val, t_idx.value_type, kind, false)
+					if r != .False {
+						has_explicit = true
+						explicit_res = ct.ternary_or(explicit_res, r)
+						if explicit_res == .True {
+							break
+						}
+					}
+				}
+			}
+			if has_explicit {
+				result = ct.ternary_and(result, explicit_res)
+				continue
+			}
+
+			// (b) Permissive `{ [k: string]: any }` target accepts non-primitive intersections (except Strict_Subtype).
+			if !any_primitive && t_idx.value_type == ct.TYPE_ANY && target_has_str_idx && kind != .Strict_Subtype {
+				continue
+			}
+
+			// (c) Implicit indexability requires ALL constituents to be implicitly indexable.
+			if !all_implicit_indexable {
+				return .False
+			}
+
+			// Check any deferred `.Mapped` constituent against `target` index signature.
+			for m in m_copy {
+				if ct.store_kind(&c.store, m) == .Mapped {
+					resolved := resolve_mapped_type(c, m)
+					if resolved == m || resolved == ct.TYPE_NONE {
+						mr := _relate_deferred_mapped_to_object_index(c, m, target, kind)
+						if mr == .False {
+							return .False
+						}
+						result = ct.ternary_and(result, mr)
+					}
+				}
+			}
+
+			if t_idx.value_type == ct.TYPE_ANY && kind != .Identity {
+				continue
+			}
+
+			// Check every merged property across all object constituents matching `t_idx.key_type`.
+			t_idx_flags := ct.store_flags(&c.store, t_idx.key_type)
+			seen_stack: [32]str.Atom = ---
+			seen_len := 0
+			seen_heap: [dynamic]str.Atom
+			seen_use_heap := false
+			defer if seen_use_heap {
+				delete(seen_heap)
+			}
+
+			for m_raw in m_copy {
+				m := m_raw
+				if ct.store_kind(&c.store, m) == .Mapped {
+					if resolved := resolve_mapped_type(c, m); resolved != m && resolved != ct.TYPE_NONE {
+						m = resolved
+					}
+				}
+				if ct.store_kind(&c.store, m) != .Object {
+					continue
+				}
+				m_owner, _ := _obj_shape_owner(c, m)
+				mobj := ct.store_object(&c.store, m_owner)
+				if mobj == nil {
+					continue
+				}
+				m_prop_count := len(ct.object_props(&c.store, mobj))
+				for pi in 0 ..< m_prop_count {
+					if _relater_should_abort(c) {
+						c.relater.had_unreliable_cutoff = true
+						return .Maybe
+					}
+					mp := ct.object_props(&c.store, ct.store_object(&c.store, m_owner))[pi]
+					already_seen := false
+					seen_slice := seen_heap[:] if seen_use_heap else seen_stack[:seen_len]
+					for sa in seen_slice {
+						if sa == mp.name {
+							already_seen = true
+							break
+						}
+					}
+					if already_seen {
+						continue
+					}
+					if !seen_use_heap {
+						if seen_len < len(seen_stack) {
+							seen_stack[seen_len] = mp.name
+							seen_len += 1
+						} else {
+							seen_heap, _ = make([dynamic]str.Atom, 0, 64, c.heap_alloc)
+							for si in 0 ..< seen_len {
+								_, _ = append(&seen_heap, seen_stack[si])
+							}
+							_, _ = append(&seen_heap, mp.name)
+							seen_use_heap = true
+						}
+					} else {
+						_, _ = append(&seen_heap, mp.name)
+					}
+
+					prop_str := atom_str(c, mp.name)
+					is_sym_prop := _is_unique_symbol_key_str(prop_str)
+					if (.ES_Symbol in t_idx_flags) || (.Unique_ES_Symbol in t_idx_flags) {
+						if !is_sym_prop {
+							continue
+						}
+					} else {
+						if is_sym_prop {
+							continue
+						}
+						if t_idx.key_type != ct.TYPE_STRING {
+							if !_match_pattern_index_key(c, t_idx.key_type, prop_str, 0) {
+								continue
+							}
+						}
+					}
+
+					sp_info, found := get_property_of_type(c, source, mp.name)
+					if !found {
+						continue
+					}
+					prop_val_t := sp_info.type_id
+					if (.Optional in sp_info.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+						if t_idx.key_type == ct.TYPE_NUMBER {
+							prop_val_t, _ = ct.make_union2(&c.store, prop_val_t, ct.TYPE_UNDEFINED)
+						} else if prop_val_t != ct.TYPE_UNDEFINED {
+							stripped := _strip_undefined(c, prop_val_t)
+							if stripped != ct.TYPE_NEVER {
+								prop_val_t = stripped
+							}
+						}
+					}
+					r := _relate_types(c, prop_val_t, t_idx.value_type, kind, false)
+					if r == .False {
+						if c.relater.report_errors && !c.relater.mismatch.has_mismatch {
+							c.relater.mismatch = Mismatch_Info{
+								has_mismatch = true,
+								source       = prop_val_t,
+								target       = t_idx.value_type,
+								prop_name    = sp_info.name,
+							}
+						}
+						return .False
+					}
+					result = ct.ternary_and(result, r)
+				}
+			}
+		}
+	}
+
 	return result
+}
+
+@(private = "package", require_results)
+_find_constituent_explicit_index_value :: proc(
+	c: ^Checker,
+	m_in: ct.Type_Id,
+	key_type: ct.Type_Id,
+	depth: int = 0,
+) -> (ct.Type_Id, bool) {
+	if depth >= 4 || m_in == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	m := m_in
+	mk := ct.store_kind(&c.store, m)
+	if mk == .Mapped {
+		if resolved := resolve_mapped_type(c, m); resolved != m && resolved != ct.TYPE_NONE {
+			return _find_constituent_explicit_index_value(c, resolved, key_type, depth + 1)
+		}
+		return ct.TYPE_NONE, false
+	}
+	if mk == .Type_Parameter || mk == .Substitution || mk == .Conditional {
+		con := get_base_constraint_type(c, m)
+		if con != ct.TYPE_NONE && con != m && con != ct.TYPE_UNKNOWN && con != ct.TYPE_ANY && con != ct.TYPE_ERROR {
+			return _find_constituent_explicit_index_value(c, con, key_type, depth + 1)
+		}
+		return ct.TYPE_NONE, false
+	}
+	if mk == .Tuple {
+		if key_type == ct.TYPE_NUMBER {
+			return _tuple_element_union(c, m), true
+		}
+		return ct.TYPE_NONE, false
+	}
+	if mk != .Object {
+		return ct.TYPE_NONE, false
+	}
+	m_owner, m_lazy := _obj_shape_owner(c, m)
+	mobj := ct.store_object(&c.store, m_owner)
+	if mobj == nil {
+		return ct.TYPE_NONE, false
+	}
+	m_idxs := ct.object_index_infos(&c.store, mobj)
+	if len(m_idxs) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	m_ref_mapper := _build_base_ref_mapper(c, m, m_owner) if m_lazy else ct.MAPPER_ID_NONE
+	fallback_str := ct.TYPE_NONE
+	has_fallback_str := false
+	for j in 0 ..< len(m_idxs) {
+		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, m_owner))[j]
+		if m_lazy && m_ref_mapper != ct.MAPPER_ID_NONE {
+			ii.key_type = instantiate_type(c, ii.key_type, m_ref_mapper)
+			ii.value_type = instantiate_type(c, ii.value_type, m_ref_mapper)
+		}
+		if ii.key_type == key_type {
+			return ii.value_type, true
+		}
+		if !has_fallback_str && ii.key_type == ct.TYPE_STRING &&
+			(key_type == ct.TYPE_NUMBER || ct.store_kind(&c.store, key_type) == .Template_Literal) {
+			fallback_str = ii.value_type
+			has_fallback_str = true
+		}
+	}
+	if has_fallback_str {
+		return fallback_str, true
+	}
+	return ct.TYPE_NONE, false
+}
+
+// Return true iff constituent `m` has an explicit compatible index signature for EVERY index info
+// on `target` (used to guard the intersection single-member shortcut in `relater.odin`).
+@(private = "package", require_results)
+_constituent_has_explicit_index_sigs_for_target :: proc(
+	c: ^Checker,
+	m: ct.Type_Id,
+	target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> bool {
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+	tobj := ct.store_object(&c.store, t_owner)
+	if tobj == nil {
+		return false
+	}
+	t_idx_count := len(ct.object_index_infos(&c.store, tobj))
+	if t_idx_count == 0 {
+		return true
+	}
+	t_ref_mapper := _build_base_ref_mapper(c, target, t_owner) if t_lazy else ct.MAPPER_ID_NONE
+	for i in 0 ..< t_idx_count {
+		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
+		if t_lazy && t_ref_mapper != ct.MAPPER_ID_NONE {
+			t_idx.key_type = instantiate_type(c, t_idx.key_type, t_ref_mapper)
+			t_idx.value_type = instantiate_type(c, t_idx.value_type, t_ref_mapper)
+		}
+		s_val, ok := _find_constituent_explicit_index_value(c, m, t_idx.key_type, 0)
+		if !ok {
+			return false
+		}
+		if _relate_types(c, s_val, t_idx.value_type, kind, false) == .False {
+			return false
+		}
+	}
+	return true
 }
 
 // =============================================================================

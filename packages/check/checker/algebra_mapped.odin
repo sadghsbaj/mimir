@@ -612,8 +612,9 @@ get_property_of_mapped_type :: proc(
 		case .Add:
 			pflags += {.Optional}
 		case .Remove:
+			was_optional := .Optional in pflags
 			pflags -= {.Optional}
-			if !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
+			if was_optional && c.opts.strict_null_checks && !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
 				val_t = _strip_undefined(c, val_t)
 			}
 		}
@@ -664,8 +665,6 @@ get_property_of_mapped_type :: proc(
 					}
 					if data.optional_mod == .Add {
 						pflags += {.Optional}
-					} else if data.optional_mod == .Remove && val_t != ct.TYPE_NONE {
-						val_t = _strip_undefined(c, val_t)
 					}
 					return ct.Prop_Info{
 						name    = key_atom,
@@ -681,12 +680,15 @@ get_property_of_mapped_type :: proc(
 	// Soundness Gate 3: explicitly verify `key_atom` membership in concrete constraint `K`!
 	matched_key, key_in_con, all_concrete := _find_concrete_key_in_constraint(c, constraint, key_atom)
 	if !all_concrete {
-		// Mixed concrete + instantiable union constraint (e.g. `Exclude<keyof T, 'b'> | 'c'`):
-		// check concrete members first, then resolve instantiable members via base constraints!
+		// Mixed concrete + instantiable union constraint (e.g. `Exclude<keyof T, 'b'> | 'c'`
+		// or `Required<Omit<Base, keyof P> & P>`): check concrete members first, then resolve
+		// instantiable members via base constraints!
+		resolved_via_base := false
 		if !key_in_con && ct.store_kind(&c.store, constraint) == .Union {
 			base_con := _resolve_mapped_constraint_known_keys(c, constraint, 0)
 			if base_con != ct.TYPE_NONE && base_con != constraint {
 				matched_key, key_in_con, _ = _find_concrete_key_in_constraint(c, base_con, key_atom)
+				resolved_via_base = key_in_con
 			}
 		}
 		if key_in_con {
@@ -698,6 +700,13 @@ get_property_of_mapped_type :: proc(
 				km, _ = ct.make_simple_mapper(&c.store, data.type_param, matched_key)
 			}
 			val_t := instantiate_type(c, data.template_type, km)
+			if resolved_via_base && data.optional_mod == .Remove && _is_instantiable_type(c, val_t) {
+				if base_m := get_mapped_base_constraint(c, mapped_id); base_m != mapped_id && base_m != ct.TYPE_NONE && base_m != ct.TYPE_ERROR {
+					if bp, bp_ok := get_property_of_type(c, base_m, key_atom); bp_ok {
+						return bp, true, true, false
+					}
+				}
+			}
 			pflags := ct.Prop_Flags{}
 			if hom_s, has_hs := _steady_type_map_get(&c.mapped_homomorphic_src, mapped_id); has_hs && hom_s != ct.TYPE_NONE {
 				if orig, orig_ok := get_property_of_type(c, hom_s, key_atom); orig_ok {
@@ -716,8 +725,9 @@ get_property_of_mapped_type :: proc(
 			case .Add:
 				pflags += {.Optional}
 			case .Remove:
+				was_optional := .Optional in pflags
 				pflags -= {.Optional}
-				if !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
+				if was_optional && c.opts.strict_null_checks && !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
 					val_t = _strip_undefined(c, val_t)
 				}
 			}
@@ -769,8 +779,9 @@ get_property_of_mapped_type :: proc(
 	case .Add:
 		pflags += {.Optional}
 	case .Remove:
+		was_optional := .Optional in pflags
 		pflags -= {.Optional}
-		if !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
+		if was_optional && c.opts.strict_null_checks && !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
 			val_t = _strip_undefined(c, val_t)
 		}
 	}
@@ -864,10 +875,14 @@ get_index_value_of_mapped_type :: proc(
 		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
 			// Homomorphic array/tuple mapped type (`{ [I in keyof K]: F<K[I]> }` where `K extends unknown[]`):
 			// numeric indexing resolves by substituting `I := number` into the template!
+			// Also project string/symbol/explicit-number index signatures when the non-nullish base
+			// constraint of `hs` (e.g. `T extends Maybe<AnyObject>`) exposes one (P15).
 			kf := ct.store_flags(&c.store, key_type)
+			base_hs := get_base_constraint_type(c, hs)
+			non_null_base := _strip_null_undefined(c, base_hs)
 			if ((kf & ct.TYPE_FLAGS_NUMBER_LIKE) != {}) || _is_numeric_string_template_type(c, key_type) {
-				base_hs := get_base_constraint_type(c, hs)
-				if is_arr_tup, _ := _is_array_or_tuple_like(c, base_hs); is_arr_tup {
+				arr_base := base_hs if base_hs != ct.TYPE_NONE else non_null_base
+				if is_arr_tup, _ := _is_array_or_tuple_like(c, arr_base); is_arr_tup {
 					key_m: ct.Mapper_Id
 					if data.mapper != ct.MAPPER_ID_NONE {
 						key_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, ct.TYPE_NUMBER)
@@ -878,8 +893,37 @@ get_index_value_of_mapped_type :: proc(
 					val_t := instantiate_type(c, data.template_type, key_m)
 					if data.optional_mod == .Add && c.opts.strict_null_checks {
 						val_t, _ = ct.make_union2(&c.store, val_t, ct.TYPE_UNDEFINED)
-					} else if data.optional_mod == .Remove {
-						val_t = _strip_undefined(c, val_t)
+					}
+					return val_t, true, true
+				}
+			}
+			if non_null_base != ct.TYPE_NONE && non_null_base != ct.TYPE_NEVER &&
+				non_null_base != ct.TYPE_UNKNOWN && non_null_base != hs {
+				proj_key := ct.TYPE_NONE
+				if (kf & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+					if _, has_str := get_index_value_of_type(c, non_null_base, ct.TYPE_STRING); has_str {
+						proj_key = ct.TYPE_STRING
+					}
+				} else if (kf & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+					if _, has_num := get_index_value_of_type(c, non_null_base, ct.TYPE_NUMBER, allow_string_fallback = false); has_num {
+						proj_key = ct.TYPE_NUMBER
+					}
+				} else if (kf & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {} {
+					if _, has_sym := get_index_value_of_type(c, non_null_base, ct.TYPE_ES_SYMBOL); has_sym {
+						proj_key = ct.TYPE_ES_SYMBOL
+					}
+				}
+				if proj_key != ct.TYPE_NONE {
+					key_m: ct.Mapper_Id
+					if data.mapper != ct.MAPPER_ID_NONE {
+						key_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, proj_key)
+						key_m, _ = ct.merge_mappers(&c.store, key_m, data.mapper)
+					} else {
+						key_m, _ = ct.make_simple_mapper(&c.store, data.type_param, proj_key)
+					}
+					val_t := instantiate_type(c, data.template_type, key_m)
+					if data.optional_mod == .Add && c.opts.strict_null_checks {
+						val_t, _ = ct.make_union2(&c.store, val_t, ct.TYPE_UNDEFINED)
 					}
 					return val_t, true, true
 				}
@@ -1024,8 +1068,6 @@ get_index_value_of_mapped_type :: proc(
 	val_t := instantiate_type(c, data.template_type, key_mapper)
 	if data.optional_mod == .Add && c.opts.strict_null_checks {
 		val_t, _ = ct.make_union2(&c.store, val_t, ct.TYPE_UNDEFINED)
-	} else if data.optional_mod == .Remove {
-		val_t = _strip_undefined(c, val_t)
 	}
 	return val_t, true, true
 }
@@ -1448,8 +1490,6 @@ eval_mapped_type :: proc(
 				idx_val := val_t
 				if data.optional_mod == .Add && c.opts.strict_null_checks {
 					idx_val, _ = ct.make_union2(&c.store, idx_val, ct.TYPE_UNDEFINED)
-				} else if data.optional_mod == .Remove {
-					idx_val = _strip_undefined(c, idx_val)
 				}
 				merged_idx := false
 				for &existing in c.member_builder.index_infos[mb_mark.indexes_base:] {
@@ -1503,8 +1543,9 @@ eval_mapped_type :: proc(
 			case .Add:
 				pflags += {.Optional}
 			case .Remove:
+				was_optional := .Optional in pflags
 				pflags -= {.Optional}
-				if !c.opts.exact_optional_property_types && prop_val != ct.TYPE_NONE {
+				if was_optional && c.opts.strict_null_checks && !c.opts.exact_optional_property_types && prop_val != ct.TYPE_NONE {
 					prop_val = _strip_undefined(c, prop_val)
 				}
 			}
@@ -1704,8 +1745,6 @@ _eval_homomorphic_mapped_tuple :: proc(c: ^Checker, data: ct.Mapped_Data, tuple_
 			val := instantiate_type(c, data.template_type, key_m)
 			if data.optional_mod == .Add && c.opts.strict_null_checks {
 				val, _ = ct.make_union2(&c.store, val, ct.TYPE_UNDEFINED)
-			} else if data.optional_mod == .Remove {
-				val = _strip_undefined(c, val)
 			}
 			new_elems[i] = val
 			new_flags[i] = {.Rest}
@@ -1733,8 +1772,11 @@ _eval_homomorphic_mapped_tuple :: proc(c: ^Checker, data: ct.Mapped_Data, tuple_
 		case .Add:
 			nf = {.Optional}
 		case .Remove:
+			was_optional := .Optional in ef
 			nf = {.Required}
-			val = _strip_undefined(c, val)
+			if was_optional && c.opts.strict_null_checks && !c.opts.exact_optional_property_types && val != ct.TYPE_NONE {
+				val = _strip_undefined(c, val)
+			}
 		}
 		new_elems[i] = val
 		new_flags[i] = nf
@@ -1757,7 +1799,6 @@ _eval_homomorphic_mapped_array :: proc(c: ^Checker, data: ct.Mapped_Data, orig_r
 			elem, _ = ct.make_union2(&c.store, elem, ct.TYPE_UNDEFINED)
 		}
 	case .Remove:
-		elem = _strip_undefined(c, elem)
 	}
 	new_ro := orig_ro
 	switch data.readonly_mod {
@@ -1830,16 +1871,8 @@ _mapped_key_index_signature_kind :: proc(c: ^Checker, key_id: ct.Type_Id) -> ct.
 				base_key = m
 				continue
 			}
-			if m == ct.TYPE_EMPTY_OBJECT || (.Unknown in mf) {
+			if m == ct.TYPE_EMPTY_OBJECT || (.Unknown in mf) || ct.store_kind(&c.store, m) == .Object {
 				continue
-			}
-			if ct.store_kind(&c.store, m) == .Object {
-				ensure_object_members_resolved(c, m)
-				if obj := ct.store_object(&c.store, m); obj != nil &&
-					len(ct.object_props(&c.store, obj)) == 0 && len(ct.object_call_sigs(&c.store, obj)) == 0 &&
-					len(ct.object_construct_sigs(&c.store, obj)) == 0 && len(ct.object_index_infos(&c.store, obj)) == 0 {
-					continue
-				}
 			}
 			return ct.TYPE_NONE
 		}
@@ -2210,9 +2243,119 @@ _collect_homomorphic_mapped_keys :: proc(
 	}
 }
 
+@(private = "file", require_results)
+_strip_null_undefined :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
+	if id == ct.TYPE_NULL || id == ct.TYPE_UNDEFINED {
+		return ct.TYPE_NEVER
+	}
+	if ct.store_kind(&c.store, id) != .Union {
+		return id
+	}
+	u := ct.store_union(&c.store, id)
+	if u == nil || len(u.types) == 0 {
+		return id
+	}
+	has_nullish := false
+	for m in u.types {
+		if m == ct.TYPE_NULL || m == ct.TYPE_UNDEFINED {
+			has_nullish = true
+			break
+		}
+	}
+	if !has_nullish {
+		return id
+	}
+	k_stack: [16]ct.Type_Id = ---
+	kept, k_heap := _stack_or_heap_alloc(ct.Type_Id, k_stack[:], len(u.types), c.heap_alloc)
+	if len(kept) != len(u.types) {
+		return id
+	}
+	defer if k_heap {
+		delete(kept, c.heap_alloc)
+	}
+	kept_len := 0
+	for m in u.types {
+		if m != ct.TYPE_NULL && m != ct.TYPE_UNDEFINED {
+			kept[kept_len] = m
+			kept_len += 1
+		}
+	}
+	if kept_len == 0 {
+		return ct.TYPE_NEVER
+	}
+	res, _ := ct.make_union(&c.store, kept[:kept_len])
+	return res
+}
+
+@(private = "file", require_results)
+_widen_mapper_to_base_constraints :: proc(c: ^Checker, mapper_id: ct.Mapper_Id, depth: int = 0) -> (ct.Mapper_Id, bool) {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 8 {
+		return mapper_id, false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return mapper_id, false
+	}
+	md := m^
+	#partial switch md.kind {
+	case .Simple:
+		m_src := ct.Type_Id(md.a)
+		m_tgt := ct.Type_Id(md.b)
+		if _is_instantiable_type(c, m_tgt) {
+			bt := get_base_constraint_type(c, m_tgt)
+			if bt != ct.TYPE_NONE && bt != m_tgt && bt != ct.TYPE_UNKNOWN && bt != ct.TYPE_ERROR {
+				res, _ := ct.make_simple_mapper(&c.store, m_src, bt)
+				return res, true
+			}
+		}
+	case .Array:
+		m_srcs := ct.store_type_list(&c.store, ct.Type_List_Id(md.a))
+		m_tgts := ct.store_type_list(&c.store, ct.Type_List_Id(md.b))
+		if len(m_srcs) > 0 && len(m_srcs) == len(m_tgts) {
+			s_stack: [8]ct.Type_Id = ---
+			t_stack: [8]ct.Type_Id = ---
+			srcs, s_heap := _stack_or_heap_copy(m_srcs, s_stack[:], c.heap_alloc)
+			tgts, t_heap := _stack_or_heap_copy(m_tgts, t_stack[:], c.heap_alloc)
+			defer {
+				if s_heap {
+					delete(srcs, c.heap_alloc)
+				}
+				if t_heap {
+					delete(tgts, c.heap_alloc)
+				}
+			}
+			if len(srcs) == len(m_srcs) && len(tgts) == len(m_tgts) {
+				changed := false
+				for tgt, ti in tgts {
+					if _is_instantiable_type(c, tgt) {
+						bt := get_base_constraint_type(c, tgt)
+						if bt != ct.TYPE_NONE && bt != tgt && bt != ct.TYPE_UNKNOWN && bt != ct.TYPE_ERROR {
+							tgts[ti] = bt
+							changed = true
+						}
+					}
+				}
+				if changed {
+					res, _ := ct.make_array_mapper(&c.store, srcs, tgts)
+					return res, true
+				}
+			}
+		}
+	case .Composite:
+		ma, ca := _widen_mapper_to_base_constraints(c, ct.Mapper_Id(md.a), depth + 1)
+		mb, cb := _widen_mapper_to_base_constraints(c, ct.Mapper_Id(md.b), depth + 1)
+		if ca || cb {
+			res, _ := ct.merge_mappers(&c.store, ma, mb)
+			return res, true
+		}
+	}
+	return mapper_id, false
+}
+
 // Compute a concrete base constraint for a deferred `.Mapped` type (`Omit<T, K>`, `Pick<T, K>`,
-// `{ [k in keyof T]?: true }`) by substituting constrained free type parameters with their
-// base constraints (guarded by `eval_depth` and `mapped_eval_depth`, skipping recursive mapped types).
+// `{ [k in keyof T]?: true }`, `Required<Update<Base, P>>`) by substituting constrained free
+// type parameters with their base constraints (guarded by `eval_depth` and `mapped_eval_depth`,
+// skipping recursive mapped types).
 // Memoized in `c.cond_base_constraint_memo` (`.Mapped` and `.Conditional` Type_Ids are disjoint).
 @(private = "package", require_results)
 get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
@@ -2242,14 +2385,15 @@ get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Typ
 	defer if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
 		_steady_type_map_put(&c.cond_base_constraint_memo, mapped_id, result)
 	}
-	// Case A: Homomorphic direct `keyof S` (`{ [k in keyof T]?: true }` where `T extends ZodRawShape`).
+	// Case A: Homomorphic direct `keyof S` (`{ [k in keyof T]?: true }` where `T extends ZodRawShape`,
+	// or `Required<Update<Base, P>>` where `P extends Partial<Base>`).
 	if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
 		hs := _unwrap_algebra_wrapper(c, _mapped_resolve_index_target(c, data, idx_t.target))
-		if (ct.store_flags(&c.store, hs) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+		if _is_instantiable_type(c, hs) {
 			base_hs := get_base_constraint_type(c, hs)
 			if base_hs != hs && base_hs != ct.TYPE_NONE && base_hs != ct.TYPE_UNKNOWN &&
 				base_hs != ct.TYPE_ANY && base_hs != ct.TYPE_ERROR &&
-				(ct.store_flags(&c.store, base_hs) & ct.TYPE_FLAGS_INSTANTIABLE) == {} {
+				!_is_instantiable_type(c, base_hs) {
 				all_inst := false
 				if u := ct.store_union(&c.store, base_hs); u != nil && len(u.types) > 0 {
 					all_inst = true
@@ -2261,10 +2405,31 @@ get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Typ
 					}
 				}
 				if !all_inst {
-					res := _eval_homomorphic_mapped_for_source(c, data, base_hs, defer_objects = true)
+					widened_data := data
+					widened_data.mapper, _ = _widen_mapper_to_base_constraints(c, data.mapper)
+					res := _eval_homomorphic_mapped_for_source(c, widened_data, base_hs, defer_objects = true)
 					if res != ct.TYPE_NONE && res != ct.TYPE_ERROR && res != mapped_id {
 						result = res
 					}
+				}
+			}
+		} else if data.mapper != ct.MAPPER_ID_NONE {
+			if base_mapper, m_changed := _widen_mapper_to_base_constraints(c, data.mapper); m_changed {
+				sub_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+					decl            = data.decl,
+					origin          = data.origin,
+					type_param      = data.type_param,
+					constraint_type = data.constraint_type,
+					name_type       = ct.TYPE_NONE,
+					template_type   = data.template_type,
+					mapper          = base_mapper,
+					readonly_mod    = data.readonly_mod,
+					optional_mod    = data.optional_mod,
+					is_recursive    = data.is_recursive,
+				})
+				res := eval_mapped_type_or_defer(c, sub_id, hs, true)
+				if res != ct.TYPE_NONE && res != ct.TYPE_ERROR && res != mapped_id {
+					result = res
 				}
 			}
 		}
@@ -2272,7 +2437,7 @@ get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Typ
 	}
 
 	// Case B: Non-direct-`keyof` deferred mapped types (`Omit<TSchema, '~standard'>`,
-	// `Omit<InferIssue<T>, 'input' | 'received'>`, `Pick<T, K>`):
+	// `Omit<InferIssue<T>, 'input' | 'received'>`, `Pick<T, K>`, `Update<Base, P>`):
 	// resolve guaranteed keys via `_resolve_mapped_constraint_known_keys` and substitute
 	// constrained mapper targets with their base constraints.
 	con := data.constraint_type
@@ -2282,63 +2447,22 @@ get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Typ
 	if ct.store_kind(&c.store, con) == .Conditional {
 		con = eval_conditional_type(c, con)
 	}
-	if (ct.store_flags(&c.store, con) & ct.TYPE_FLAGS_INSTANTIABLE) == {} && ct.store_kind(&c.store, con) != .Intersection {
-		return mapped_id
-	}
-	base_con := _resolve_mapped_constraint_known_keys(c, con, 0)
-	if base_con == ct.TYPE_NONE || base_con == con || base_con == ct.TYPE_NEVER || base_con == ct.TYPE_ERROR ||
-		(ct.store_flags(&c.store, base_con) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-		return mapped_id
-	}
-
-	// Widen instantiable targets inside `data.mapper` to their base constraints so `T[P]` resolves cleanly.
-	base_mapper := data.mapper
-	if data.mapper != ct.MAPPER_ID_NONE {
-		if m := ct.store_mapper(&c.store, data.mapper); m != nil {
-			#partial switch m.kind {
-			case .Simple:
-				m_src := ct.Type_Id(m.a)
-				m_tgt := ct.Type_Id(m.b)
-				if (ct.store_flags(&c.store, m_tgt) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-					bt := get_base_constraint_type(c, m_tgt)
-					if bt != ct.TYPE_NONE && bt != m_tgt && bt != ct.TYPE_UNKNOWN && bt != ct.TYPE_ERROR {
-						base_mapper, _ = ct.make_simple_mapper(&c.store, m_src, bt)
-					}
-				}
-			case .Array:
-				m_srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
-				m_tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
-				if len(m_srcs) > 0 && len(m_srcs) == len(m_tgts) {
-					s_stack: [8]ct.Type_Id = ---
-					t_stack: [8]ct.Type_Id = ---
-					srcs, s_heap := _stack_or_heap_copy(m_srcs, s_stack[:], c.heap_alloc)
-					tgts, t_heap := _stack_or_heap_copy(m_tgts, t_stack[:], c.heap_alloc)
-					defer {
-						if s_heap {
-							delete(srcs, c.heap_alloc)
-						}
-						if t_heap {
-							delete(tgts, c.heap_alloc)
-						}
-					}
-					if len(srcs) == len(m_srcs) && len(tgts) == len(m_tgts) {
-						changed := false
-						for tgt, ti in tgts {
-							if (ct.store_flags(&c.store, tgt) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-								bt := get_base_constraint_type(c, tgt)
-								if bt != ct.TYPE_NONE && bt != tgt && bt != ct.TYPE_UNKNOWN && bt != ct.TYPE_ERROR {
-									tgts[ti] = bt
-									changed = true
-								}
-							}
-						}
-						if changed {
-							base_mapper, _ = ct.make_array_mapper(&c.store, srcs, tgts)
-						}
-					}
-				}
-			}
+	base_mapper, mapper_widened := _widen_mapper_to_base_constraints(c, data.mapper)
+	con_needs_resolve := _is_instantiable_type(c, con) || ct.store_kind(&c.store, con) == .Intersection
+	base_con := con
+	if con_needs_resolve {
+		resolved_con := _resolve_mapped_constraint_known_keys(c, con, 0)
+		if resolved_con == ct.TYPE_NEVER {
+			result = ct.TYPE_EMPTY_OBJECT
+			return result
 		}
+		if resolved_con == ct.TYPE_NONE || resolved_con == con || resolved_con == ct.TYPE_ERROR ||
+			_is_instantiable_type(c, resolved_con) {
+			return mapped_id
+		}
+		base_con = resolved_con
+	} else if !mapper_widened {
+		return mapped_id
 	}
 
 	base_homo := ct.TYPE_NONE
@@ -2348,6 +2472,16 @@ get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Typ
 			base_homo = bh
 		} else {
 			base_homo = hs
+		}
+	} else if data.origin != ct.TYPE_NONE {
+		if omd := ct.store_mapped(&c.store, data.origin); omd != nil {
+			if oidx := ct.store_index_type(&c.store, omd.constraint_type); oidx != nil {
+				hs_orig := instantiate_type(c, oidx.target, base_mapper) if base_mapper != ct.MAPPER_ID_NONE else oidx.target
+				if hs_orig != ct.TYPE_NONE && hs_orig != ct.TYPE_UNKNOWN && hs_orig != ct.TYPE_ERROR {
+					bh := get_base_constraint_type(c, hs_orig)
+					base_homo = bh if (bh != ct.TYPE_NONE && bh != ct.TYPE_UNKNOWN && bh != ct.TYPE_ERROR) else hs_orig
+				}
+			}
 		}
 	}
 	if base_con == data.constraint_type && base_mapper == data.mapper {

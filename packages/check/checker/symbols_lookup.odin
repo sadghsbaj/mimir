@@ -403,6 +403,97 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 	return mapper
 }
 
+// Cached well-known `Object` and `Function` interface types (avoids repeated symbol
+// resolution and `ensure_object_members_resolved` checks on every property miss).
+@(private = "package", require_results)
+_get_global_object_type :: #force_inline proc(c: ^Checker) -> ct.Type_Id {
+	if c.global_object_type != ct.TYPE_NONE {
+		return c.global_object_type
+	}
+	_ensure_globals_cached(c)
+	if c.global_object_sym == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+	if obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR {
+		ensure_object_members_resolved(c, obj_t)
+		if oh := ct.store_header(&c.store, obj_t); oh != nil && (.Members_Resolved in oh.object_flags) {
+			c.global_object_type = obj_t
+		}
+	}
+	return obj_t
+}
+
+@(private = "package", require_results)
+_get_global_function_type :: #force_inline proc(c: ^Checker) -> ct.Type_Id {
+	if c.global_function_type != ct.TYPE_NONE {
+		return c.global_function_type
+	}
+	_ensure_globals_cached(c)
+	if c.global_function_sym == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
+	if fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR {
+		ensure_object_members_resolved(c, fn_t)
+		if fh := ct.store_header(&c.store, fn_t); fh != nil && (.Members_Resolved in fh.object_flags) {
+			c.global_function_type = fn_t
+		}
+	}
+	return fn_t
+}
+
+// Compute the apparent element type of a tuple for `Array<Elem>` / `ReadonlyArray<Elem>`
+// method lookup and `tuple[number]` indexing, preserving `T[number]` for variadic generic
+// `Type_Parameter` elements `[...T]` instead of eagerly collapsing to `T`'s constraint.
+@(private = "package", require_results)
+_tuple_apparent_element_type :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Type_Id {
+	tup := ct.store_tuple(&c.store, tuple_id)
+	if tup == nil || len(tup.elem_types) == 0 {
+		return ct.TYPE_NEVER
+	}
+	has_variadic_tp := false
+	for et, i in tup.elem_types {
+		if (.Variadic in tup.elem_flags[i]) && ct.store_kind(&c.store, et) == .Type_Parameter {
+			has_variadic_tp = true
+			break
+		}
+	}
+	if !has_variadic_tp {
+		return _tuple_element_union(c, tuple_id)
+	}
+	elem_types := tup.elem_types
+	elem_flags := tup.elem_flags
+	elems_stack: [16]ct.Type_Id = ---
+	elems, elems_heap := _stack_or_heap_alloc(ct.Type_Id, elems_stack[:], len(elem_types), c.heap_alloc)
+	if len(elems) != len(elem_types) {
+		return ct.TYPE_ANY
+	}
+	defer if elems_heap {
+		delete(elems, c.heap_alloc)
+	}
+	for et, i in elem_types {
+		ef := elem_flags[i]
+		t := et
+		if .Variadic in ef {
+			if ct.store_kind(&c.store, et) == .Type_Parameter {
+				t = eval_indexed_access_type(c, et, ct.TYPE_NUMBER)
+			} else if arr_el, _, is_arr := get_array_element_type(c, et); is_arr {
+				t = arr_el
+			} else if ct.store_kind(&c.store, et) == .Tuple {
+				t = _tuple_apparent_element_type(c, et)
+			} else {
+				t = _unwrap_tuple_rest_elem(c, et, ef, true)
+			}
+		} else if (.Optional in ef) && c.opts.strict_null_checks {
+			t, _ = ct.make_union2(&c.store, t, ct.TYPE_UNDEFINED)
+		}
+		elems[i] = t
+	}
+	u, _ := ct.make_union(&c.store, elems)
+	return u
+}
+
 // Look up property `prop_name` on any type (Object, Union, Intersection, Tuple, Primitive apparent type).
 @(require_results)
 get_property_of_type :: proc(
@@ -579,25 +670,16 @@ _get_property_of_type_with_receiver :: proc(
 				}
 			}
 			if has_sigs {
-				_ensure_globals_cached(c)
-				if c.global_function_sym != binder.SYMBOL_ID_NONE && sym != c.global_function_sym {
-					fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
-					if fn_t != type_id {
-						if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
-							return p, true
-						}
+				if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
+					if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+						return p, true
 					}
 				}
 			}
-			_ensure_globals_cached(c)
-			if c.global_object_sym != binder.SYMBOL_ID_NONE && sym != c.global_object_sym {
-				obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-				if obj_t != type_id {
-					ensure_object_members_resolved(c, obj_t)
-					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-						if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-							return p^, true
-						}
+			if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+				if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+					if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+						return p^, true
 					}
 				}
 			}
@@ -616,25 +698,16 @@ _get_property_of_type_with_receiver :: proc(
 					has_sigs = len(ct.object_call_sigs(&c.store, tobj)) > 0 || len(ct.object_construct_sigs(&c.store, tobj)) > 0
 				}
 				if has_sigs {
-					_ensure_globals_cached(c)
-					if c.global_function_sym != binder.SYMBOL_ID_NONE && sym != c.global_function_sym {
-						fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
-						if fn_t != type_id {
-							if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
-								return p, true
-							}
+					if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
+						if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+							return p, true
 						}
 					}
 				}
-				_ensure_globals_cached(c)
-				if c.global_object_sym != binder.SYMBOL_ID_NONE && sym != c.global_object_sym {
-					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-					if obj_t != type_id {
-						ensure_object_members_resolved(c, obj_t)
-						if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-							if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-								return p^, true
-							}
+				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+							return p^, true
 						}
 					}
 				}
@@ -673,13 +746,9 @@ _get_property_of_type_with_receiver :: proc(
 			has_sigs := len(ct.object_call_sigs(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0
 			// Fallback to global `Function` properties (call/apply/bind) for callables.
 			if has_sigs {
-				_ensure_globals_cached(c)
-				if c.global_function_sym != binder.SYMBOL_ID_NONE && sym != c.global_function_sym {
-					fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
-					if fn_t != type_id {
-						if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
-							return p, true
-						}
+				if fn_t := _get_global_function_type(c); fn_t != ct.TYPE_NONE && fn_t != ct.TYPE_ERROR && fn_t != type_id {
+					if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+						return p, true
 					}
 				}
 			}
@@ -690,15 +759,10 @@ _get_property_of_type_with_receiver :: proc(
 				}
 			}
 			// Fallback to global `Object` prototype methods (toString/valueOf/hasOwnProperty).
-			_ensure_globals_cached(c)
-			if c.global_object_sym != binder.SYMBOL_ID_NONE && sym != c.global_object_sym {
-				obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-				if obj_t != type_id {
-					ensure_object_members_resolved(c, obj_t)
-					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-						if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-							return p^, true
-						}
+			if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+				if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+					if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+						return p^, true
 					}
 				}
 			}
@@ -732,7 +796,7 @@ _get_property_of_type_with_receiver :: proc(
 			}
 		}
 		// Fallback to apparent Array<ElemUnion> / ReadonlyArray<ElemUnion> methods!
-		arr_t := make_array_type(c, _tuple_element_union(c, type_id), is_ro)
+		arr_t := make_array_type(c, _tuple_apparent_element_type(c, type_id), is_ro)
 		return get_property_of_type(c, arr_t, prop_name)
 
 	case .Union:
@@ -935,6 +999,27 @@ _get_property_of_type_with_receiver :: proc(
 			}
 		}
 		if found_len == 0 {
+			// When intersecting an instantiable type (e.g. `this['__outputType']` or `T`) with `{}`
+			// (`NonNullable<...>`), consult the reduced intersection base constraint so
+			// `(T | null | undefined) & {}` strips nullish constituents before property lookup!
+			has_empty_obj := false
+			has_instantiable := false
+			for m in members_copy {
+				mk := ct.store_kind(&c.store, m)
+				if mk == .Indexed_Access || mk == .Type_Parameter || mk == .Substitution || mk == .Conditional {
+					has_instantiable = true
+				} else if _is_empty_non_nullish_object(c, m) {
+					has_empty_obj = true
+				}
+			}
+			if has_empty_obj && has_instantiable && c.eval_depth < MAX_EVAL_DEPTH {
+				bc := get_base_constraint_type(c, type_id)
+				if bc != ct.TYPE_NONE && bc != type_id {
+					c.eval_depth += 1
+					defer c.eval_depth -= 1
+					return _get_property_of_type_with_receiver(c, bc, prop_name, receiver_t)
+				}
+			}
 			return {}, false
 		}
 		if found_len >= 2 && c.opts.strict_null_checks {
@@ -970,15 +1055,10 @@ _get_property_of_type_with_receiver :: proc(
 			}
 			if is_concrete {
 				// Resolved mapped object still inherits global `Object` prototype members (toString/hasOwnProperty).
-				_ensure_globals_cached(c)
-				if c.global_object_sym != binder.SYMBOL_ID_NONE {
-					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-					if obj_t != type_id {
-						ensure_object_members_resolved(c, obj_t)
-						if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-							if op, op_ok := ct.object_find_prop(&c.store, base_o, prop_name); op_ok {
-								return op^, true
-							}
+				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR && obj_t != type_id {
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if op, op_ok := ct.object_find_prop(&c.store, base_o, prop_name); op_ok {
+							return op^, true
 						}
 					}
 				}
@@ -1023,10 +1103,7 @@ _get_property_of_type_with_receiver :: proc(
 			}
 			// `object` (`TYPE_NON_PRIMITIVE_OBJECT`) inherits global `Object` prototype methods (toString/valueOf/hasOwnProperty).
 			if .Non_Primitive in h.flags {
-				_ensure_globals_cached(c)
-				if c.global_object_sym != binder.SYMBOL_ID_NONE {
-					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-					ensure_object_members_resolved(c, obj_t)
+				if obj_t := _get_global_object_type(c); obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR {
 					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
 						if op, op_ok := ct.object_find_prop(&c.store, base_o, prop_name); op_ok {
 							return op^, true

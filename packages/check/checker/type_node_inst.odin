@@ -3208,54 +3208,15 @@ _type_mentions_any_tp_walk :: proc(
 		}
 		for sid in ct.object_call_sigs(&c.store, obj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
-				for tp_id in sig.type_params {
-					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
-						if tp.constraint != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.constraint, tps, depth + 1, visited) {
-							return true
-						}
-						if tp.default_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.default_type, tps, depth + 1, visited) {
-							return true
-						}
-					}
-				}
-				if _type_mentions_any_tp_walk(c, sig.return_type, tps, depth + 1, visited) {
+				if _sig_mentions_any_free_tp_walk(c, sig, tps, depth + 1, visited) {
 					return true
-				}
-				if sig.this_param != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.this_param, tps, depth + 1, visited) {
-					return true
-				}
-				if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.predicate.type_id, tps, depth + 1, visited) {
-					return true
-				}
-				for prm in sig.params {
-					if _type_mentions_any_tp_walk(c, prm.type_id, tps, depth + 1, visited) {
-						return true
-					}
 				}
 			}
 		}
 		for sid in ct.object_construct_sigs(&c.store, obj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
-				for tp_id in sig.type_params {
-					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
-						if tp.constraint != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.constraint, tps, depth + 1, visited) {
-							return true
-						}
-						if tp.default_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.default_type, tps, depth + 1, visited) {
-							return true
-						}
-					}
-				}
-				if _type_mentions_any_tp_walk(c, sig.return_type, tps, depth + 1, visited) {
+				if _sig_mentions_any_free_tp_walk(c, sig, tps, depth + 1, visited) {
 					return true
-				}
-				if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.predicate.type_id, tps, depth + 1, visited) {
-					return true
-				}
-				for prm in sig.params {
-					if _type_mentions_any_tp_walk(c, prm.type_id, tps, depth + 1, visited) {
-						return true
-					}
 				}
 			}
 		}
@@ -3404,6 +3365,92 @@ _mapper_targets_mention_any_tp :: proc(
 	return true
 }
 
+@(private = "file", require_results)
+_sig_mentions_any_free_tp_walk :: proc(
+	c: ^Checker,
+	sig: ^ct.Signature,
+	tps: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+) -> bool {
+	eff_tps := tps
+	eff_visited := visited
+	free_stack: [16]ct.Type_Id = ---
+	free_heap := false
+	free_buf: []ct.Type_Id
+	local_visited: _Type_Visit_Set
+	if len(sig.type_params) > 0 {
+		any_bound := false
+		for tp in tps {
+			for stp in sig.type_params {
+				if tp == stp {
+					any_bound = true
+					break
+				}
+			}
+			if any_bound {
+				break
+			}
+		}
+		if any_bound {
+			free_buf, free_heap = _stack_or_heap_alloc(ct.Type_Id, free_stack[:], len(tps), c.heap_alloc)
+			if len(free_buf) == len(tps) {
+				n_free := 0
+				for tp in tps {
+					is_bound := false
+					for stp in sig.type_params {
+						if tp == stp {
+							is_bound = true
+							break
+						}
+					}
+					if !is_bound {
+						free_buf[n_free] = tp
+						n_free += 1
+					}
+				}
+				if n_free == 0 {
+					if free_heap {
+						delete(free_buf, c.heap_alloc)
+					}
+					return false
+				}
+				eff_tps = free_buf[:n_free]
+				eff_visited = &local_visited
+			}
+		}
+	}
+	defer if free_heap {
+		delete(free_buf, c.heap_alloc)
+	}
+
+	for tp_id in sig.type_params {
+		if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+			if tp.constraint != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.constraint, eff_tps, depth, eff_visited) {
+				return true
+			}
+			if tp.default_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.default_type, eff_tps, depth, eff_visited) {
+				return true
+			}
+		}
+	}
+	if _type_mentions_any_tp_walk(c, sig.return_type, eff_tps, depth, eff_visited) {
+		return true
+	}
+	if sig.this_param != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.this_param, eff_tps, depth, eff_visited) {
+		return true
+	}
+	if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.predicate.type_id, eff_tps, depth, eff_visited) {
+		return true
+	}
+	for prm in sig.params {
+		if _type_mentions_any_tp_walk(c, prm.type_id, eff_tps, depth, eff_visited) {
+			return true
+		}
+	}
+	return false
+}
+
 @(require_results)
 instantiate_signature :: proc(
 	c: ^Checker,
@@ -3512,33 +3559,43 @@ instantiate_signature :: proc(
 		new_tparams = nil
 		changed = true
 	} else if !erase_type_params && len(s.type_params) > 0 {
-		// Clone `s.type_params` whenever a bound type parameter's constraint/default changes under
-		// `mapper_id` OR when `mapper_id`'s targets mention a bound type parameter in `s.type_params`
-		// (capture-avoiding substitution, e.g. `Cons<U>.map<U>` where outer `{ T -> U }` would
-		// otherwise be captured by `map`'s own `<U>`!).
+		// 1. Bound-variable shadowing: if `mapper_id` maps any of `s.type_params`, prepend an
+		//    identity shadow mapper for `s.type_params` ahead of `mapper_id` so outer mappers
+		//    NEVER substitute this signature's own bound type parameters!
+		// 2. Clone `s.type_params` whenever a bound type parameter's constraint/default changes under
+		//    the shadowed mapper OR when `mapper_id`'s targets mention a bound type parameter in
+		//    `s.type_params` (capture-avoiding substitution, e.g. `Cons<U>.map<U>`).
 		has_tp_con_or_target := false
+		mapper_shadows_tp := false
 		for tp in s.type_params {
 			if tpd := ct.store_type_param(&c.store, tp); tpd != nil &&
 				(tpd.constraint != ct.TYPE_NONE || tpd.default_type != ct.TYPE_NONE || tpd.target != ct.TYPE_NONE) {
 				has_tp_con_or_target = true
-				break
+			}
+			if !mapper_shadows_tp && _apply_mapper_to_type_param(c, tp, mapper_id) != tp {
+				mapper_shadows_tp = true
 			}
 		}
 		cap_visited: _Type_Visit_Set
 		mapper_captures_tp := _mapper_targets_mention_any_tp(c, mapper_id, s.type_params, 0, &cap_visited)
-		if has_tp_con_or_target || mapper_captures_tp {
+		if has_tp_con_or_target || mapper_captures_tp || mapper_shadows_tp {
 			orig_tps_for_sig, orig_tp_heap = _stack_or_heap_copy(s.type_params, orig_tp_stack[:], c.heap_alloc)
 			orig_tps := orig_tps_for_sig
+			if mapper_shadows_tp {
+				if sm, sm_err := ct.make_shadow_array_mapper(&c.store, orig_tps, orig_tps); sm_err == nil && sm != ct.MAPPER_ID_NONE {
+					sig_mapper, _ = ct.merge_mappers(&c.store, sm, mapper_id)
+				}
+			}
 			tp_needs_clone := mapper_captures_tp
-			if !tp_needs_clone {
+			if !tp_needs_clone && has_tp_con_or_target {
 				for tp in orig_tps {
 					con := get_type_param_constraint(c, tp)
-					if con != ct.TYPE_NONE && instantiate_type(c, con, mapper_id) != con {
+					if con != ct.TYPE_NONE && instantiate_type(c, con, sig_mapper) != con {
 						tp_needs_clone = true
 						break
 					}
 					if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.default_type != ct.TYPE_NONE &&
-						instantiate_type(c, tpd.default_type, mapper_id) != tpd.default_type {
+						instantiate_type(c, tpd.default_type, sig_mapper) != tpd.default_type {
 						tp_needs_clone = true
 						break
 					}
@@ -3556,10 +3613,8 @@ instantiate_signature :: proc(
 						nt, _ := ct.make_type_param(&c.store, tsym, tname, ct.TYPE_NONE, ct.TYPE_NONE, tthis, tconst)
 						cloned_tparams[i] = nt
 					}
-					shadow_m := ct.MAPPER_ID_NONE
 					if sm, sm_err := ct.make_shadow_array_mapper(&c.store, orig_tps, cloned_tparams); sm_err == nil && sm != ct.MAPPER_ID_NONE {
-						shadow_m = sm
-						sig_mapper, _ = ct.merge_mappers(&c.store, shadow_m, mapper_id)
+						sig_mapper, _ = ct.merge_mappers(&c.store, sm, mapper_id)
 					}
 					for tp, i in orig_tps {
 						con := get_type_param_constraint(c, tp)
@@ -3585,12 +3640,12 @@ instantiate_signature :: proc(
 	defer if params_heap {
 		delete(params_copy, c.heap_alloc)
 	}
-	has_cloned_tps := len(cloned_tparams) > 0 && sig_mapper != mapper_id
+	has_sig_shadow := sig_mapper != mapper_id && len(orig_tps_for_sig) > 0
 	for &p in params_copy {
 		if _should_abort_instantiation(c, hits_before) {
 			return sig_id
 		}
-		pm := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, p.type_id, orig_tps_for_sig)) else mapper_id
+		pm := sig_mapper if (!has_sig_shadow || _type_mentions_any_tp(c, p.type_id, orig_tps_for_sig)) else mapper_id
 		nt := instantiate_type(c, p.type_id, pm)
 		if nt != p.type_id {
 			p.type_id = nt
@@ -3598,19 +3653,19 @@ instantiate_signature :: proc(
 		}
 	}
 
-	this_m := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, s.this_param, orig_tps_for_sig)) else mapper_id
+	this_m := sig_mapper if (!has_sig_shadow || _type_mentions_any_tp(c, s.this_param, orig_tps_for_sig)) else mapper_id
 	new_this := instantiate_type(c, s.this_param, this_m) if s.this_param != ct.TYPE_NONE else ct.TYPE_NONE
 	if new_this != s.this_param {
 		changed = true
 	}
-	ret_m := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, s.return_type, orig_tps_for_sig)) else mapper_id
+	ret_m := sig_mapper if (!has_sig_shadow || _type_mentions_any_tp(c, s.return_type, orig_tps_for_sig)) else mapper_id
 	new_ret := instantiate_type(c, s.return_type, ret_m)
 	if new_ret != s.return_type {
 		changed = true
 	}
 	new_pred := s.predicate
 	if new_pred.type_id != ct.TYPE_NONE {
-		pred_m := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, new_pred.type_id, orig_tps_for_sig)) else mapper_id
+		pred_m := sig_mapper if (!has_sig_shadow || _type_mentions_any_tp(c, new_pred.type_id, orig_tps_for_sig)) else mapper_id
 		nt := instantiate_type(c, new_pred.type_id, pred_m)
 		if nt != new_pred.type_id {
 			new_pred.type_id = nt
@@ -3620,11 +3675,11 @@ instantiate_signature :: proc(
 
 	res_id := sig_id
 	if changed {
-		// If we cloned `type_params` into fresh Type_Ids (`len(cloned_tparams) > 0`),
-		// this signature owns new type parameters that do NOT match `origin_sig.type_params`,
-		// so clear `target`/`mapper` to prevent `_flatten_boundary_mapper` from dropping them!
-		res_target := ct.SIG_ID_NONE if len(cloned_tparams) > 0 else origin_sig
-		res_mapper := ct.MAPPER_ID_NONE if len(cloned_tparams) > 0 else stored_mapper
+		// If we cloned `type_params` into fresh Type_Ids OR applied a bound-variable shadow mapper,
+		// clear `target`/`mapper` to prevent `_flatten_boundary_mapper` from dropping the shadowing!
+		has_custom_mapper := len(cloned_tparams) > 0 || sig_mapper != mapper_id
+		res_target := ct.SIG_ID_NONE if has_custom_mapper else origin_sig
+		res_mapper := ct.MAPPER_ID_NONE if has_custom_mapper else stored_mapper
 		new_id, _ := ct.store_add_signature(&c.store, ct.Signature{
 			type_params         = new_tparams,
 			params              = params_copy,

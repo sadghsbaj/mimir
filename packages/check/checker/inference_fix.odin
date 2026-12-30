@@ -2583,8 +2583,69 @@ _could_contain_type_vars_walk :: proc(
 		return false
 	case .Type_Parameter:
 		return !_id_in_slice(bound_tparams, id)
-	case .Mapped, .Conditional:
+	case .Conditional:
 		return true
+	case .Mapped:
+		md := ct.store_mapped(&c.store, id)
+		if md == nil {
+			return false
+		}
+		if md.resolved_object != ct.TYPE_NONE && md.resolved_object != id {
+			return _could_contain_type_vars_walk(c, md.resolved_object, state, bound_visited, bound_tparams, depth + 1)
+		}
+		// Walk mapper target types with current `bound_tparams` (free outer variables substituted into this mapped type).
+		if md.mapper != ct.MAPPER_ID_NONE {
+			if _could_contain_type_vars_mapper(c, md.mapper, state, bound_visited, bound_tparams, depth + 1) {
+				return true
+			}
+		}
+		// Bind mapper source parameters for `constraint_type`, and additionally `md.type_param` for `name_type` & `template_type`.
+		next_bound_stack: [16]ct.Type_Id = ---
+		next_bound_len := 0
+		for bp in bound_tparams {
+			if next_bound_len < len(next_bound_stack) {
+				next_bound_stack[next_bound_len] = bp
+				next_bound_len += 1
+			} else {
+				state.overflow = true
+				return true
+			}
+		}
+		if md.mapper != ct.MAPPER_ID_NONE {
+			if !_collect_mapper_source_params(c, md.mapper, next_bound_stack[:], &next_bound_len, 0) {
+				state.overflow = true
+				return true
+			}
+		}
+		con_bound_len := next_bound_len
+		if md.type_param != ct.TYPE_NONE {
+			if next_bound_len < len(next_bound_stack) {
+				next_bound_stack[next_bound_len] = md.type_param
+				next_bound_len += 1
+			} else {
+				state.overflow = true
+				return true
+			}
+		}
+		local_bv: _Type_Visit_Set
+		con_bv := &local_bv if con_bound_len > len(bound_tparams) else bound_visited
+		if _could_contain_type_vars_walk(c, md.constraint_type, state, con_bv, next_bound_stack[:con_bound_len], depth + 1) {
+			return true
+		}
+		body_bv := bound_visited
+		local_body_bv: _Type_Visit_Set
+		if next_bound_len > len(bound_tparams) {
+			body_bv = &local_body_bv
+		}
+		if md.name_type != ct.TYPE_NONE &&
+			_could_contain_type_vars_walk(c, md.name_type, state, body_bv, next_bound_stack[:next_bound_len], depth + 1) {
+			return true
+		}
+		if md.template_type != ct.TYPE_NONE &&
+			_could_contain_type_vars_walk(c, md.template_type, state, body_bv, next_bound_stack[:next_bound_len], depth + 1) {
+			return true
+		}
+		return false
 	case .Index:
 		if ix := ct.store_index_type(&c.store, id); ix != nil {
 			return _could_contain_type_vars_walk(c, ix.target, state, bound_visited, bound_tparams, depth + 1)
@@ -2994,8 +3055,117 @@ _param_references_const_param :: proc(
 	return false
 }
 
-// Erase a generic source signature's type parameters to their base constraints (or `unknown`),
-// matching `tsgo`'s `getBaseSignature` during `inferFromSignatures`.
+@(private = "file", require_results)
+_collect_mapper_source_params :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	buf: []ct.Type_Id,
+	count: ^int,
+	depth: int,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE {
+		return true
+	}
+	if depth >= 10 {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return true
+	}
+	switch m.kind {
+	case .Identity:
+		return true
+	case .Simple:
+		src := ct.Type_Id(m.a)
+		if src != ct.TYPE_NONE && !_id_in_slice(buf[:count^], src) {
+			if count^ >= len(buf) {
+				return false
+			}
+			buf[count^] = src
+			count^ += 1
+		}
+		return true
+	case .Array:
+		for src in ct.store_type_list(&c.store, ct.Type_List_Id(m.a)) {
+			if src != ct.TYPE_NONE && !_id_in_slice(buf[:count^], src) {
+				if count^ >= len(buf) {
+					return false
+				}
+				buf[count^] = src
+				count^ += 1
+			}
+		}
+		return true
+	case .Composite, .Merged:
+		return _collect_mapper_source_params(c, ct.Mapper_Id(m.a), buf, count, depth + 1) &&
+			_collect_mapper_source_params(c, ct.Mapper_Id(m.b), buf, count, depth + 1)
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_could_contain_type_vars_mapper :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	state: ^_Type_Var_Check_State,
+	bound_visited: ^_Type_Visit_Set,
+	bound_tparams: []ct.Type_Id,
+	depth: int,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE {
+		return false
+	}
+	if depth >= 16 {
+		state.overflow = true
+		return true
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _could_contain_type_vars_walk(c, ct.Type_Id(m.b), state, bound_visited, bound_tparams, depth + 1)
+	case .Array:
+		for tgt in ct.store_type_list(&c.store, ct.Type_List_Id(m.b)) {
+			if _could_contain_type_vars_walk(c, tgt, state, bound_visited, bound_tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Composite, .Merged:
+		m_b := ct.Mapper_Id(m.b)
+		if _could_contain_type_vars_mapper(c, m_b, state, bound_visited, bound_tparams, depth + 1) {
+			return true
+		}
+		// `m.a`'s target types will subsequently be mapped by `m.b`, so `m.b`'s source params are bound when walking `m.a`!
+		b_bound_stack: [16]ct.Type_Id = ---
+		b_bound_len := 0
+		for bp in bound_tparams {
+			if b_bound_len < len(b_bound_stack) {
+				b_bound_stack[b_bound_len] = bp
+				b_bound_len += 1
+			} else {
+				state.overflow = true
+				return true
+			}
+		}
+		if !_collect_mapper_source_params(c, m_b, b_bound_stack[:], &b_bound_len, 0) {
+			state.overflow = true
+			return true
+		}
+		local_bv: _Type_Visit_Set
+		next_bv := &local_bv if b_bound_len > len(bound_tparams) else bound_visited
+		return _could_contain_type_vars_mapper(c, ct.Mapper_Id(m.a), state, next_bv, b_bound_stack[:b_bound_len], depth + 1)
+	}
+	return false
+}
+
+// Erase a generic source signature's type parameters to their base constraints (or `any` when unconstrained,
+// matching `tsgo`'s `getErasedSignature` so unconstrained generic params never pollute inference with `unknown`).
 @(private = "package", require_results)
 _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig_Id {
 	sig := ct.store_signature(&c.store, sig_id)
@@ -3056,7 +3226,7 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 			}
 			reps[i] = con
 		} else {
-			reps[i] = ct.TYPE_UNKNOWN
+			reps[i] = ct.TYPE_ANY
 		}
 	}
 	mapper, m_err := ct.make_array_mapper(&c.store, tps, reps)
@@ -3067,7 +3237,7 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 }
 
 // Erase a generic target signature's local type parameters (that are not active inference targets)
-// to `unknown`, matching `tsgo`'s `getErasedSignature` during `inferFromSignatures`.
+// to `any`, matching `tsgo`'s `getErasedSignature` during `inferFromSignatures`.
 @(private = "package", require_results)
 _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Inference_Info) -> ct.Sig_Id {
 	sig := ct.store_signature(&c.store, sig_id)
@@ -3098,7 +3268,7 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 		}
 		if n < len(locals) {
 			locals[n] = tp
-			reps[n] = ct.TYPE_UNKNOWN
+			reps[n] = ct.TYPE_ANY
 			n += 1
 		}
 	}
@@ -3437,6 +3607,79 @@ _unwrap_generic_contextual_return_for_pass0 :: proc(
 	return obj_id
 }
 
+// Return true iff `arg_t` is a single-signature generic function value passed against a
+// single-signature non-generic callable `pt` whose parameter types reference at least one
+// unfixed outer inference target in `infos` (so instantiating `arg_t` should be deferred until
+// after Pass 1 + empty variadic rest inference finishes!).
+@(private = "package", require_results)
+_should_defer_generic_fn_arg :: proc(
+	c: ^Checker,
+	arg_t: ct.Type_Id,
+	pt: ct.Type_Id,
+	infos: []Inference_Info,
+) -> bool {
+	if arg_t < ct.TYPE_FIRST_DYNAMIC || pt < ct.TYPE_FIRST_DYNAMIC || len(infos) == 0 {
+		return false
+	}
+	if ct.store_kind(&c.store, arg_t) != .Object || ct.store_kind(&c.store, pt) != .Object {
+		return false
+	}
+	if !could_contain_type_variables(c, pt) {
+		return false
+	}
+	// Preserve lazy member materialization on unmaterialized generic references.
+	if ah := ct.store_header(&c.store, arg_t); ah != nil && (.Members_Resolved not_in ah.object_flags) &&
+		((.Reference in ah.object_flags) || (.Instantiated in ah.object_flags)) {
+		if raw_aobj := ct.store_object(&c.store, arg_t); raw_aobj != nil && raw_aobj.target != ct.TYPE_NONE {
+			ensure_object_members_resolved(c, raw_aobj.target)
+			if tobj := ct.store_object(&c.store, raw_aobj.target); tobj != nil {
+				tcalls := ct.object_call_sigs(&c.store, tobj)
+				if len(tcalls) != 1 {
+					return false
+				}
+				if tsig := ct.store_signature(&c.store, tcalls[0]); tsig == nil || len(tsig.type_params) == 0 {
+					return false
+				}
+			}
+		}
+	}
+	ensure_object_members_resolved(c, arg_t)
+	aobj := ct.store_object(&c.store, arg_t)
+	if aobj == nil {
+		return false
+	}
+	acalls := ct.object_call_sigs(&c.store, aobj)
+	if len(acalls) != 1 {
+		return false
+	}
+	asig := ct.store_signature(&c.store, acalls[0])
+	if asig == nil || len(asig.type_params) == 0 {
+		return false
+	}
+	ensure_object_members_resolved(c, pt)
+	pobj := ct.store_object(&c.store, pt)
+	if pobj == nil {
+		return false
+	}
+	pcalls := ct.object_call_sigs(&c.store, pobj)
+	if len(pcalls) != 1 {
+		return false
+	}
+	psig := ct.store_signature(&c.store, pcalls[0])
+	if psig == nil || len(psig.type_params) > 0 {
+		return false
+	}
+	if psig.this_param != ct.TYPE_NONE && _type_mentions_any_info(c, psig.this_param, infos, 0) {
+		return true
+	}
+	for p in psig.params {
+		if _type_mentions_any_info(c, p.type_id, infos, 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // When passing a generic function value (e.g. `list: <T>(a: T) => T[]`, `box`, `zip`) to a
 // higher-order generic call whose Pass 0 / Pass 1 already supplied concrete/rigid types for
 // the callback's parameter types (e.g. `compose(list, box)` under `<T>(x: T) => Box<T[]>`),
@@ -3505,6 +3748,9 @@ _try_instantiate_generic_fn_arg_with_partial_ctx :: proc(
 		return ct.TYPE_NONE, false
 	}
 	// Require all target params to be free of unfixed outer inference variables.
+	if psig.this_param != ct.TYPE_NONE && _type_mentions_any_info(c, psig.this_param, infos, 0) {
+		return ct.TYPE_NONE, false
+	}
 	for p in psig.params {
 		if _type_mentions_any_info(c, p.type_id, infos, 0) {
 			return ct.TYPE_NONE, false

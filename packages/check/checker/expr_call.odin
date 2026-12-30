@@ -1192,9 +1192,57 @@ _combine_union_or_inter_signatures :: proc(
 		}
 	}
 
+	combined_pred: ct.Type_Predicate_Info
+	if is_union && n > 0 {
+		first_sig := ct.store_signature(&c.store, sigs[0])
+		if first_sig != nil && first_sig.predicate.kind != .None {
+			pred_kind := first_sig.predicate.kind
+			pred_param_idx := first_sig.predicate.param_index
+			pred_param_name := first_sig.predicate.param_name
+			pred_has_type := first_sig.predicate.type_id != ct.TYPE_NONE
+			pred_compat := true
+			pred_types_buf: [32]ct.Type_Id
+			pred_types_n := 0
+			for i in 0 ..< n {
+				sig := ct.store_signature(&c.store, sigs[i])
+				if sig == nil || sig.predicate.kind != pred_kind {
+					pred_compat = false
+					break
+				}
+				if (pred_kind == .Identifier || pred_kind == .Asserts_Identifier) && sig.predicate.param_index != pred_param_idx {
+					pred_compat = false
+					break
+				}
+				if (sig.predicate.type_id != ct.TYPE_NONE) != pred_has_type {
+					pred_compat = false
+					break
+				}
+				if pred_has_type {
+					pt := sig.predicate.type_id
+					if tparam_mappers[i] != ct.MAPPER_ID_NONE {
+						pt = instantiate_type(c, pt, tparam_mappers[i])
+					}
+					pred_types_buf[pred_types_n] = pt
+					pred_types_n += 1
+				}
+			}
+			if pred_compat {
+				combined_pred = ct.Type_Predicate_Info{
+					param_index = pred_param_idx,
+					param_name  = pred_param_name,
+					kind        = pred_kind,
+				}
+				if pred_has_type && pred_types_n > 0 {
+					combined_pred.type_id, _ = ct.make_union(&c.store, pred_types_buf[:pred_types_n])
+				}
+			}
+		}
+	}
+
 	synth_sid, add_err := ct.store_add_signature(&c.store, ct.Signature{
 		type_params   = tp_snap,
 		params        = params,
+		predicate     = combined_pred,
 		this_param    = combined_this,
 		return_type   = combined_ret,
 		min_arg_count = combined_min_args,
