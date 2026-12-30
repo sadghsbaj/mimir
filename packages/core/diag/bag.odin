@@ -187,7 +187,7 @@ bag_has_fatal :: proc "contextless" (b: ^Diag_Bag) -> bool {
 	return false
 }
 
-// Stable, in-place, zero-allocation sort by (source_id, span.start, span.end, severity, code, tag).
+// Stable, in-place, zero-allocation sort by (source_id, span.start, span.end, severity, code, tag, found, expected).
 bag_sort :: proc(b: ^Diag_Bag) {
 	if b == nil || len(b.items) <= 1 {
 		return
@@ -195,7 +195,7 @@ bag_sort :: proc(b: ^Diag_Bag) {
 	slice.sort_by(b.items[:], diag_less)
 }
 
-// Sort and deduplicate identical (source_id, span, code, tag) records in-place, updating counts.
+// Sort and deduplicate identical (source_id, span, code, tag, found, expected) records in-place, updating counts.
 bag_sort_and_dedup :: proc(b: ^Diag_Bag) {
 	if b == nil || len(b.items) <= 1 {
 		return
@@ -209,7 +209,9 @@ bag_sort_and_dedup :: proc(b: ^Diag_Bag) {
 		if prev.source_id == cur.source_id &&
 			prev.span == cur.span &&
 			prev.code == cur.code &&
-			prev.tag == cur.tag {
+			prev.tag == cur.tag &&
+			prev.found == cur.found &&
+			prev.expected == cur.expected {
 			if b.owns_cloned_strings {
 				diag_destroy_cloned(cur, b.allocator)
 			}
@@ -305,7 +307,13 @@ diag_less :: proc(a, b: Diagnostic) -> bool {
 	if a.code != b.code {
 		return a.code < b.code
 	}
-	return a.tag < b.tag
+	if a.tag != b.tag {
+		return a.tag < b.tag
+	}
+	if a.found != b.found {
+		return a.found < b.found
+	}
+	return a.expected < b.expected
 }
 
 @(private = "file")

@@ -1,8 +1,10 @@
 #+vet explicit-allocators
 package checker
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
+import "core:simd"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -1376,7 +1378,7 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 		return
 	}
 	f := binder.get_file(c.pb, file_id)
-	if f != nil && f.sf != nil && strings.index_byte(f.sf.text, '@') >= 0 && strings.contains(f.sf.text, "@ts-") {
+	if f != nil && f.sf != nil && _has_ts_suppression_marker(f.sf.text) {
 		_apply_ts_comment_directives_for_file(c.prog, c.diags, f.sf.text, f.sf.id, f.sf.desc.base_offset, diag_start, c.heap_alloc)
 	}
 }
@@ -2017,6 +2019,79 @@ _is_regex_prefix_keyword :: proc "contextless" (word: string) -> bool {
 	return false
 }
 
+// Single-pass SIMD scan returning true iff `src` contains `"@ts-ignore"` or `"@ts-expect-error"`.
+// Matches `'@'` at `pos` paired with `'-'` at `pos + 3` across 32-byte chunks so JSDoc-heavy
+// files (`@param`, `@returns`, `@example`, `@type`, `@throws`) hit zero scalar fallbacks.
+@(private = "package", require_results)
+_has_ts_suppression_marker :: proc "contextless" (src: string) -> bool {
+	n := len(src)
+	if n < 10 {
+		return false
+	}
+	raw := raw_data(src)
+	v_at32 := simd.u8x32('@')
+	v_dash32 := simd.u8x32('-')
+
+	i := 0
+	for i + 35 <= n {
+		c0 := intrinsics.unaligned_load((^simd.u8x32)(raw[i:]))
+		c3 := intrinsics.unaligned_load((^simd.u8x32)(raw[i + 3:]))
+		eq := simd.lanes_eq(c0, v_at32) & simd.lanes_eq(c3, v_dash32)
+		mask := transmute(u32)simd.extract_msbs(eq)
+		for mask != 0 {
+			bit := intrinsics.count_trailing_zeros(mask)
+			mask &= mask - 1
+			pos := i + int(bit)
+			if raw[pos + 1] == 't' && raw[pos + 2] == 's' {
+				if pos + 10 <= n && src[pos + 4:pos + 10] == "ignore" {
+					return true
+				}
+				if pos + 16 <= n && src[pos + 4:pos + 16] == "expect-error" {
+					return true
+				}
+			}
+		}
+		i += 32
+	}
+
+	v_at16 := simd.u8x16('@')
+	v_dash16 := simd.u8x16('-')
+	for i + 19 <= n {
+		c0 := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
+		c3 := intrinsics.unaligned_load((^simd.u8x16)(raw[i + 3:]))
+		eq := simd.lanes_eq(c0, v_at16) & simd.lanes_eq(c3, v_dash16)
+		mask := transmute(u16)simd.extract_msbs(eq)
+		for mask != 0 {
+			bit := intrinsics.count_trailing_zeros(mask)
+			mask &= mask - 1
+			pos := i + int(bit)
+			if raw[pos + 1] == 't' && raw[pos + 2] == 's' {
+				if pos + 10 <= n && src[pos + 4:pos + 10] == "ignore" {
+					return true
+				}
+				if pos + 16 <= n && src[pos + 4:pos + 16] == "expect-error" {
+					return true
+				}
+			}
+		}
+		i += 16
+	}
+
+	limit := n - 10
+	for i <= limit {
+		if raw[i] == '@' && raw[i + 3] == '-' && raw[i + 1] == 't' && raw[i + 2] == 's' {
+			if src[i + 4:i + 10] == "ignore" {
+				return true
+			}
+			if i + 16 <= n && src[i + 4:i + 16] == "expect-error" {
+				return true
+			}
+		}
+		i += 1
+	}
+	return false
+}
+
 // Post-check pass over ALL eligible checkable user files in `prog` applying
 // `// @ts-ignore` and `// @ts-expect-error` directives across the complete diagnostic bag
 // (including cross-file diagnostics emitted lazily while checking another file or worker).
@@ -2040,8 +2115,8 @@ _apply_ts_comment_directives_for_program :: proc(
 			continue
 		}
 		src := meta.sf.text
-		// O(1) SIMD fast path: skip files without `@ts-` with ZERO allocations!
-		if strings.index_byte(src, '@') < 0 || !strings.contains(src, "@ts-") {
+		// Single-pass SIMD fast path: skip files without `@ts-ignore` / `@ts-expect-error` with ZERO allocations!
+		if !_has_ts_suppression_marker(src) {
 			continue
 		}
 		if _has_ts_nocheck_directive(src) {
@@ -2359,13 +2434,30 @@ _apply_ts_comment_directives_for_file :: proc(
 		return
 	}
 
-	// Mark any `@ts-expect-error` satisfied by a read-only parser/binder diagnostic in `prog.diags`.
+	// Mark any `@ts-expect-error` satisfied by a read-only parser/binder diagnostic in `prog.diags`
+	// or by a program-level diagnostic already suppressed during program load (e.g. TS2307).
 	if prog != nil {
 		for &pd in prog.diags.items {
 			if pd.source_id != src_id {
 				continue
 			}
 			local_off := pd.span.start - base_offset if pd.span.start >= base_offset else 0
+			d_line := _line_of_local_offset(line_starts[:], local_off)
+			for line := int(d_line) - 1; line >= 0; line -= 1 {
+				if dir := _find_directive_on_line(directives[:], u32(line)); dir != nil {
+					dir.used = true
+					break
+				}
+				if !line_is_trivia[line] {
+					break
+				}
+			}
+		}
+		for sd in prog.suppressed_diags {
+			if sd.source_id != src_id {
+				continue
+			}
+			local_off := sd.span.start - base_offset if sd.span.start >= base_offset else 0
 			d_line := _line_of_local_offset(line_starts[:], local_off)
 			for line := int(d_line) - 1; line >= 0; line -= 1 {
 				if dir := _find_directive_on_line(directives[:], u32(line)); dir != nil {

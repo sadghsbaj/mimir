@@ -19,13 +19,16 @@ MIN_WORKER_MEMORY_BUDGET :: uint(128 * mem.Megabyte)
 MAX_WORKER_MEMORY_BUDGET :: uint(512 * mem.Megabyte)
 DEFAULT_WORKER_MEMORY_BUDGET :: MAX_WORKER_MEMORY_BUDGET
 
-// Gate-safe auto-scaling thresholds (Red-Team P1-2):
+// Gate-safe auto-scaling thresholds (Red-Team P1-2 + Wave-3 Perf-5):
 // - Flat projects below `AUTO_SCALE_MIN_FILES` (e.g. `modern_200`) stay capped at <= 4 workers
 //   to avoid extra per-worker arena/prelude overhead and RSS growth.
-// - Large (`>= 256` files) or generic-dense / extreme-weight repos scale cleanly up to 8 workers.
+// - Medium-generic repos (`>= 12` generic/type-algebra files AND `>= 10%` density, e.g. `tanstack-table`,
+//   `zod`, `hono`) scale up to `min(physical_cores, max(4, file_count / 20))` workers.
+// - Large (`>= 256` files) or generic-dense / extreme-weight repos scale cleanly up to physical cores
+//   (capped at `AUTO_SCALE_MAX_WORKERS`), avoiding SMT oversubscription on 6-core/12-thread CPUs.
 AUTO_SCALE_MIN_FILES :: 256
 AUTO_SCALE_MAX_WORKERS :: 8
-AUTO_SCALE_HEAVY_GENERIC_FILES :: 20
+AUTO_SCALE_HEAVY_GENERIC_FILES :: 12
 AUTO_SCALE_EXTREME_WEIGHT :: 600_000.0
 
 Check_Pool_Options :: struct {
@@ -201,7 +204,7 @@ default_worker_count :: proc "contextless" (
 	}
 
 	// Only scale past 4 workers below 256 files when the repo has genuinely dense
-	// type-level algebra (>= 20 files AND >= 10% of files) or extreme AST weight.
+	// type-level algebra / generic composition (>= 12 files AND >= 10% of files) or extreme AST weight.
 	// Flat 200-file projects (`modern_200`, 1 generic file = 0.5%) stay strictly at <= 4 workers.
 	is_generic_dense := generic_heavy_files >= AUTO_SCALE_HEAVY_GENERIC_FILES && generic_heavy_files * 10 >= file_count
 	is_extreme_weight := total_weight >= AUTO_SCALE_EXTREME_WEIGHT
@@ -1052,7 +1055,12 @@ _compute_file_base_weight :: proc "contextless" (meta: program.Program_File_Meta
 		}
 		ext := pk & _EXTRA_GENERIC_KINDS
 		if ext != {} {
-			if .Ts_Type_Parameter_Declaration in ext { mult += 0.15 }
+			if .Ts_Type_Parameter_Declaration in ext {
+				mult += 0.15
+				if .Ts_Intersection_Type in ext || .Ts_Indexed_Access_Type in ext {
+					is_generic_algebra = true
+				}
+			}
 			if .Ts_Indexed_Access_Type in ext        { mult += 0.15 }
 			if .Ts_Intersection_Type in ext          { mult += 0.10 }
 			if .Ts_This_Type in ext                  { mult += 0.15 }
@@ -1060,6 +1068,82 @@ _compute_file_base_weight :: proc "contextless" (meta: program.Program_File_Meta
 	}
 
 	return max(node_w + text_w + body_w, 1.0) * mult, is_generic_algebra
+}
+
+@(private = "file")
+_cached_physical_cores: int
+
+// Parse a Linux sysfs cpulist string (e.g. `"0,6"`, `"0-1"`, `"0,2,4,6"`) into the number of CPUs listed.
+@(private = "package", require_results)
+_parse_cpulist_count :: proc "contextless" (s: string) -> int {
+	count := 0
+	i := 0
+	n := len(s)
+	for i < n {
+		for i < n && (s[i] == ',' || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return 0
+		}
+		a := 0
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			a = a * 10 + int(s[i] - '0')
+			i += 1
+		}
+		if i < n && s[i] == '-' {
+			i += 1
+			if i >= n || s[i] < '0' || s[i] > '9' {
+				return 0
+			}
+			b := 0
+			for i < n && s[i] >= '0' && s[i] <= '9' {
+				b = b * 10 + int(s[i] - '0')
+				i += 1
+			}
+			if b < a {
+				return 0
+			}
+			count += (b - a) + 1
+		} else {
+			count += 1
+		}
+	}
+	return count
+}
+
+// Detect physical CPU core count to avoid SMT oversubscription (e.g. spawning 8 checker workers
+// on a 6-core/12-thread CPU wastes cycles and +6 MiB RSS on cold Type_Store materialization).
+// Cached atomically once per process; falls back cleanly to `os.get_processor_core_count()`.
+@(private = "package", require_results)
+_detect_physical_core_count :: proc() -> int {
+	if cached := sync.atomic_load_explicit(&_cached_physical_cores, .Acquire); cached > 0 {
+		return cached
+	}
+	logical := os.get_processor_core_count()
+	physical := logical
+	when ODIN_OS == .Linux {
+		if logical > 1 {
+			if f, open_err := os.open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list"); open_err == nil {
+				defer os.close(f)
+				buf: [128]u8 = ---
+				if n, read_err := os.read(f, buf[:]); (read_err == nil || read_err == .EOF) && n > 0 {
+					siblings := _parse_cpulist_count(string(buf[:n]))
+					if siblings >= 2 && logical >= siblings && logical % siblings == 0 {
+						physical = logical / siblings
+					}
+				}
+			}
+		}
+	}
+	if physical <= 0 {
+		physical = DEFAULT_CHECK_FALLBACK_WORKERS
+	}
+	sync.atomic_store_explicit(&_cached_physical_cores, physical, .Release)
+	return physical
 }
 
 @(private = "file", require_results)
@@ -1073,7 +1157,7 @@ _resolve_check_worker_count :: proc(prog: ^program.Program, check_files: []binde
 		return max(n, 1)
 	}
 
-	cores := os.get_processor_core_count()
+	cores := _detect_physical_core_count()
 	total_weight: f64 = 0.0
 	generic_heavy := 0
 	for fid in check_files {

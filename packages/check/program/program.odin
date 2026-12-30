@@ -134,6 +134,13 @@ default_load_config :: proc "contextless" () -> Load_Config {
 @(private = "file")
 _Worker_Arena :: arena.Arena
 
+// Location of a program-level diagnostic suppressed by `@ts-ignore` or `@ts-expect-error`,
+// retained so the typechecker marks matching `@ts-expect-error` directives as used (no TS2578).
+Suppressed_Program_Diag :: struct {
+	source_id: sp.Source_Id,
+	span:      sp.Span,
+}
+
 // Frozen, immutable multi-file TypeScript compilation unit wiring tsconfig, libs, resolver,
 // parser, and Program_Binder together as read-only input for single- or multi-threaded checking.
 Program :: struct {
@@ -147,6 +154,7 @@ Program :: struct {
 	path_to_file:        map[string]binder.File_Id,  // normalized path -> File_Id
 	root_file_ids:       []binder.File_Id,
 	ambient_modules:     []string,
+	suppressed_diags:    []Suppressed_Program_Diag,  // arena-owned locations of suppressed program diags
 	diags:               diag.Diag_Bag,
 	allocator:           mem.Allocator,
 }
@@ -3487,11 +3495,53 @@ _check_invalid_triple_slash_directives :: proc(
 	}
 }
 
+@(private = "file", require_results)
+_text_has_ts_suppression_directive :: proc "contextless" (text: string) -> bool {
+	n := len(text)
+	if n < 10 {
+		return false
+	}
+	limit := n - 10
+	for i := 0; i <= limit; i += 1 {
+		if text[i] == '@' && text[i + 3] == '-' && text[i + 1] == 't' && text[i + 2] == 's' {
+			if text[i + 4:i + 10] == "ignore" {
+				return true
+			}
+			if i + 16 <= n && text[i + 4:i + 16] == "expect-error" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_comment_body_is_ts_suppression :: proc "contextless" (body: string) -> bool {
+	p := 0
+	for p < len(body) && (body[p] == ' ' || body[p] == '\t') {
+		p += 1
+	}
+	rem := body[p:]
+	if len(rem) >= 16 && rem[:16] == "@ts-expect-error" {
+		return true
+	}
+	if len(rem) >= 10 && rem[:10] == "@ts-ignore" {
+		return true
+	}
+	return false
+}
+
 @(private = "file")
 _filter_ts_ignore_program_diags :: proc(p: ^Program) {
 	if p == nil || len(p.diags.items) == 0 {
 		return
 	}
+	suppressed_list: [dynamic]Suppressed_Program_Diag
+	suppressed_init := false
+	defer if suppressed_init {
+		delete(suppressed_list)
+	}
+
 	w := 0
 	for d in p.diags.items {
 		suppressed := false
@@ -3499,8 +3549,9 @@ _filter_ts_ignore_program_diags :: proc(p: ^Program) {
 			for &meta in p.files {
 				if meta.sf != nil && meta.sf.id == d.source_id {
 					text := meta.sf.text
-					if len(text) > 0 && strings.contains(text, "@ts-ignore") {
-						local_off := int(d.span.start)
+					if _text_has_ts_suppression_directive(text) {
+						base_off := meta.sf.desc.base_offset
+						local_off := int(d.span.start - base_off) if d.span.start >= base_off else 0
 						if local_off > len(text) {
 							local_off = len(text)
 						}
@@ -3509,7 +3560,8 @@ _filter_ts_ignore_program_diags :: proc(p: ^Program) {
 						for cur_start > 0 && text[cur_start - 1] != '\n' {
 							cur_start -= 1
 						}
-						// Walk backwards over preceding blank/comment lines for `// @ts-ignore`.
+						// Walk backwards over preceding blank/comment lines for `// @ts-ignore`,
+						// `// @ts-expect-error`, or `/* @ts-ignore / @ts-expect-error */`.
 						scan := cur_start
 						for scan > 0 {
 							prev_end := scan - 1 // '\n'
@@ -3526,13 +3578,59 @@ _filter_ts_ignore_program_diags :: proc(p: ^Program) {
 								continue
 							}
 							if strings.has_prefix(line, "//") {
-								comment_body := strings.trim_space(line[2:])
-								if strings.has_prefix(comment_body, "@ts-ignore") {
+								body_start := 2
+								for body_start < len(line) && line[body_start] == '/' {
+									body_start += 1
+								}
+								if _comment_body_is_ts_suppression(line[body_start:]) {
 									suppressed = true
 									break
 								}
 								scan = prev_start
 								continue
+							}
+							if strings.has_suffix(line, "*/") {
+								inner := line[:len(line) - 2]
+								is_single_line_block := strings.has_prefix(inner, "/*")
+								if is_single_line_block {
+									inner = inner[2:]
+								}
+								k := 0
+								for k < len(inner) && (inner[k] == ' ' || inner[k] == '\t' || inner[k] == '*') {
+									k += 1
+								}
+								if _comment_body_is_ts_suppression(inner[k:]) {
+									suppressed = true
+									break
+								}
+								if is_single_line_block {
+									scan = prev_start
+									continue
+								}
+								// Multi-line block comment without directive on its closing line:
+								// skip up to its opening `/*` line if standalone.
+								scan = prev_start
+								found_open := false
+								for scan > 0 {
+									be := scan - 1
+									if be > 0 && text[be - 1] == '\r' {
+										be -= 1
+									}
+									bs := be
+									for bs > 0 && text[bs - 1] != '\n' {
+										bs -= 1
+									}
+									bline := strings.trim_space(text[bs:be])
+									scan = bs
+									if strings.has_prefix(bline, "/*") {
+										found_open = true
+										break
+									}
+								}
+								if found_open {
+									continue
+								}
+								break
 							}
 							break
 						}
@@ -3552,12 +3650,31 @@ _filter_ts_ignore_program_diags :: proc(p: ^Program) {
 					p.diags.warning_count -= 1
 				}
 			}
+			if !suppressed_init {
+				if s_list, s_err := make([dynamic]Suppressed_Program_Diag, 0, 4, p.allocator); s_err == .None {
+					suppressed_list = s_list
+					suppressed_init = true
+				}
+			}
+			if suppressed_init {
+				_, _ = append(&suppressed_list, Suppressed_Program_Diag{
+					source_id = d.source_id,
+					span      = d.span,
+				})
+			}
 			continue
 		}
 		p.diags.items[w] = d
 		w += 1
 	}
 	resize(&p.diags.items, w)
+
+	if suppressed_init && len(suppressed_list) > 0 {
+		if dst, a_err := arena.alloc_slice(&p.arena, Suppressed_Program_Diag, len(suppressed_list)); a_err == nil {
+			copy(dst, suppressed_list[:])
+			p.suppressed_diags = dst
+		}
+	}
 }
 
 @(private = "file", require_results)
