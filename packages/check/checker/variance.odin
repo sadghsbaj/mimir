@@ -1539,8 +1539,57 @@ _walk_type_for_variance :: proc(
 		if cd_ptr == nil {
 			return
 		}
-		ctx.acc.saw_deferred_cond = true
 		cd := cd_ptr^
+
+		// When a deferred conditional inspects a polymorphic-`this` indexed access
+		// (e.g. `ReturnType<this['prepare']>` -> `this['prepare'] extends (...args: any) => infer R ? R : any`),
+		// substituting `this -> root_obj` resolves the indexed access to the declared member type and lets
+		// TypeScript evaluate the conditional (including `infer` bindings) just as `tsgo`'s marker instantiation does.
+		if _can_expand_poly_this(ctx, depth) {
+			chk_raw := cd.check_type
+			ia_mapper := cd.mapper
+			if cd.mapper != ct.MAPPER_ID_NONE && ct.store_kind(&c.store, chk_raw) == .Type_Parameter {
+				if mapped_chk, ok := ct.mapper_lookup(&c.store, cd.mapper, chk_raw); ok && mapped_chk != ct.TYPE_NONE {
+					chk_raw = mapped_chk
+					ia_mapper = ct.MAPPER_ID_NONE
+				}
+			}
+			if ct.store_kind(&c.store, chk_raw) == .Indexed_Access {
+				if resolved_chk, ok := _resolve_this_indexed_access(c, chk_raw, ia_mapper, ctx.root_this_tp, ctx.root_obj, 0);
+					ok && resolved_chk != chk_raw && resolved_chk != ct.TYPE_NONE && resolved_chk != ct.TYPE_ERROR {
+					in_active_cond := false
+					if _has_real_decl(cd.decl) {
+						for ci in 0 ..< ctx.active_cond_len {
+							if ctx.active_cond_decls[ci] == cd.decl {
+								in_active_cond = true
+								break
+							}
+						}
+					}
+					if !in_active_cond {
+						if this_m, m_err := ct.make_simple_mapper(&c.store, ctx.root_this_tp, ctx.root_obj);
+							m_err == nil && this_m != ct.MAPPER_ID_NONE {
+							resolved_cond := instantiate_type(c, tid, this_m)
+							if resolved_cond != ct.TYPE_NONE && resolved_cond != ct.TYPE_ERROR && resolved_cond != tid {
+								saved_cond_len := ctx.active_cond_len
+								if _has_real_decl(cd.decl) && ctx.active_cond_len < len(ctx.active_cond_decls) {
+									ctx.active_cond_decls[ctx.active_cond_len] = cd.decl
+									ctx.active_cond_len += 1
+								}
+								if (pol == .Contravariant || pol == .Invariant) && _ctx_mentions_target_tp(ctx, resolved_cond) {
+									ctx.acc.unreliable = true
+								}
+								_walk_type_for_variance(ctx, resolved_cond, pol, depth + 1)
+								ctx.active_cond_len = saved_cond_len
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+
+		ctx.acc.saw_deferred_cond = true
 		check_mentions := _ctx_mentions_target_tp(ctx, cd.check_type, cd.mapper)
 		extends_mentions := _ctx_mentions_target_tp(ctx, cd.extends_type, cd.mapper)
 		if check_mentions || extends_mentions {
@@ -2942,8 +2991,11 @@ _type_mentions_target_tp :: proc(
 	case .Conditional:
 		if cd_ptr := ct.store_conditional(&c.store, tid); cd_ptr != nil {
 			cd := cd_ptr^
-			inner_m := cd.mapper if mapper_id == ct.MAPPER_ID_NONE else mapper_id
-			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
+			inner_m := cd.mapper
+			if mapper_id != ct.MAPPER_ID_NONE {
+				inner_m, _ = ct.combine_mappers(&c.store, inner_m, mapper_id)
+			}
+			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff, mapper_id) {
 				res = true
 			} else {
 				res = _type_mentions_target_tp(c, cd.check_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
@@ -2955,8 +3007,11 @@ _type_mentions_target_tp :: proc(
 	case .Mapped:
 		if md_ptr := ct.store_mapped(&c.store, tid); md_ptr != nil {
 			md := md_ptr^
-			inner_m := md.mapper if mapper_id == ct.MAPPER_ID_NONE else mapper_id
-			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
+			inner_m := md.mapper
+			if mapper_id != ct.MAPPER_ID_NONE {
+				inner_m, _ = ct.combine_mappers(&c.store, inner_m, mapper_id)
+			}
+			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff, mapper_id) {
 				res = true
 			} else {
 				res = _type_mentions_target_tp(c, md.constraint_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
@@ -3012,6 +3067,7 @@ _mapper_targets_mention_tp :: proc(
 	root_this_tp: ct.Type_Id = ct.TYPE_NONE,
 	root_obj: ct.Type_Id = ct.TYPE_NONE,
 	depth_cutoff: ^bool = nil,
+	outer_mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
 ) -> bool {
 	if mapper_id == ct.MAPPER_ID_NONE {
 		return false
@@ -3034,20 +3090,28 @@ _mapper_targets_mention_tp :: proc(
 	case .Identity:
 		return false
 	case .Simple:
-		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
+		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, outer_mapper, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
 	case .Array:
 		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
 		n := len(tgts)
 		for i in 0 ..< n {
 			t := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))[i]
-			if _type_mentions_target_tp(c, t, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff) {
+			if _type_mentions_target_tp(c, t, target_tp, outer_mapper, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff) {
 				return true
 			}
 		}
 		return false
-	case .Merged, .Composite:
-		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff) ||
-			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
+	case .Merged:
+		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff, outer_mapper) ||
+			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff, outer_mapper)
+	case .Composite:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
+		next_outer := m2
+		if outer_mapper != ct.MAPPER_ID_NONE {
+			next_outer, _ = ct.combine_mappers(&c.store, m2, outer_mapper)
+		}
+		return _mapper_targets_mention_tp(c, m1, target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff, next_outer) ||
+			_mapper_targets_mention_tp(c, m2, target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff, outer_mapper)
 	}
 	return false
 }

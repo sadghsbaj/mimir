@@ -561,3 +561,217 @@ test_w7_tp_under_mapper_mentions_zero_instantiations :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.instantiation_count, inst_before)
 	testing.expect_value(t, ct.store_type_count(&c.store), types_before)
 }
+
+// =============================================================================
+// W7b: Polymorphic-`this` indexed access inside a deferred `infer` conditional
+// (e.g. `ReturnType<this['prepare']>` on Drizzle `SingleStoreUpdateBase`) must
+// substitute `this -> root_obj` so the conditional evaluates cleanly without
+// poisoning variance with `.Unreliable` and suppressing `T3149` (`TS2416`).
+// =============================================================================
+
+@(test)
+test_w7b_poly_this_return_type_conditional_preserves_reliable_variance :: proc(t: ^testing.T) {
+	res := _w7_check(`
+		type Assume<T, U> = T extends U ? T : U;
+		type MyReturnType<T extends (...args: any) => any> = T extends (...args: any) => infer R ? R : any;
+
+		interface ResultHKT {
+			readonly type: unknown;
+		}
+		interface DriverResultHKT extends ResultHKT {
+			readonly type: string[];
+		}
+
+		interface PreparedConfig {
+			execute: unknown;
+		}
+		interface PreparedHKT {
+			readonly config: unknown;
+			readonly type: unknown;
+		}
+		class Prepared<C extends PreparedConfig> {
+			execute(): C['execute'] {
+				return null as any;
+			}
+		}
+		interface DriverPreparedHKT extends PreparedHKT {
+			readonly type: Prepared<Assume<this['config'], PreparedConfig>>;
+		}
+
+		type ResultKind<TKind extends ResultHKT, TRow> = (TKind & { readonly row: TRow })['type'];
+
+		type PreparedKind<TKind extends PreparedHKT, TConfig extends PreparedConfig> =
+			Assume<(TKind & { readonly config: TConfig })['type'], Prepared<TConfig>>;
+
+		type UpdatePrepare<T extends { readonly _: { readonly result: ResultHKT; readonly prepared: PreparedHKT } }> = PreparedKind<
+			T['_']['prepared'],
+			PreparedConfig & { execute: ResultKind<T['_']['result'], never> }
+		>;
+
+		interface UpdateBase<TResult extends ResultHKT, TPrepared extends PreparedHKT> {
+			readonly _: {
+				readonly result: TResult;
+				readonly prepared: TPrepared;
+			};
+		}
+
+		class UpdateBase<TResult extends ResultHKT, TPrepared extends PreparedHKT> {
+			execute: MyReturnType<this['prepare']>['execute'] = () => {
+				return this.prepare().execute();
+			};
+
+			prepare(): UpdatePrepare<this> {
+				return null as any;
+			}
+		}
+
+		class Tx<TResult extends ResultHKT, TPrepared extends PreparedHKT> {
+			update(): UpdateBase<TResult, TPrepared> {
+				return null as any;
+			}
+		}
+
+		class DriverTx extends Tx<DriverResultHKT, DriverPreparedHKT> {}
+
+		abstract class Session<TResult extends ResultHKT, TPrepared extends PreparedHKT> {
+			abstract transaction<T>(cb: (tx: Tx<TResult, TPrepared>) => T): T;
+		}
+
+		// Bad override: base Session uses ResultHKT while DriverTx uses DriverResultHKT.
+		class BadDriverSession extends Session<ResultHKT, DriverPreparedHKT> {
+			override transaction<T>(cb: (tx: DriverTx) => T): T {
+				return null as any;
+			}
+		}
+
+		// Good override: matching DriverResultHKT.
+		class GoodDriverSession extends Session<DriverResultHKT, DriverPreparedHKT> {
+			override transaction<T>(cb: (tx: DriverTx) => T): T {
+				return null as any;
+			}
+		}
+	`)
+	defer check_memory_result_destroy(&res)
+
+	c := res.checker
+	testing.expect(t, c != nil, "checker should be live")
+	if c == nil {
+		return
+	}
+
+	upd_sym := _w7_find_global_sym(c, "UpdateBase")
+	tx_sym := _w7_find_global_sym(c, "Tx")
+	testing.expect(t, upd_sym != binder.SYMBOL_ID_NONE, "UpdateBase symbol should exist")
+	testing.expect(t, tx_sym != binder.SYMBOL_ID_NONE, "Tx symbol should exist")
+	if upd_sym != binder.SYMBOL_ID_NONE {
+		vs, _ := _get_type_param_variances_ex(c, upd_sym)
+		testing.expect(t, len(vs) == 2, "UpdateBase should have 2 variance entries")
+		if len(vs) >= 1 {
+			testing.expect(t, .Covariant in vs[0] && .Contravariant in vs[0], "UpdateBase<TResult> must be invariant")
+			testing.expect(t, .Unreliable not_in vs[0], "UpdateBase<TResult> must stay reliable (no spurious .Unreliable from ReturnType<this['prepare']>)")
+		}
+	}
+	if tx_sym != binder.SYMBOL_ID_NONE {
+		vs, _ := _get_type_param_variances_ex(c, tx_sym)
+		testing.expect(t, len(vs) == 2, "Tx should have 2 variance entries")
+		if len(vs) >= 1 {
+			testing.expect(t, .Covariant in vs[0] && .Contravariant in vs[0], "Tx<TResult> must be invariant")
+			testing.expect(t, .Unreliable not_in vs[0], "Tx<TResult> must stay reliable")
+		}
+	}
+
+	// Exactly 1 error: BadDriverSession.transaction T3149 (TS2416); GoodDriverSession has 0 errors.
+	override_errs := 0
+	total_errs := 0
+	for d in res.diags.items {
+		if d.severity == .Error {
+			total_errs += 1
+			if d.code == diag.DIAG_T_CLASS_IMPLEMENTS && d.tag == "incompatible_override" {
+				override_errs += 1
+			} else {
+				log.errorf("[w7b_poly_this] unexpected diag code=%d tag=%s exp=%q found=%q", int(d.code), d.tag, d.expected, d.found)
+			}
+		}
+	}
+	testing.expect_value(t, override_errs, 1)
+	testing.expect_value(t, total_errs, 1)
+}
+
+@(test)
+test_w7b_mentions_target_tp_composes_conditional_and_mapped_mappers :: proc(t: ^testing.T) {
+	res := _w7_check(`
+		type Cond<P> = P extends string ? P : never;
+		type Mapped<P> = { [K in keyof P]: P[K] };
+	`)
+	defer check_memory_result_destroy(&res)
+	_w7_expect_ok(t, &res, "w7b_compose_init")
+
+	c := res.checker
+	testing.expect(t, c != nil, "checker should be live")
+	if c == nil {
+		return
+	}
+
+	tp_p, _ := ct.make_type_param(&c.store)
+	tp_u, _ := ct.make_type_param(&c.store)
+	tp_target, _ := ct.make_type_param(&c.store)
+
+	// Build deferred Conditional `P extends string ? P : never` with inner mapper `P -> U`.
+	m_p_to_u, _ := ct.make_simple_mapper(&c.store, tp_p, tp_u)
+	m_u_to_target, _ := ct.make_simple_mapper(&c.store, tp_u, tp_target)
+	m_p_to_target, _ := ct.make_simple_mapper(&c.store, tp_p, tp_target)
+	m_target_to_str, _ := ct.make_simple_mapper(&c.store, tp_target, ct.TYPE_STRING)
+
+	cond_chain, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
+		check_type   = tp_p,
+		extends_type = ct.TYPE_STRING,
+		true_type    = tp_p,
+		false_type   = ct.TYPE_NEVER,
+		mapper       = m_p_to_u,
+	})
+	cond_shadow, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
+		check_type   = tp_p,
+		extends_type = ct.TYPE_STRING,
+		true_type    = tp_p,
+		false_type   = ct.TYPE_NEVER,
+		mapper       = m_p_to_target,
+	})
+
+	mapped_chain, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+		type_param      = tp_p,
+		constraint_type = tp_p,
+		template_type   = tp_p,
+		mapper          = m_p_to_u,
+	})
+	mapped_shadow, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+		type_param      = tp_p,
+		constraint_type = tp_p,
+		template_type   = tp_p,
+		mapper          = m_p_to_target,
+	})
+
+	tp_x, _ := ct.make_type_param(&c.store)
+	m_x_to_cond_chain, _ := ct.make_simple_mapper(&c.store, tp_x, cond_chain)
+	m_x_to_mapped_chain, _ := ct.make_simple_mapper(&c.store, tp_x, mapped_chain)
+	m_x_to_cond_shadow, _ := ct.make_simple_mapper(&c.store, tp_x, cond_shadow)
+	m_x_to_mapped_shadow, _ := ct.make_simple_mapper(&c.store, tp_x, mapped_shadow)
+
+	m_comp_cond_chain, _ := ct.combine_mappers(&c.store, m_x_to_cond_chain, m_u_to_target)
+	m_comp_mapped_chain, _ := ct.combine_mappers(&c.store, m_x_to_mapped_chain, m_u_to_target)
+	m_comp_cond_shadow, _ := ct.combine_mappers(&c.store, m_x_to_cond_shadow, m_target_to_str)
+	m_comp_mapped_shadow, _ := ct.combine_mappers(&c.store, m_x_to_mapped_shadow, m_target_to_str)
+
+	// Chaining inner `P -> U` with outer `U -> target` MUST report true (not drop inner mapper!).
+	mc1, bc1 := _tp_under_mapper_mentions_target_tp(c, tp_x, tp_target, m_comp_cond_chain, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, nil)
+	testing.expect(t, mc1 && bc1, "Conditional(inner P->U) under outer (U->target) must mention target")
+
+	mm1, bm1 := _tp_under_mapper_mentions_target_tp(c, tp_x, tp_target, m_comp_mapped_chain, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, nil)
+	testing.expect(t, mm1 && bm1, "Mapped(inner P->U) under outer (U->target) must mention target")
+
+	// Shadowing inner `P -> target` with outer `target -> string` MUST report false.
+	mc2, bc2 := _tp_under_mapper_mentions_target_tp(c, tp_x, tp_target, m_comp_cond_shadow, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, nil)
+	testing.expect(t, !mc2 && bc2, "Conditional(inner P->target) under outer (target->string) must be shadowed")
+
+	mm2, bm2 := _tp_under_mapper_mentions_target_tp(c, tp_x, tp_target, m_comp_mapped_shadow, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, nil)
+	testing.expect(t, !mm2 && bm2, "Mapped(inner P->target) under outer (target->string) must be shadowed")
+}
