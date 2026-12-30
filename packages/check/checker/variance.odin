@@ -337,6 +337,16 @@ _get_type_param_variances_ex :: proc(
 		cond_caused_unm := acc.unmeasurable_by_cond || c.variance_cache.active_unmeasurable_by_cond
 		min_cycle_hit := min(acc.hit_cycle_min_depth, c.variance_cache.active_cycle_min_depth)
 
+		// Pool P15g: when a structural walk traversed a deferred `.Conditional` (e.g. `IsAny<F>`
+		// in an intersection/union wrapper) inside a recursive polarity-flipping cycle (either
+		// direct contravariant self-recursion or mutual recursion flipping to invariant), mark
+		// `.Unreliable` + `cond_caused_unm` so the bounded marker probe runs (matching `tsgo`).
+		if acc.saw_deferred_cond &&
+			(acc.has_contra_self_rec || (min_cycle_hit < max(int) && acc.seen_cov && acc.seen_contra)) {
+			vf += {.Unreliable}
+			cond_caused_unm = true
+		}
+
 		c.variance_cache.active_reliability = save_rel
 		c.variance_cache.active_unmeasurable_by_cond = save_cond_unm || cond_caused_unm
 		if min_cycle_hit < save_cycle_min {
@@ -692,6 +702,7 @@ _Struct_Var_Acc :: struct {
 	seen_contra:          bool,
 	seen_bivariant:       bool,
 	has_contra_self_rec:  bool,
+	saw_deferred_cond:    bool,
 	unmeasurable:         bool,
 	unmeasurable_by_cond: bool,
 	unreliable:           bool,
@@ -926,11 +937,9 @@ _walk_object_members_for_variance :: proc(
 		if ctx.acc.unmeasurable {
 			return
 		}
+		// Pool P3-K: TypeScript `propertyRelatedTo` checks only read-type `p.type_id`, never setter `write_type_id`.
 		p := ct.object_props(&c.store, ct.store_object(&c.store, obj_id))[i]
 		_walk_type_for_variance(ctx, p.type_id, pol, depth + 1)
-		if !ctx.acc.unmeasurable && p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id {
-			_walk_type_for_variance(ctx, p.write_type_id, _var_flip(pol), depth + 1)
-		}
 	}
 
 	call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, obj_id)))
@@ -1415,6 +1424,7 @@ _walk_type_for_variance :: proc(
 		if cd_ptr == nil {
 			return
 		}
+		ctx.acc.saw_deferred_cond = true
 		cd := cd_ptr^
 		check_mentions := _type_mentions_target_tp(c, cd.check_type, ctx.target_tp, cd.mapper, 0)
 		extends_mentions := _type_mentions_target_tp(c, cd.extends_type, ctx.target_tp, cd.mapper, 0)
@@ -2184,6 +2194,8 @@ _apply_mapper_if_tp :: proc(c: ^Checker, tid: ct.Type_Id, mapper_id: ct.Mapper_I
 }
 
 // Fast read-only check whether `tid` (optionally interpreted under `mapper_id`) mentions `target_tp`.
+// Memoizes `(tid, target_tp) -> TYPE_TRUE / TYPE_FALSE` in `c.mentions_tp_memo` when
+// `mapper_id == MAPPER_ID_NONE` and no cycle/depth cutoff or in-progress member resolution occurred.
 @(private = "file", require_results)
 _type_mentions_target_tp :: proc(
 	c: ^Checker,
@@ -2192,8 +2204,15 @@ _type_mentions_target_tp :: proc(
 	mapper_id: ct.Mapper_Id,
 	depth: int,
 	visited: ^_Type_Visit_Set = nil,
+	cutoff: ^bool = nil,
 ) -> bool {
-	if tid < ct.TYPE_FIRST_DYNAMIC || target_tp == ct.TYPE_NONE || depth >= 16 {
+	if tid < ct.TYPE_FIRST_DYNAMIC || target_tp == ct.TYPE_NONE {
+		return false
+	}
+	if depth >= 16 {
+		if cutoff != nil {
+			cutoff^ = true
+		}
 		return false
 	}
 	if tid == target_tp {
@@ -2201,7 +2220,7 @@ _type_mentions_target_tp :: proc(
 			return true
 		}
 		mapped := instantiate_type(c, tid, mapper_id)
-		return mapped == target_tp || (mapped != tid && _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited))
+		return mapped == target_tp || (mapped != tid && _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff))
 	}
 	h := ct.store_header(&c.store, tid)
 	if h == nil {
@@ -2212,7 +2231,7 @@ _type_mentions_target_tp :: proc(
 		if mapper_id != ct.MAPPER_ID_NONE {
 			mapped := instantiate_type(c, tid, mapper_id)
 			if mapped != tid {
-				return _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited)
+				return _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff)
 			}
 		}
 		return false
@@ -2225,6 +2244,12 @@ _type_mentions_target_tp :: proc(
 		return false
 	}
 
+	if mapper_id == ct.MAPPER_ID_NONE {
+		if cached, hit := _steady_pair_map_get(&c.mentions_tp_memo, u32(tid), u32(target_tp)); hit {
+			return cached == ct.TYPE_TRUE
+		}
+	}
+
 	local_v: _Type_Visit_Set = ---
 	v := visited
 	if v == nil {
@@ -2232,152 +2257,195 @@ _type_mentions_target_tp :: proc(
 		v = &local_v
 	}
 	if !_type_visit_enter(v, tid) {
+		if cutoff != nil {
+			cutoff^ = true
+		}
 		return false
 	}
+
+	sub_cutoff := false
+	child_cut := &sub_cutoff if mapper_id == ct.MAPPER_ID_NONE else cutoff
+	res := false
 
 	#partial switch kind {
 	case .Union:
 		if u := ct.store_union(&c.store, tid); u != nil {
 			for m in u.types {
-				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v) {
-					return true
+				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v, child_cut) {
+					res = true
+					break
 				}
 			}
 		}
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, tid); inter != nil {
 			for m in inter.types {
-				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v) {
-					return true
+				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v, child_cut) {
+					res = true
+					break
 				}
 			}
 		}
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, tid); tup != nil {
 			for el in tup.elem_types {
-				if _type_mentions_target_tp(c, el, target_tp, mapper_id, depth + 1, v) {
-					return true
+				if _type_mentions_target_tp(c, el, target_tp, mapper_id, depth + 1, v, child_cut) {
+					res = true
+					break
 				}
 			}
 		}
 	case .Object:
 		obj := ct.store_object(&c.store, tid)
-		if obj == nil {
-			return false
-		}
-		if .Reference in h.object_flags {
-			for a in ct.object_type_args(&c.store, obj) {
-				if _type_mentions_target_tp(c, a, target_tp, mapper_id, depth + 1, v) {
-					return true
-				}
-			}
-			return false
-		}
-		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
-			return false
-		}
-		if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) &&
-			obj.target != ct.TYPE_NONE && obj.mapper != ct.MAPPER_ID_NONE {
-			next_m := obj.mapper
-			if mapper_id != ct.MAPPER_ID_NONE {
-				next_m, _ = ct.combine_mappers(&c.store, obj.mapper, mapper_id)
-			}
-			return _type_mentions_target_tp(c, obj.target, target_tp, next_m, depth + 1, v)
-		}
-		for sid in ct.object_call_sigs(&c.store, obj) {
-			if sig := ct.store_signature(&c.store, sid); sig != nil {
-				if _type_mentions_target_tp(c, sig.return_type, target_tp, mapper_id, depth + 1, v) {
-					return true
-				}
-				if sig.this_param != ct.TYPE_NONE && _type_mentions_target_tp(c, sig.this_param, target_tp, mapper_id, depth + 1, v) {
-					return true
-				}
-				if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_target_tp(c, sig.predicate.type_id, target_tp, mapper_id, depth + 1, v) {
-					return true
-				}
-				for p in sig.params {
-					if _type_mentions_target_tp(c, p.type_id, target_tp, mapper_id, depth + 1, v) {
-						return true
+		if obj != nil {
+			if .Reference in h.object_flags {
+				for a in ct.object_type_args(&c.store, obj) {
+					if _type_mentions_target_tp(c, a, target_tp, mapper_id, depth + 1, v, child_cut) {
+						res = true
+						break
 					}
 				}
-			}
-		}
-		for sid in ct.object_construct_sigs(&c.store, obj) {
-			if sig := ct.store_signature(&c.store, sid); sig != nil {
-				if _type_mentions_target_tp(c, sig.return_type, target_tp, mapper_id, depth + 1, v) {
-					return true
+			} else if (.Class in h.object_flags) || (.Interface in h.object_flags) {
+				// Nominal uninstantiated class/interface does not mention outer type params.
+			} else if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) &&
+				obj.target != ct.TYPE_NONE && obj.mapper != ct.MAPPER_ID_NONE {
+				next_m := obj.mapper
+				if mapper_id != ct.MAPPER_ID_NONE {
+					next_m, _ = ct.combine_mappers(&c.store, obj.mapper, mapper_id)
 				}
-				for p in sig.params {
-					if _type_mentions_target_tp(c, p.type_id, target_tp, mapper_id, depth + 1, v) {
-						return true
+				res = _type_mentions_target_tp(c, obj.target, target_tp, next_m, depth + 1, v, child_cut)
+			} else {
+				if .Members_Resolved not_in h.object_flags {
+					if child_cut != nil {
+						child_cut^ = true
 					}
 				}
-			}
-		}
-		for p in ct.object_props(&c.store, obj) {
-			if _type_mentions_target_tp(c, p.type_id, target_tp, mapper_id, depth + 1, v) {
-				return true
-			}
-			if p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id &&
-				_type_mentions_target_tp(c, p.write_type_id, target_tp, mapper_id, depth + 1, v) {
-				return true
-			}
-		}
-		for ii in ct.object_index_infos(&c.store, obj) {
-			if _type_mentions_target_tp(c, ii.key_type, target_tp, mapper_id, depth + 1, v) ||
-				_type_mentions_target_tp(c, ii.value_type, target_tp, mapper_id, depth + 1, v) {
-				return true
+				for sid in ct.object_call_sigs(&c.store, obj) {
+					if sig := ct.store_signature(&c.store, sid); sig != nil {
+						if _type_mentions_target_tp(c, sig.return_type, target_tp, mapper_id, depth + 1, v, child_cut) {
+							res = true
+							break
+						}
+						if sig.this_param != ct.TYPE_NONE && _type_mentions_target_tp(c, sig.this_param, target_tp, mapper_id, depth + 1, v, child_cut) {
+							res = true
+							break
+						}
+						if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_target_tp(c, sig.predicate.type_id, target_tp, mapper_id, depth + 1, v, child_cut) {
+							res = true
+							break
+						}
+						for p in sig.params {
+							if _type_mentions_target_tp(c, p.type_id, target_tp, mapper_id, depth + 1, v, child_cut) {
+								res = true
+								break
+							}
+						}
+						if res {
+							break
+						}
+					}
+				}
+				if !res {
+					for sid in ct.object_construct_sigs(&c.store, obj) {
+						if sig := ct.store_signature(&c.store, sid); sig != nil {
+							if _type_mentions_target_tp(c, sig.return_type, target_tp, mapper_id, depth + 1, v, child_cut) {
+								res = true
+								break
+							}
+							for p in sig.params {
+								if _type_mentions_target_tp(c, p.type_id, target_tp, mapper_id, depth + 1, v, child_cut) {
+									res = true
+									break
+								}
+							}
+							if res {
+								break
+							}
+						}
+					}
+				}
+				if !res {
+					for p in ct.object_props(&c.store, obj) {
+						if _type_mentions_target_tp(c, p.type_id, target_tp, mapper_id, depth + 1, v, child_cut) {
+							res = true
+							break
+						}
+					}
+				}
+				if !res {
+					for ii in ct.object_index_infos(&c.store, obj) {
+						if _type_mentions_target_tp(c, ii.key_type, target_tp, mapper_id, depth + 1, v, child_cut) ||
+							_type_mentions_target_tp(c, ii.value_type, target_tp, mapper_id, depth + 1, v, child_cut) {
+							res = true
+							break
+						}
+					}
+				}
 			}
 		}
 	case .Index:
 		if idx := ct.store_index_type(&c.store, tid); idx != nil {
-			return _type_mentions_target_tp(c, idx.target, target_tp, mapper_id, depth + 1, v)
+			res = _type_mentions_target_tp(c, idx.target, target_tp, mapper_id, depth + 1, v, child_cut)
 		}
 	case .Indexed_Access:
 		if ia := ct.store_indexed_access(&c.store, tid); ia != nil {
-			return _type_mentions_target_tp(c, ia.object_type, target_tp, mapper_id, depth + 1, v) ||
-				_type_mentions_target_tp(c, ia.index_type, target_tp, mapper_id, depth + 1, v)
+			res = _type_mentions_target_tp(c, ia.object_type, target_tp, mapper_id, depth + 1, v, child_cut) ||
+				_type_mentions_target_tp(c, ia.index_type, target_tp, mapper_id, depth + 1, v, child_cut)
 		}
 	case .Conditional:
 		if cd := ct.store_conditional(&c.store, tid); cd != nil {
 			inner_m := cd.mapper if mapper_id == ct.MAPPER_ID_NONE else mapper_id
-			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1, v) {
-				return true
+			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1, v, child_cut) {
+				res = true
+			} else {
+				res = _type_mentions_target_tp(c, cd.check_type, target_tp, inner_m, depth + 1, v, child_cut) ||
+					_type_mentions_target_tp(c, cd.extends_type, target_tp, inner_m, depth + 1, v, child_cut) ||
+					_type_mentions_target_tp(c, cd.true_type, target_tp, inner_m, depth + 1, v, child_cut) ||
+					_type_mentions_target_tp(c, cd.false_type, target_tp, inner_m, depth + 1, v, child_cut)
 			}
-			return _type_mentions_target_tp(c, cd.check_type, target_tp, inner_m, depth + 1, v) ||
-				_type_mentions_target_tp(c, cd.extends_type, target_tp, inner_m, depth + 1, v) ||
-				_type_mentions_target_tp(c, cd.true_type, target_tp, inner_m, depth + 1, v) ||
-				_type_mentions_target_tp(c, cd.false_type, target_tp, inner_m, depth + 1, v)
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, tid); md != nil {
 			inner_m := md.mapper if mapper_id == ct.MAPPER_ID_NONE else mapper_id
-			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1, v) {
-				return true
+			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1, v, child_cut) {
+				res = true
+			} else {
+				res = _type_mentions_target_tp(c, md.constraint_type, target_tp, inner_m, depth + 1, v, child_cut) ||
+					(md.name_type != ct.TYPE_NONE && _type_mentions_target_tp(c, md.name_type, target_tp, inner_m, depth + 1, v, child_cut)) ||
+					_type_mentions_target_tp(c, md.template_type, target_tp, inner_m, depth + 1, v, child_cut)
 			}
-			return _type_mentions_target_tp(c, md.constraint_type, target_tp, inner_m, depth + 1, v) ||
-				(md.name_type != ct.TYPE_NONE && _type_mentions_target_tp(c, md.name_type, target_tp, inner_m, depth + 1, v)) ||
-				_type_mentions_target_tp(c, md.template_type, target_tp, inner_m, depth + 1, v)
 		}
 	case .Template_Literal:
 		if tpl := ct.store_template_literal(&c.store, tid); tpl != nil {
 			for et in tpl.types {
-				if _type_mentions_target_tp(c, et, target_tp, mapper_id, depth + 1, v) {
-					return true
+				if _type_mentions_target_tp(c, et, target_tp, mapper_id, depth + 1, v, child_cut) {
+					res = true
+					break
 				}
 			}
 		}
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, tid); sm != nil {
-			return _type_mentions_target_tp(c, sm.target, target_tp, mapper_id, depth + 1, v)
+			res = _type_mentions_target_tp(c, sm.target, target_tp, mapper_id, depth + 1, v, child_cut)
 		}
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, tid); sub != nil {
-			return _type_mentions_target_tp(c, sub.base_type, target_tp, mapper_id, depth + 1, v) ||
-				(sub.constraint != ct.TYPE_NONE && _type_mentions_target_tp(c, sub.constraint, target_tp, mapper_id, depth + 1, v))
+			res = _type_mentions_target_tp(c, sub.base_type, target_tp, mapper_id, depth + 1, v, child_cut) ||
+				(sub.constraint != ct.TYPE_NONE && _type_mentions_target_tp(c, sub.constraint, target_tp, mapper_id, depth + 1, v, child_cut))
 		}
 	}
-	return false
+
+	if sub_cutoff && cutoff != nil {
+		cutoff^ = true
+	}
+	if mapper_id == ct.MAPPER_ID_NONE && c.members_resolving_depth == 0 {
+		if res {
+			_steady_pair_map_put(&c.mentions_tp_memo, u32(tid), u32(target_tp), ct.TYPE_TRUE)
+		} else if !sub_cutoff {
+			_steady_pair_map_put(&c.mentions_tp_memo, u32(tid), u32(target_tp), ct.TYPE_FALSE)
+		}
+	}
+	return res
 }
 
 @(private = "file", require_results)
@@ -2387,8 +2455,15 @@ _mapper_targets_mention_tp :: proc(
 	target_tp: ct.Type_Id,
 	depth: int,
 	visited: ^_Type_Visit_Set,
+	cutoff: ^bool = nil,
 ) -> bool {
-	if mapper_id == ct.MAPPER_ID_NONE || depth >= 16 {
+	if mapper_id == ct.MAPPER_ID_NONE {
+		return false
+	}
+	if depth >= 16 {
+		if cutoff != nil {
+			cutoff^ = true
+		}
 		return false
 	}
 	m_ptr := ct.store_mapper(&c.store, mapper_id)
@@ -2400,18 +2475,18 @@ _mapper_targets_mention_tp :: proc(
 	case .Identity:
 		return false
 	case .Simple:
-		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, ct.MAPPER_ID_NONE, depth + 1, visited)
+		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff)
 	case .Array:
 		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
 		for t in tgts {
-			if _type_mentions_target_tp(c, t, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited) {
+			if _type_mentions_target_tp(c, t, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff) {
 				return true
 			}
 		}
 		return false
 	case .Merged, .Composite:
-		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1, visited) ||
-			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1, visited)
+		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1, visited, cutoff) ||
+			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1, visited, cutoff)
 	}
 	return false
 }

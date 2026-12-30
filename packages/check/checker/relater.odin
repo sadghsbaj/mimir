@@ -794,7 +794,7 @@ _should_cache_compound :: #force_inline proc "contextless" (
 	if c.relater.probe_inst_limit > 0 {
 		return false
 	}
-	if sk != .Union && sk != .Intersection && tk != .Union && tk != .Intersection {
+	if c.in_async && sk == .Conditional {
 		return false
 	}
 	if check_excess && (sk == .Object || sk == .Union) {
@@ -803,6 +803,18 @@ _should_cache_compound :: #force_inline proc "contextless" (
 	// Intersections of objects/compounds are expensive to merge structurally: always cache.
 	if sk == .Intersection || tk == .Intersection {
 		return true
+	}
+	// Deferred Conditional / Indexed_Access / Mapped pairs are expensive to reduce/relate
+	// structurally: cache steady reliable results (skip `sk == .Type_Parameter` because
+	// Step 5 calls `_relate_type_level` before widening `source` to its constraint).
+	if sk != .Type_Parameter &&
+		(sk == .Conditional || tk == .Conditional ||
+			sk == .Indexed_Access || tk == .Indexed_Access ||
+			sk == .Mapped || tk == .Mapped) {
+		return true
+	}
+	if sk != .Union && tk != .Union {
+		return false
 	}
 	// Unions: skip cheap 2-4 member flat unions (e.g. `string | undefined`, `Result<T, E>`,
 	// `AppAction`) whose individual object pairs are already cached in `_relate_objects`;
@@ -1024,7 +1036,12 @@ _relate_types :: proc(
 		return .Maybe
 	}
 	if c.relater.relation_count > c.relater.budget_limit {
+		// Soft per-relation cutoff: never poisons `Type_Store` / `symbol_types` and already
+		// isolates itself via `had_unreliable_cutoff`, so do NOT mark `file_had_complexity_error`
+		// (which would force worker `Type_Store` resets in `pool.odin`).
+		prev_cplx := c.file_had_complexity_error
 		_emit_complexity_limit_once(c, sp.SPAN_EMPTY, "relation_budget_limit")
+		c.file_had_complexity_error = prev_cplx
 		c.relater.had_unreliable_cutoff = true
 		return .Maybe
 	}
@@ -1697,7 +1714,7 @@ _relate_types :: proc(
 		if ct.store_kind(&c.store, target) == .Object {
 			inter_maybe_start := len(c.relater.maybe_keys)
 			inter_unreliable_start := c.relater.had_unreliable_cutoff
-			res := _relate_intersection_source_to_object(c, source, inter_types, target, kind)
+			res := _relate_intersection_source_to_object(c, source, inter_types, target, kind, in_target_intersection)
 			if res != .False {
 				if can_cache_compound && _can_cache_relation(c, hits_before) && res == .True {
 					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
@@ -1761,6 +1778,8 @@ _relate_types :: proc(
 					br := _relate_types(c, base_src, target, kind, false, in_target_intersection = in_target_intersection)
 					_ = pop(&c.relater.active_deferred)
 					if br != .False {
+						br_unreliable := c.relater.had_unreliable_cutoff
+						br_was_maybe := br == .Maybe
 						if is_root {
 							clear(&c.relater.maybe_keys)
 							c.relater.had_unreliable_cutoff = false
@@ -1768,7 +1787,7 @@ _relate_types :: proc(
 								br = .True
 							}
 						}
-						if can_cache_compound && _can_cache_relation(c, hits_before) && br == .True {
+						if can_cache_compound && _can_cache_relation(c, hits_before) && br == .True && !(br_was_maybe && br_unreliable) {
 							_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
 						}
 						return br
@@ -2063,6 +2082,18 @@ _relate_types :: proc(
 		// base constraints (e.g. `Substitution(T, string) <: T`) in Step 6 before rejecting!
 		if sk == .Conditional || sk == .Mapped || sk == .Indexed_Access {
 			return _relate_type_level(c, source, target, kind, check_excess, in_target_intersection)
+		}
+		// Materialized non-remapped mapped source (e.g. `Record<PropertyKey, any>` recorded in
+		// `c.mapped_homomorphic_src`) assigned to a generic `Type_Parameter` target: matches `tsgo`
+		// `structuredTypeRelatedTo` where `{ [P in K]: V } <: target` holds when `keyof target <: K`
+		// and `V <: target[P]` (while plain `{ [x: string]: any; ... }` without mapped origin stays rejected!).
+		if sk == .Object && kind != .Identity && kind != .Comparable {
+			if orig_mapped, has_m := _steady_type_map_get(&c.mapped_homomorphic_src, source); has_m &&
+				orig_mapped != ct.TYPE_NONE && ct.store_kind(&c.store, orig_mapped) == .Mapped {
+				if r := _relate_mapped_origin_to_generic_target(c, orig_mapped, target, kind); r != .False {
+					return r
+				}
+			}
 		}
 		if kind == .Comparable {
 			constraint := get_type_param_constraint(c, target)

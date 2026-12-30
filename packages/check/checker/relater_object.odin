@@ -171,12 +171,21 @@ _relate_objects :: proc(
 				}
 				if can_var {
 					is_root := _is_relater_root(&c.relater)
+					saved_var_maybe := len(c.relater.maybe_keys)
+					saved_var_unreliable := c.relater.had_unreliable_cutoff
+					c.relater.had_unreliable_cutoff = false
 					_relater_push_pair(c, source, target)
 					var_res, decided := _relate_same_target_via_variance(c, s_vargs, t_vargs, var_target, kind)
 					_relater_pop_pair(c)
 					if decided {
-						unreliable := c.relater.had_unreliable_cutoff
+						branch_unreliable := c.relater.had_unreliable_cutoff
 						was_maybe := var_res == .Maybe
+						if was_maybe {
+							c.relater.had_unreliable_cutoff = saved_var_unreliable || branch_unreliable
+						} else {
+							c.relater.had_unreliable_cutoff = false if is_root else saved_var_unreliable
+						}
+						unreliable := c.relater.had_unreliable_cutoff
 						if is_root {
 							clear(&c.relater.maybe_keys)
 							c.relater.had_unreliable_cutoff = false
@@ -190,6 +199,10 @@ _relate_objects :: proc(
 						}
 						return var_res
 					}
+					if len(c.relater.maybe_keys) > saved_var_maybe {
+						resize(&c.relater.maybe_keys, saved_var_maybe)
+					}
+					c.relater.had_unreliable_cutoff = saved_var_unreliable
 				}
 			}
 		}
@@ -324,8 +337,11 @@ _relate_objects :: proc(
 		}
 	}
 
-	// Push active coinductive pair onto stack.
+	// Push active coinductive pair onto stack (scoping `had_unreliable_cutoff` per branch
+	// so proven definite `.True`/`.False` relations still cache without leaking sibling cutoffs).
 	is_root := _is_relater_root(&c.relater)
+	saved_unreliable := c.relater.had_unreliable_cutoff
+	c.relater.had_unreliable_cutoff = false
 	_relater_push_pair(c, source, target)
 	defer _relater_pop_pair(c)
 
@@ -336,10 +352,12 @@ _relate_objects :: proc(
 		rev := _relate_object_members(c, target, source, .Identity, false, t_owner, t_lazy, s_owner, s_lazy, false)
 		result = ct.ternary_and(result, rev)
 	}
+	branch_unreliable := c.relater.had_unreliable_cutoff
 
 	// Record / promote in 8-byte bit-packed relation cache (never cache while any object
 	// is mid-resolution, or if depth/budget limits fired during this relation check).
 	if result == .Maybe {
+		c.relater.had_unreliable_cutoff = saved_unreliable || branch_unreliable
 		if is_root {
 			// Depth-0 promotion: all coinductive assumptions held (skip permanent cache on unreliable cutoffs).
 			_promote_maybe_keys_at_root(c, cache, source, target, state, kind, hits_before)
@@ -352,6 +370,8 @@ _relate_objects :: proc(
 	if is_root {
 		clear(&c.relater.maybe_keys)
 		c.relater.had_unreliable_cutoff = false
+	} else {
+		c.relater.had_unreliable_cutoff = saved_unreliable
 	}
 	if _can_cache_relation(c, hits_before) {
 		res_flag := u8(ct.Relation_Result.Succeeded) if result == .True else u8(ct.Relation_Result.Failed)
@@ -1866,6 +1886,7 @@ _relate_intersection_source_to_object :: proc(
 	members: []ct.Type_Id,
 	target: ct.Type_Id,
 	kind: Relation_Kind,
+	in_target_intersection: bool = false,
 ) -> ct.Ternary {
 	ensure_object_members_resolved(c, target)
 	tobj := ct.store_object(&c.store, target)
@@ -1903,6 +1924,66 @@ _relate_intersection_source_to_object :: proc(
 	}
 	defer if m_heap {
 		delete(m_copy, c.heap_alloc)
+	}
+
+	// Weak-type detection for intersection sources against weak object targets (e.g.
+	// `StepActorLogic = Omit<ActorLogic, 'transition'> & { id?: string; transition: ... }`
+	// against `SendableEventCarrier = { readonly '~sendableEvent'?: E }`):
+	// if no opaque/generic constituent exists, at least one constituent has non-exempt
+	// properties, and NO constituent shares a common property with `tobj`, reject!
+	if !in_target_intersection && kind != .Comparable && kind != .Identity &&
+		_is_weak_object_type(&c.store, ct.store_object(&c.store, target)) {
+		has_any_non_exempt := false
+		has_common := false
+		has_opaque_member := false
+		for m_raw in m_copy {
+			m := m_raw
+			if ct.store_kind(&c.store, m) == .Mapped {
+				if resolved := resolve_mapped_type(c, m); resolved != m && resolved != ct.TYPE_NONE {
+					m = resolved
+				} else {
+					has_opaque_member = true
+					break
+				}
+			}
+			mk := ct.store_kind(&c.store, m)
+			if mk == .Type_Parameter || mk == .Conditional || mk == .Indexed_Access || mk == .Substitution {
+				has_opaque_member = true
+				break
+			}
+			if mk != .Object {
+				continue
+			}
+			m_owner, _ := _obj_shape_owner(c, m)
+			mobj := ct.store_object(&c.store, m_owner)
+			tobj_now := ct.store_object(&c.store, target)
+			if mobj == nil || tobj_now == nil {
+				continue
+			}
+			if _has_non_exempt_props_for_weak_check(c, m, mobj) {
+				has_any_non_exempt = true
+			}
+			if _has_common_properties(&c.store, mobj, tobj_now) ||
+				(is_global_this_type(c, m) && _global_this_has_common_property(c, tobj_now)) {
+				has_common = true
+				break
+			}
+		}
+		if !has_opaque_member && has_any_non_exempt && !has_common {
+			if c.relater.report_errors {
+				c.relater.mismatch = Mismatch_Info{
+					has_mismatch = true,
+					source       = source,
+					target       = target,
+					weak_type    = true,
+				}
+			}
+			if is_root {
+				clear(&c.relater.maybe_keys)
+				c.relater.had_unreliable_cutoff = false
+			}
+			return .False
+		}
 	}
 
 	result := _relate_intersection_source_to_object_body(c, source, m_copy, target, kind)
@@ -2095,9 +2176,12 @@ _relate_intersection_source_to_object_body :: proc(
 
 		all_implicit_indexable := true
 		any_primitive := false
+		has_non_prim_tp := false
+		has_anon_str_idx := false
 		for m_raw in m_copy {
 			m := m_raw
-			if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_PRIMITIVE) != {} {
+			mf := ct.store_flags(&c.store, m)
+			if (mf & ct.TYPE_FLAGS_PRIMITIVE) != {} {
 				any_primitive = true
 				all_implicit_indexable = false
 				break
@@ -2111,6 +2195,22 @@ _relate_intersection_source_to_object_body :: proc(
 					// Deferred mapped types are implicitly indexable (verified below via `_relate_deferred_mapped_to_object_index`).
 					continue
 				}
+			}
+			if mk == .Type_Parameter {
+				// Pool P15c: `T extends object` has base constraint `object` (`.Non_Primitive`), which
+				// disappears in `object & { [x: string]: ... }` -> transparent for implicit indexability
+				// when the intersection also has an implicitly-indexable anonymous string-indexed object.
+				base_m := get_base_constraint_type(c, m)
+				if base_m != ct.TYPE_NONE && (.Non_Primitive in ct.store_flags(&c.store, base_m)) {
+					has_non_prim_tp = true
+					continue
+				}
+				all_implicit_indexable = false
+				continue
+			}
+			if .Non_Primitive in mf {
+				has_non_prim_tp = true
+				continue
 			}
 			if mk != .Object {
 				all_implicit_indexable = false
@@ -2127,7 +2227,12 @@ _relate_intersection_source_to_object_body :: proc(
 			m_implicit := !m_has_sigs && ((.Anonymous in mflags) || (.Object_Literal in mflags))
 			if !m_implicit {
 				all_implicit_indexable = false
+			} else if _, has_str := _find_index_value_type(&c.store, mobj, ct.TYPE_STRING); has_str {
+				has_anon_str_idx = true
 			}
+		}
+		if has_non_prim_tp && !has_anon_str_idx {
+			all_implicit_indexable = false
 		}
 
 		for i in 0 ..< t_idx_count {
@@ -2164,11 +2269,39 @@ _relate_intersection_source_to_object_body :: proc(
 			}
 
 			// Check any deferred `.Mapped` constituent against `target` index signature.
-			for m in m_copy {
+			// Pool X-4: when `m` has `optional_mod == .Add` and `t_idx.key_type != number`, if
+			// another constituent `m2` is a non-optional `.Mapped` covering the same or superset
+			// key constraint (`V & (V | undefined) == V`), strip `optional_mod == .Add`'s `| undefined`!
+			for m, m_idx in m_copy {
 				if ct.store_kind(&c.store, m) == .Mapped {
 					resolved := resolve_mapped_type(c, m)
 					if resolved == m || resolved == ct.TYPE_NONE {
-						mr := _relate_deferred_mapped_to_object_index(c, m, target, kind)
+						strip_opt := false
+						if t_idx.key_type != ct.TYPE_NUMBER {
+							if mmd := ct.store_mapped(&c.store, m); mmd != nil && mmd.optional_mod == .Add && mmd.name_type == ct.TYPE_NONE {
+								m_con := instantiate_type(c, mmd.constraint_type, mmd.mapper)
+								if m_con != ct.TYPE_NONE {
+									for m2, m2_idx in m_copy {
+										if m2_idx == m_idx || ct.store_kind(&c.store, m2) != .Mapped {
+											continue
+										}
+										m2_res := resolve_mapped_type(c, m2)
+										if m2_res != m2 && m2_res != ct.TYPE_NONE {
+											continue
+										}
+										if m2md := ct.store_mapped(&c.store, m2); m2md != nil && m2md.optional_mod != .Add && m2md.name_type == ct.TYPE_NONE {
+											m2_con := instantiate_type(c, m2md.constraint_type, m2md.mapper)
+											if m2_con != ct.TYPE_NONE &&
+												(m_con == m2_con || _relate_types(c, m_con, m2_con, .Assignable, false) != .False) {
+												strip_opt = true
+												break
+											}
+										}
+									}
+								}
+							}
+						}
+						mr := _relate_deferred_mapped_to_object_index(c, m, target, kind, strip_add_optional = strip_opt)
 						if mr == .False {
 							return .False
 						}

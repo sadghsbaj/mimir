@@ -1789,6 +1789,7 @@ _relate_same_target_via_variance :: proc(
 	}
 
 	result := ct.Ternary.True
+	unm_passed_mask: u64 = 0
 	for i in 0 ..< n {
 		if s_args[i] == t_args[i] {
 			continue
@@ -1807,6 +1808,9 @@ _relate_same_target_via_variance :: proc(
 		//    and fall back to structural comparison ONLY on failure.
 		if .Unmeasurable in vf {
 			arg_r = _relate_types(c, s_arg, t_arg, .Identity, false)
+			if arg_r == .True && i < 64 {
+				unm_passed_mask |= (u64(1) << uint(i))
+			}
 		} else if base_v == {.Independent} {
 			continue
 		} else if kind == .Identity {
@@ -1838,9 +1842,10 @@ _relate_same_target_via_variance :: proc(
 				return .False, true
 			}
 			// Exact `tsgo` fast-fail (`relater.go:3303-3330`):
-			// Allow structural fallback ONLY if any differing parameter is Unmeasurable/Unreliable,
-			// or has a covariant `void` target argument / contravariant rest tuple / optional mapped
-			// target. Never let invariant structural fallback flip an authoritative `.False` into `.True`!
+			// Allow structural fallback ONLY if any differing parameter is Unmeasurable/Unreliable
+			// (skipping Unmeasurable HKT params that already matched identically!), or has a
+			// covariant `void` target argument / contravariant rest tuple / optional mapped target.
+			// Never let invariant structural fallback flip an authoritative `.False` into `.True`!
 			allows_structural := (.Unmeasurable in vf) || (.Unreliable in vf)
 			if !allows_structural {
 				for j in 0 ..< n {
@@ -1848,6 +1853,9 @@ _relate_same_target_via_variance :: proc(
 						continue
 					}
 					vj := variances[j]
+					if (.Unmeasurable in vj) && j < 64 && (unm_passed_mask & (u64(1) << uint(j))) != 0 {
+						continue
+					}
 					if (.Unmeasurable in vj) || (.Unreliable in vj) {
 						allows_structural = true
 						break
