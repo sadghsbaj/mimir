@@ -766,6 +766,9 @@ _eval_conditional_loop :: proc(
 		}
 	}
 	c.complexity_limit_emitted = true
+	if c.diags != nil {
+		c.file_had_complexity_error = true
+	}
 	emit_diag(
 		c,
 		err_file,
@@ -3736,7 +3739,7 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 }
 
 @(private = "file", require_results)
-_type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
+_type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int, resolve_anon_objs: bool = false) -> bool {
 	if depth >= 8 || id == ct.TYPE_NONE {
 		return false
 	}
@@ -3751,7 +3754,7 @@ _type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _type_contains_any(c, m, depth + 1) {
+				if _type_contains_any(c, m, depth + 1, resolve_anon_objs) {
 					return true
 				}
 			}
@@ -3759,7 +3762,7 @@ _type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _type_contains_any(c, m, depth + 1) {
+				if _type_contains_any(c, m, depth + 1, resolve_anon_objs) {
 					return true
 				}
 			}
@@ -3767,7 +3770,7 @@ _type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _type_contains_any(c, el, depth + 1) {
+				if _type_contains_any(c, el, depth + 1, resolve_anon_objs) {
 					return true
 				}
 			}
@@ -3775,27 +3778,37 @@ _type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, id); md != nil {
 			if md.resolved_object != ct.TYPE_NONE {
-				return _type_contains_any(c, md.resolved_object, depth + 1)
+				return _type_contains_any(c, md.resolved_object, depth + 1, resolve_anon_objs)
 			}
-			if _type_contains_any(c, md.template_type, depth + 1) {
+			if _type_contains_any(c, md.template_type, depth + 1, resolve_anon_objs) {
 				return true
 			}
 		}
 	case .Object:
+		if resolve_anon_objs && (.Anonymous in h.object_flags) && (.Members_Resolved not_in h.object_flags) && (.Members_Resolving not_in h.object_flags) {
+			saved_diags := c.diags
+			c.diags = nil
+			ensure_object_members_resolved(c, id)
+			c.diags = saved_diags
+			h = ct.store_header(&c.store, id)
+			if h == nil {
+				return false
+			}
+		}
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in ct.object_type_args(&c.store, obj) {
-				if _type_contains_any(c, a, depth + 1) {
+				if _type_contains_any(c, a, depth + 1, resolve_anon_objs) {
 					return true
 				}
 			}
 			if .Members_Resolved in h.object_flags {
 				for ii in ct.object_index_infos(&c.store, obj) {
-					if _type_contains_any(c, ii.value_type, depth + 1) {
+					if _type_contains_any(c, ii.value_type, depth + 1, resolve_anon_objs) {
 						return true
 					}
 				}
 				for p in ct.object_props(&c.store, obj) {
-					if _type_contains_any(c, p.type_id, depth + 1) {
+					if _type_contains_any(c, p.type_id, depth + 1, resolve_anon_objs) {
 						return true
 					}
 				}
@@ -3833,10 +3846,10 @@ _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) 
 			// Avoid collapsing `T extends { x: any }` / `T extends Record<string, any>` prematurely:
 			// if constraint contains `any` or is a deferred conditional/mapped type, substitute `unknown`!
 			ck := ct.store_kind(&c.store, con)
-			if ck == .Conditional || ck == .Mapped || _type_contains_any(c, con, 0) {
+			if ck == .Conditional || ck == .Mapped || _type_contains_any(c, con, 0, true) {
 				return ct.TYPE_UNKNOWN
 			}
-			return con
+			return _get_restrictive_instantiation(c, con, depth + 1)
 		}
 		return id
 	case .Indexed_Access:
@@ -3855,36 +3868,34 @@ _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) 
 		}
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil && len(inter.types) > 0 {
-			has_cond_or_mapped := false
-			for m in inter.types {
-				mk := ct.store_kind(&c.store, m)
-				if mk == .Conditional || mk == .Mapped {
-					has_cond_or_mapped = true
-					break
+			m_stack: [8]ct.Type_Id = ---
+			kept, k_heap := _stack_or_heap_alloc(ct.Type_Id, m_stack[:], len(inter.types), c.heap_alloc)
+			if len(kept) == len(inter.types) {
+				defer if k_heap {
+					delete(kept, c.heap_alloc)
 				}
-			}
-			if has_cond_or_mapped {
-				m_stack: [8]ct.Type_Id = ---
-				kept, k_heap := _stack_or_heap_alloc(ct.Type_Id, m_stack[:], len(inter.types), c.heap_alloc)
-				if len(kept) == len(inter.types) {
-					defer if k_heap {
-						delete(kept, c.heap_alloc)
+				n := 0
+				changed := false
+				for m in inter.types {
+					rm := _get_restrictive_instantiation(c, m, depth + 1)
+					if rm != m {
+						changed = true
 					}
-					n := 0
-					for m in inter.types {
-						mk := ct.store_kind(&c.store, m)
-						if mk == .Conditional || mk == .Mapped {
-							continue
-						}
-						kept[n] = m
-						n += 1
+					if rm == ct.TYPE_UNKNOWN {
+						changed = true
+						continue
 					}
-					if n == 0 {
-						return ct.TYPE_UNKNOWN
-					}
-					res, _ := ct.make_intersection(&c.store, kept[:n])
-					return res
+					kept[n] = rm
+					n += 1
 				}
+				if n == 0 {
+					return ct.TYPE_UNKNOWN
+				}
+				if !changed {
+					return id
+				}
+				res, _ := ct.make_intersection(&c.store, kept[:n])
+				return res
 			}
 		}
 	case .Tuple:

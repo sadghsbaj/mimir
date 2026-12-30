@@ -480,6 +480,7 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 
 	for work_idx := 0; work_idx < len(worklist) && len(c.pending_heritage_merges) > 0; work_idx += 1 {
 		cur_base := worklist[work_idx]
+		_invalidate_pending_refs_for_target(c, cur_base)
 		clear(&ready)
 
 		write_i := 0
@@ -495,6 +496,10 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 		resize(&c.pending_heritage_merges, write_i)
 
 		for pair in ready {
+			if bh := ct.store_header(&c.store, pair.base); bh != nil && bh.kind == .Object &&
+				((.Reference in bh.object_flags) || (.Instantiated in bh.object_flags)) {
+				bh.object_flags -= {.Members_Resolved, .Base_Types_Resolved}
+			}
 			_merge_base_type_into_object(c, pair.dst, pair.base)
 			_invalidate_pending_refs_for_target(c, pair.dst)
 			already_queued := false

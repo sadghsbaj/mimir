@@ -1439,6 +1439,7 @@ _worker_check_one :: proc(
 		c.oom ||
 		c.store.budget_exceeded ||
 		c.file_aborted ||
+		c.file_had_complexity_error ||
 		(slot.budget_bytes > 0 && checker_estimated_bytes(c) > slot.budget_bytes)
 	)
 	if need_reset {

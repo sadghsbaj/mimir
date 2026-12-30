@@ -38,6 +38,7 @@ _abort_file_complexity :: proc(c: ^Checker, span: sp.Span, tag: string) {
 	}
 	c.file_abort_diag_emitted = true
 	c.complexity_limit_emitted = true
+	c.file_had_complexity_error = true
 	emit_diag(
 		c,
 		c.cur_file,
@@ -56,6 +57,7 @@ _emit_complexity_limit_once :: proc(c: ^Checker, span: sp.Span, tag: string) {
 		return
 	}
 	c.complexity_limit_emitted = true
+	c.file_had_complexity_error = true
 	emit_diag(
 		c,
 		c.cur_file,

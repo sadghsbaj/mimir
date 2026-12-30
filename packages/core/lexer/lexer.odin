@@ -3575,14 +3575,14 @@ skip_balanced_curly_body_from :: proc "contextless" (
 					i += 2
 					closed := false
 					for i + 1 < n {
-						for i + 16 < n {
+						for i + 17 < n {
 							chunk := intrinsics.unaligned_load((^simd.u8x16)(raw[i:]))
 							if simd.reduce_or(simd.lanes_eq(chunk, V_STAR)) != 0 {
 								break
 							}
 							i += 16
 						}
-						if raw[i] == '*' && raw[i + 1] == '/' {
+						if i + 1 < n && raw[i] == '*' && raw[i + 1] == '/' {
 							i += 2
 							closed = true
 							break

@@ -1666,3 +1666,46 @@ test_eof_boundary_padded16_and_advance_into :: proc(t: ^testing.T) {
 		delete(buf, context.allocator)
 	}
 }
+
+@(test)
+test_skip_balanced_curly_block_comment_eof_boundary :: proc(t: ^testing.T) {
+	// Final Red-Team B2: exact-length heap buffers for unclosed `/* ... *` comments at
+	// 16/17/18/32/33-byte SIMD boundaries must never read past buffer end under ASan.
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	cases := [?]string{
+		"{/*",
+		"{/***",
+		"{/*0123456789abcdef*",
+		"{/*0123456789abcde*",
+		"{/*0123456789abcdef0*",
+		"{/*0123456789abcdef0123456789abcdef*",
+	}
+	for raw in cases {
+		buf := make([]u8, len(raw), context.allocator)
+		copy(buf, raw)
+		sf := _make_sf(t, string(buf))
+		l: Lexer
+		testing.expect_value(t, init(&l, &sf, &bag, {}, context.allocator), .None)
+		_, _, ok := skip_balanced_curly_body_from(&l, 1)
+		testing.expect(t, !ok, "unclosed block comment inside curly body must return ok=false")
+		destroy(&l)
+		delete(buf, context.allocator)
+	}
+
+	// Valid closed block comment right at 16-byte SIMD boundary must succeed.
+	valid := "{/*0123456789abcdef*/x: number;}"
+	vbuf := make([]u8, len(valid), context.allocator)
+	copy(vbuf, valid)
+	vsf := _make_sf(t, string(vbuf))
+	vl: Lexer
+	testing.expect_value(t, init(&vl, &vsf, &bag, {}, context.allocator), .None)
+	end_off, is_empty, ok := skip_balanced_curly_body_from(&vl, 1)
+	testing.expect(t, ok)
+	testing.expect(t, !is_empty)
+	testing.expect_value(t, end_off, u32(len(valid)))
+	destroy(&vl)
+	delete(vbuf, context.allocator)
+}

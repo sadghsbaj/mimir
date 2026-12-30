@@ -515,3 +515,45 @@ export { badCol };
 		testing.expect(t, _w2bp_error_count(&res) >= 2, "wrong prop type and missing prop on U2I result must fail")
 	}
 }
+
+// =============================================================================
+// 7. Final Red-Team B1: `_get_restrictive_instantiation` Must Recurse `.Intersection`
+// =============================================================================
+
+@(test)
+test_w2b_restrictive_instantiation_intersection_soundness :: proc(t: ^testing.T) {
+	// Positive: `[T & MyCond<U>] extends [{ x: string }]` with `T extends { x: any }`
+	// must stay deferred at definition time and evaluate to `"NO"` for `{ x: number }`.
+	{
+		res := _w2bp_check(`
+type MyCond<U> = U extends string ? { b: number } : { c: boolean };
+type Test1<T extends { x: any }, U> = [T & MyCond<U>] extends [{ x: string }] ? "YES" : "NO";
+type Test2<T extends { x: any }> = [T & { y: number }] extends [{ x: string }] ? "YES" : "NO";
+const a: Test1<{ x: number }, string> = "NO";
+const c: Test2<{ x: number }> = "NO";
+export { a, c };
+`)
+		defer check_memory_result_destroy(&res)
+		_w2bp_expect_ok(t, &res, "b1_restrictive_intersection_positive")
+	}
+
+	// Negative (soundness): assigning `"YES"` to `Test1<{ x: number }, string>`, `Test2<{ x: number }>`,
+	// or uninstantiated `Test1<T, U>` / `Test2<T>` MUST all fail with T3131.
+	{
+		res := _w2bp_check(`
+type MyCond<U> = U extends string ? { b: number } : { c: boolean };
+type Test1<T extends { x: any }, U> = [T & MyCond<U>] extends [{ x: string }] ? "YES" : "NO";
+type Test2<T extends { x: any }> = [T & { y: number }] extends [{ x: string }] ? "YES" : "NO";
+const b: Test1<{ x: number }, string> = "YES";
+const d: Test2<{ x: number }> = "YES";
+function fn<T extends { x: any }, U>(v: Test1<T, U>, w: Test2<T>) {
+	const bad1: "YES" = v;
+	const bad2: "YES" = w;
+	return [bad1, bad2];
+}
+export { b, d, fn };
+`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _w2bp_error_count(&res), 4)
+	}
+}

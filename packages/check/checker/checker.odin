@@ -452,8 +452,9 @@ Checker :: struct {
 	in_array_literal_depth:   int,
 	has_diag_bag:             bool,
 	complexity_limit_emitted: bool,
-	file_aborted:             bool,
-	file_abort_diag_emitted:  bool,
+	file_aborted:              bool,
+	file_abort_diag_emitted:   bool,
+	file_had_complexity_error: bool,
 	oom:                      bool,
 
 	// Cached template literal placeholder constraint (`string | number | bigint | boolean | null | undefined`)
@@ -1094,6 +1095,7 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 	c.instantiation_limit_hits = 0
 	c.file_aborted = false
 	c.file_abort_diag_emitted = false
+	c.file_had_complexity_error = false
 
 	for stmt in f.program.body {
 		if c.oom || c.file_aborted || c.store.budget_exceeded {
