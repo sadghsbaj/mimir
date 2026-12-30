@@ -208,6 +208,10 @@ _eval_conditional_loop :: proc(
 								err_span = ast.node_span(f.nodes[cur_data.decl.node])
 							}
 						}
+						if c.active_check_site_file == c.cur_file && c.active_check_site_span != sp.SPAN_EMPTY {
+							err_file = c.active_check_site_file
+							err_span = c.active_check_site_span
+						}
 						c.instantiation_limit_hits += 1
 						c.complexity_limit_emitted = true
 						c.file_had_complexity_error = true
@@ -318,6 +322,10 @@ _eval_conditional_loop :: proc(
 						if err_file != c.cur_file && _should_suppress_diags_for_file(c, err_file) {
 							err_file = c.cur_file
 							inf_span = sp.SPAN_EMPTY
+						}
+						if c.active_check_site_file == c.cur_file && c.active_check_site_span != sp.SPAN_EMPTY {
+							err_file = c.active_check_site_file
+							inf_span = c.active_check_site_span
 						}
 						c.complexity_limit_emitted = true
 						c.file_had_complexity_error = true
@@ -875,6 +883,10 @@ _eval_conditional_loop :: proc(
 			err_span = ast.node_span(f.nodes[cur_data.decl.node])
 		}
 	}
+	if c.active_check_site_file == c.cur_file && c.active_check_site_span != sp.SPAN_EMPTY {
+		err_file = c.active_check_site_file
+		err_span = c.active_check_site_span
+	}
 	c.complexity_limit_emitted = true
 	if c.diags != nil {
 		c.file_had_complexity_error = true
@@ -1214,7 +1226,8 @@ _resolve_conditional_branch :: proc(
 	c.diags = saved_diags
 	if c.instantiation_limit_hits != hits_raw && raw_t == ct.TYPE_ERROR {
 		if !(c.relater.call_depth > 0 && !c.relater.report_errors) {
-			_emit_complexity_limit_once(c, {}, "instantiation_depth_limit")
+			limit_span := c.active_check_site_span if (c.active_check_site_file == c.cur_file && c.active_check_site_span != sp.SPAN_EMPTY) else sp.SPAN_EMPTY
+			_emit_complexity_limit_once(c, limit_span, "instantiation_depth_limit")
 		}
 		return ct.TYPE_ERROR
 	}
@@ -2423,6 +2436,7 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 		return ct.TYPE_NONE
 	}
 	act := act_in if act_in != nil else c.active_cond_base
+	hits_before := c.instantiation_limit_hits
 	data := cd^
 	inst_check := instantiate_type(c, data.check_type, data.mapper)
 	ck := ct.store_kind(&c.store, inst_check)
@@ -2463,8 +2477,13 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 	case:
 		return ct.TYPE_NONE
 	}
-	if base_check == ct.TYPE_NONE || base_check == inst_check || base_check == ct.TYPE_UNKNOWN ||
-		base_check == ct.TYPE_ERROR {
+	if base_check == ct.TYPE_ERROR {
+		if c.instantiation_limit_hits > hits_before || c.oom || c.file_aborted || c.store.budget_exceeded {
+			return ct.TYPE_NONE
+		}
+		base_check = ct.TYPE_ANY
+	}
+	if base_check == ct.TYPE_NONE || base_check == inst_check || base_check == ct.TYPE_UNKNOWN {
 		return ct.TYPE_NONE
 	}
 	force_dist := true
@@ -2950,7 +2969,11 @@ _get_conditional_base_constraint_rec :: proc(
 	saved_min_cycle := act.min_cycle_idx
 	saved_depth_cutoff := act.hit_depth_cutoff
 	act.ids[my_idx] = cond_id
-	act.decls[my_idx] = decl
+	// Keep `act.decls[my_idx]` unset while resolving `inst_check`'s base constraint so nested
+	// same-alias conditionals (e.g. `Parameters<Parameters<T>[1]>[0]`) do not falsely hit a
+	// decl cycle; exact `act.ids[my_idx] = cond_id` still guards true identity cycles, and
+	// `act.decls[my_idx] = decl` is armed before descending into this conditional's branches.
+	act.decls[my_idx] = binder.NODE_REF_NONE
 	act.checks[my_idx] = inst_check
 	act.len += 1
 	act.min_cycle_idx = _COND_BASE_ACTIVE_CAP
@@ -2990,13 +3013,25 @@ _get_conditional_base_constraint_rec :: proc(
 				}
 			}
 			if !dist_same_decl {
+				act.decls[my_idx] = decl
 				cycle_before_d := act.hit_cycle
 				dist_res := _resolve_branch_base_constraint(c, dist_c, act, depth + 1)
 				d_hit_cycle := act.hit_cycle && !cycle_before_d
+				// If a distributive `X extends U ? X : F` collapsed to `any` solely because
+				// `base_check(X) == any`, fall through to Step 2 so `ext_cap` (`U`) caps the
+				// true branch (e.g. `Assume<X, Target>`) while explicit `any` branches stay `any`.
+				dist_uncapped_any := dist_res == ct.TYPE_ANY &&
+					len(cd.infer_params) == 0 &&
+					_is_cond_true_branch_check_type(c, cd, inst_check) &&
+					_resolve_true_branch_ext_cap(c, cd) != ct.TYPE_NONE
 				if dist_res != ct.TYPE_NONE && dist_res != ct.TYPE_UNKNOWN && dist_res != ct.TYPE_ERROR &&
+					!dist_uncapped_any &&
 					!(dist_res == ct.TYPE_NEVER && d_hit_cycle && dist_c != ct.TYPE_NEVER) {
 					res = dist_res
 					used_dist = true
+				}
+				if !used_dist {
+					act.decls[my_idx] = binder.NODE_REF_NONE
 				}
 			} else if ct.store_kind(&c.store, inst_check) == .Index && ct.store_kind(&c.store, dist_c) == .Conditional {
 				// Distributive conditional over `keyof MappedWithAs` (e.g. `Exclude<keyof OmitIdx<T>, never>`)
@@ -3027,6 +3062,7 @@ _get_conditional_base_constraint_rec :: proc(
 			base_ia_check != inst_check && base_ia_check != ct.TYPE_UNKNOWN &&
 			base_ia_check != ct.TYPE_ANY && base_ia_check != ct.TYPE_ERROR {
 			if ia_res, ia_ok := _eval_indexed_access_infer_base_constraint(c, cd^, base_ia_check); ia_ok {
+				act.decls[my_idx] = decl
 				cycle_before_ia := act.hit_cycle
 				ia_resolved := _resolve_branch_base_constraint(c, ia_res, act, depth + 1)
 				ia_hit_cycle := act.hit_cycle && !cycle_before_ia
@@ -3034,6 +3070,9 @@ _get_conditional_base_constraint_rec :: proc(
 					!(ia_resolved == ct.TYPE_NEVER && ia_hit_cycle && ia_res != ct.TYPE_NEVER) {
 					res = ia_resolved
 					used_dist = true
+				}
+				if !used_dist {
+					act.decls[my_idx] = binder.NODE_REF_NONE
 				}
 			}
 		}
@@ -3059,6 +3098,7 @@ _get_conditional_base_constraint_rec :: proc(
 		if base_cond_check != ct.TYPE_NONE {
 			if u2i_res, u2i_ok := _eval_indexed_access_infer_base_constraint(c, cd^, base_cond_check); u2i_ok &&
 				u2i_res != ct.TYPE_NONE && u2i_res != ct.TYPE_NEVER && u2i_res != ct.TYPE_UNKNOWN && u2i_res != ct.TYPE_ERROR {
+				act.decls[my_idx] = decl
 				cycle_before_u2i := act.hit_cycle
 				u2i_resolved := _resolve_branch_base_constraint(c, u2i_res, act, depth + 1)
 				u2i_hit_cycle := act.hit_cycle && !cycle_before_u2i
@@ -3072,6 +3112,7 @@ _get_conditional_base_constraint_rec :: proc(
 	}
 
 	if !used_dist {
+		act.decls[my_idx] = decl
 		hits_step2 := c.instantiation_limit_hits
 		if c.oom {
 			act.hit_depth_cutoff = true
@@ -3160,7 +3201,7 @@ _get_conditional_base_constraint_rec :: proc(
 					t_res_failed := c.instantiation_limit_hits != hits_before_t_res &&
 						(t_res == ct.TYPE_NONE || t_res == ct.TYPE_ERROR || t_res == ct.TYPE_UNKNOWN ||
 							t_res == ct.TYPE_NEVER || t_res == ct.TYPE_ANY)
-					if ext_cap != ct.TYPE_NONE && (t_res == ct.TYPE_UNKNOWN || t_hit_cutoff || (t_res == ct.TYPE_NEVER && t_hit_cycle && t_raw != ct.TYPE_NEVER) || t_res_failed) {
+					if ext_cap != ct.TYPE_NONE && (t_res == ct.TYPE_UNKNOWN || (t_res == ct.TYPE_ANY && t_raw != ct.TYPE_ANY) || t_hit_cutoff || (t_res == ct.TYPE_NEVER && t_hit_cycle && t_raw != ct.TYPE_NEVER) || t_res_failed) {
 						t_res = ext_cap
 						t_hit_cycle = false
 					}

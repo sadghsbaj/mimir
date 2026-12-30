@@ -284,8 +284,16 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 		if kept_len == 1 {
 			return parts[0]
 		}
-		inter, _ := ct.make_intersection(&c.store, parts[:kept_len])
-		return inter
+		// Fold pairwise so disjoint key unions collapse to `never` immediately instead of
+		// multiplying all union cardinalities together and overflowing `MAX_UNION_CONSTITUENTS`.
+		acc := parts[0]
+		for i in 1 ..< kept_len {
+			acc, _ = ct.make_intersection2(&c.store, acc, parts[i])
+			if acc == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+		}
+		return acc
 	}
 
 	// Intersections: `keyof (A & B) = (keyof A) | (keyof B)`.
@@ -688,9 +696,29 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 	if obj_t == ct.TYPE_NEVER {
 		return ct.TYPE_NEVER
 	}
-	if idx_t == ct.TYPE_NEVER && ct.store_kind(&c.store, obj_t) != .Type_Parameter &&
-		ct.store_kind(&c.store, obj_t) != .Union {
-		return ct.TYPE_NEVER
+	if idx_t == ct.TYPE_NEVER {
+		obj_k := ct.store_kind(&c.store, obj_t)
+		if obj_k != .Type_Parameter && obj_k != .Union {
+			// Match `tsgo` `getPropertyTypeForIndexType`: `never` is assignable to any index
+			// signature (`number`, `string`, `symbol`, or template literal), so e.g.
+			// `Record<string, T>[never]` -> `T` and `{ [k: string]: string; [k: number]: number }[never]` -> `number`,
+			// while `{ a: string }[never]` with no index signature collapses to `never`.
+			if obj_k == .Object || obj_k == .Mapped || obj_k == .Intersection {
+				if val_t, ok := get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false); ok {
+					return val_t
+				}
+				if val_t, ok := get_index_value_of_type(c, obj_t, ct.TYPE_STRING); ok {
+					return val_t
+				}
+				if val_t, ok := get_index_value_of_type(c, obj_t, ct.TYPE_ES_SYMBOL); ok {
+					return val_t
+				}
+				if val_t, ok := get_index_value_of_type(c, obj_t, ct.TYPE_NEVER); ok {
+					return val_t
+				}
+			}
+			return ct.TYPE_NEVER
+		}
 	}
 
 	is_union_ia := ct.store_kind(&c.store, obj_t) == .Union || ct.store_kind(&c.store, idx_t) == .Union

@@ -397,10 +397,9 @@ eval_mapped_type_or_defer :: proc(
 			if .Error_Flag in hh.flags {
 				return ct.TYPE_ERROR
 			}
-			if _has_instantiable_key_source(c, hs, 0) {
-				return mapped_id
-			}
 			// Non-object homomorphic cases MUST still resolve eagerly!
+			// Distribute over unions BEFORE deferring for instantiability (matching `tsgo`
+			// `instantiateMappedType`) so `Partial<U1 | U2 | T>` distributes cleanly.
 			if hh.kind == .Union {
 				u := ct.store_union(&c.store, hs)
 				if u != nil && len(u.types) > 0 {
@@ -427,6 +426,9 @@ eval_mapped_type_or_defer :: proc(
 					}
 					return res
 				}
+			}
+			if _has_instantiable_key_source(c, hs, 0) {
+				return mapped_id
 			}
 			if (.Never in hh.flags) || (hh.flags & ct.TYPE_FLAGS_PRIMITIVE) != {} {
 				if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
@@ -478,7 +480,10 @@ eval_mapped_type_or_defer :: proc(
 		return mapped_id
 	}
 	if con == ct.TYPE_ERROR || (.Error_Flag in ct.store_flags(&c.store, con)) {
-		return ct.TYPE_ERROR
+		if c.instantiation_limit_hits > hits_before || c.oom || c.file_aborted || c.store.budget_exceeded {
+			return ct.TYPE_ERROR
+		}
+		con = ct.TYPE_ANY
 	}
 	if data.is_recursive && data.name_type == ct.TYPE_NONE {
 		return mapped_id
@@ -1292,11 +1297,10 @@ eval_mapped_type :: proc(
 			if .Error_Flag in hh.flags {
 				return ct.TYPE_ERROR
 			}
-			// Still instantiable (uninstantiated generic T, or intersection containing generic T): keep deferred.
-			if _has_instantiable_key_source(c, hs, 0) {
-				return mapped_id
-			}
-			// Distribute homomorphic mapped type over unions: `Partial<A | B>` -> `Partial<A> | Partial<B>`,
+			// Distribute homomorphic mapped type over unions BEFORE deferring for instantiability
+			// (matching `tsgo` `instantiateMappedType`):
+			// `Partial<A | B>` -> `Partial<A> | Partial<B>`,
+			// `Partial<U1 | U2 | T>` -> `Partial<U1> | Partial<U2> | Partial<T>`,
 			// AND `HomomorphicOmit<EvA | EvB, K>` -> `HomomorphicOmit<EvA, K> | HomomorphicOmit<EvB, K>`!
 			if hh.kind == .Union {
 				u := ct.store_union(&c.store, hs)
@@ -1324,6 +1328,10 @@ eval_mapped_type :: proc(
 					}
 					return res
 				}
+			}
+			// Still instantiable (uninstantiated generic T, or intersection containing generic T): keep deferred.
+			if _has_instantiable_key_source(c, hs, 0) {
+				return mapped_id
 			}
 
 			// Primitives / null / undefined / void / never pass through homomorphic mapped types!
@@ -1403,7 +1411,10 @@ eval_mapped_type :: proc(
 		}
 	}
 	if constraint == ct.TYPE_ERROR || (.Error_Flag in ct.store_flags(&c.store, constraint)) {
-		return ct.TYPE_ERROR
+		if c.instantiation_limit_hits > hits_before || c.oom || c.file_aborted || c.store.budget_exceeded {
+			return ct.TYPE_ERROR
+		}
+		constraint = ct.TYPE_ANY
 	}
 	if (ct.store_flags(&c.store, constraint) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
 		return mapped_id
