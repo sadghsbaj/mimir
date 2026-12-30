@@ -76,7 +76,7 @@ check_expr :: proc(
 	if res == ct.TYPE_NONE {
 		res = ct.TYPE_ANY
 	}
-	if c.flow_state.eval_depth == 0 && ((c.diags != nil && len(c.diags.items) == diags_before) || (c.diags == nil && (!c.has_diag_bag || file_id != c.cur_file))) {
+	if c.flow_state.eval_depth == 0 && ((c.diags != nil && len(c.diags.items) == diags_before) || (c.diags == nil && (!c.has_diag_bag || _should_suppress_diags_for_file(c, file_id)))) {
 		_cache_node_type(c, file_id, id, res)
 	}
 	return res

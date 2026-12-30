@@ -436,7 +436,7 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 	if expected == ct.TYPE_NONE && c.in_constructor_of_class != binder.SYMBOL_ID_NONE {
 		ctor_inst_t := get_declared_type_of_symbol(c, c.in_constructor_of_class)
 		if ctor_inst_t != ct.TYPE_NONE && ctor_inst_t != ct.TYPE_ERROR {
-			_ = _check_assignable_with_obj_elaboration(c, file_id, s.argument, arg_t, ctor_inst_t, ast.expr_span(s.argument))
+			_ = _check_assignable_with_obj_elaboration(c, file_id, s.argument, arg_t, ctor_inst_t, ast.expr_span(s.argument), elaborate_conditional = true)
 		}
 		return
 	}
@@ -452,7 +452,7 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 			}
 			return
 		}
-		_ = _check_assignable_with_obj_elaboration(c, file_id, s.argument, check_t, expected, ast.expr_span(s.argument))
+		_ = _check_assignable_with_obj_elaboration(c, file_id, s.argument, check_t, expected, ast.expr_span(s.argument), unwrap_awaited = c.in_async, elaborate_conditional = true)
 	}
 }
 

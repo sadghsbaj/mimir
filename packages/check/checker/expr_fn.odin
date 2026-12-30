@@ -915,7 +915,7 @@ _build_and_check_fn_like :: proc(
 			expected_body := unwrap_awaited_type(c, explicit_ret) if is_async else explicit_ret
 			check_t := unwrap_awaited_type(c, expr_t) if is_async else expr_t
 			if expected_body != ct.TYPE_VOID {
-				_ = _check_assignable_with_obj_elaboration(c, file_id, body_expr, check_t, expected_body, ast.expr_span(body_expr), unwrap_awaited = is_async)
+				_ = _check_assignable_with_obj_elaboration(c, file_id, body_expr, check_t, expected_body, ast.expr_span(body_expr), unwrap_awaited = is_async, elaborate_conditional = true)
 			}
 			actual_ret = explicit_ret
 		} else {
@@ -1131,6 +1131,7 @@ _check_assignable_with_obj_elaboration :: proc(
 	fallback_span: sp.Span,
 	diag_code: diag.Diag_Code = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
 	unwrap_awaited: bool = false,
+	elaborate_conditional: bool = false,
 	depth: int = 0,
 ) -> bool {
 	if c == nil {
@@ -1142,31 +1143,33 @@ _check_assignable_with_obj_elaboration :: proc(
 	m := c.relater.mismatch
 	if expr != nil && depth < 16 {
 		unwrapped := ast.expr_without_parens(expr)
-		if cond_e, is_cond := unwrapped.(^ast.Conditional_Expr); is_cond && cond_e != nil {
-			c_t := _get_cached_node_type(c, file_id, ast.expr_id(cond_e.consequent))
-			if c_t == ct.TYPE_NONE && cond_e.consequent != nil {
-				c_t = _get_cached_node_type(c, file_id, ast.expr_id(ast.expr_without_parens(cond_e.consequent)))
-			}
-			a_t := _get_cached_node_type(c, file_id, ast.expr_id(cond_e.alternate))
-			if a_t == ct.TYPE_NONE && cond_e.alternate != nil {
-				a_t = _get_cached_node_type(c, file_id, ast.expr_id(ast.expr_without_parens(cond_e.alternate)))
-			}
-			if c_t != ct.TYPE_NONE && unwrap_awaited {
-				c_t = unwrap_awaited_type(c, c_t)
-			}
-			if a_t != ct.TYPE_NONE && unwrap_awaited {
-				a_t = unwrap_awaited_type(c, a_t)
-			}
-			c_fails := c_t != ct.TYPE_NONE && _relate_entry(c, c_t, target, .Assignable, true) == .False
-			a_fails := a_t != ct.TYPE_NONE && _relate_entry(c, a_t, target, .Assignable, true) == .False
-			if c_fails || a_fails {
-				if c_fails {
-					_ = _check_assignable_with_obj_elaboration(c, file_id, cond_e.consequent, c_t, target, ast.expr_span(cond_e.consequent), diag_code, unwrap_awaited, depth + 1)
+		if elaborate_conditional {
+			if cond_e, is_cond := unwrapped.(^ast.Conditional_Expr); is_cond && cond_e != nil {
+				c_t := _get_cached_node_type(c, file_id, ast.expr_id(cond_e.consequent))
+				if c_t == ct.TYPE_NONE && cond_e.consequent != nil {
+					c_t = _get_cached_node_type(c, file_id, ast.expr_id(ast.expr_without_parens(cond_e.consequent)))
 				}
-				if a_fails {
-					_ = _check_assignable_with_obj_elaboration(c, file_id, cond_e.alternate, a_t, target, ast.expr_span(cond_e.alternate), diag_code, unwrap_awaited, depth + 1)
+				a_t := _get_cached_node_type(c, file_id, ast.expr_id(cond_e.alternate))
+				if a_t == ct.TYPE_NONE && cond_e.alternate != nil {
+					a_t = _get_cached_node_type(c, file_id, ast.expr_id(ast.expr_without_parens(cond_e.alternate)))
 				}
-				return false
+				if c_t != ct.TYPE_NONE && unwrap_awaited {
+					c_t = unwrap_awaited_type(c, c_t)
+				}
+				if a_t != ct.TYPE_NONE && unwrap_awaited {
+					a_t = unwrap_awaited_type(c, a_t)
+				}
+				c_fails := c_t != ct.TYPE_NONE && _relate_entry(c, c_t, target, .Assignable, true) == .False
+				a_fails := a_t != ct.TYPE_NONE && _relate_entry(c, a_t, target, .Assignable, true) == .False
+				if c_fails || a_fails {
+					if c_fails {
+						_ = _check_assignable_with_obj_elaboration(c, file_id, cond_e.consequent, c_t, target, ast.expr_span(cond_e.consequent), diag_code, unwrap_awaited, elaborate_conditional, depth + 1)
+					}
+					if a_fails {
+						_ = _check_assignable_with_obj_elaboration(c, file_id, cond_e.alternate, a_t, target, ast.expr_span(cond_e.alternate), diag_code, unwrap_awaited, elaborate_conditional, depth + 1)
+					}
+					return false
+				}
 			}
 		}
 		if !m.excess_prop && !m.missing_prop && !m.weak_type {
