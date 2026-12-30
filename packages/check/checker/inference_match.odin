@@ -2112,8 +2112,34 @@ _infer_to_conditional_type :: proc(
 	state: ^Inference_State,
 	source, target: ct.Type_Id,
 ) {
+	src_cond := ct.TYPE_NONE
 	if ct.store_kind(&c.store, source) == .Conditional {
-		sc := ct.store_conditional(&c.store, source)
+		src_cond = source
+	} else if ct.store_kind(&c.store, source) == .Intersection {
+		if inter := ct.store_intersection(&c.store, source); inter != nil && len(inter.types) > 0 {
+			tc_match := ct.store_conditional(&c.store, target)
+			fallback_cond := ct.TYPE_NONE
+			for m in inter.types {
+				if ct.store_kind(&c.store, m) == .Conditional {
+					if tc_match != nil && tc_match.decl != binder.NODE_REF_NONE {
+						if sc_m := ct.store_conditional(&c.store, m); sc_m != nil && sc_m.decl == tc_match.decl {
+							src_cond = m
+							break
+						}
+					}
+					if fallback_cond == ct.TYPE_NONE {
+						fallback_cond = m
+					}
+				}
+			}
+			if src_cond == ct.TYPE_NONE {
+				src_cond = fallback_cond
+			}
+		}
+	}
+
+	if src_cond != ct.TYPE_NONE {
+		sc := ct.store_conditional(&c.store, src_cond)
 		tc := ct.store_conditional(&c.store, target)
 		if sc != nil && tc != nil {
 			s_cond := sc^
@@ -2124,8 +2150,8 @@ _infer_to_conditional_type :: proc(
 			t_ext := instantiate_type(c, t_cond.extends_type, t_cond.mapper)
 			_infer_from_types(c, state, s_check, t_check)
 			_infer_from_types(c, state, s_ext, t_ext)
-			_infer_from_types(c, state, get_conditional_true_type(c, source), get_conditional_true_type(c, target))
-			_infer_from_types(c, state, get_conditional_false_type(c, source), get_conditional_false_type(c, target))
+			_infer_from_types(c, state, get_conditional_true_type(c, src_cond), get_conditional_true_type(c, target))
+			_infer_from_types(c, state, get_conditional_false_type(c, src_cond), get_conditional_false_type(c, target))
 			return
 		}
 	}

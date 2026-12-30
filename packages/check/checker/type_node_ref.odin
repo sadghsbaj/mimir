@@ -362,7 +362,7 @@ _resolve_and_check_type_args_buf :: proc(
 					}
 					return nil, false, false
 				}
-			} else if c.diags != nil {
+			} else if c.diags != nil && (c.cur_file == binder.FILE_ID_NONE || file_id == c.cur_file) {
 				arg_span := ast.ts_type_span(ta_node.params[i])
 				if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 || len(c.pending_heritage_merges) > 0 {
 					// Defer instantiation of `raw_con` (e.g. `keyof T`) until active member/alias/heritage
@@ -643,7 +643,16 @@ _instantiate_type_alias_body :: proc(
 		}
 	}
 	if all_identity {
-		return get_declared_type_of_symbol(c, sym_id)
+		hits_before := c.instantiation_limit_hits
+		res := get_declared_type_of_symbol(c, sym_id)
+		if res != ct.TYPE_NONE &&
+			res != ct.TYPE_ERROR &&
+			!c.oom &&
+			c.instantiation_limit_hits == hits_before &&
+			c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+			_record_alias_origin(c, res, sym_id, args)
+		}
+		return res
 	}
 
 	// O(1) memoization lookup for `(alias_sym, args)`.
@@ -739,14 +748,17 @@ _instantiate_type_alias_body :: proc(
 		res = popped.dst
 	}
 
-	if c.instantiation_limit_hits == hits_before &&
-		c.circular_alias_hits == circ_before &&
+	if res != ct.TYPE_NONE &&
+		res != ct.TYPE_ERROR &&
 		!c.oom &&
-		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET &&
-		len(c.pending_deferred_types) == 0 &&
-		c.unpopulated_inst_shells == 0 {
-		_alias_inst_cache_put(&c.alias_inst_cache, c.store.arena_alloc, sym_id, args, res)
+		c.instantiation_limit_hits == hits_before &&
+		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
 		_record_alias_origin(c, res, sym_id, args)
+		if c.circular_alias_hits == circ_before &&
+			len(c.pending_deferred_types) == 0 &&
+			c.unpopulated_inst_shells == 0 {
+			_alias_inst_cache_put(&c.alias_inst_cache, c.store.arena_alloc, sym_id, args, res)
+		}
 	}
 	return res
 }
@@ -963,7 +975,7 @@ _eval_intrinsic_type_alias_args :: proc(
 				}
 			}
 		}
-		if !is_bare_infer && c.diags != nil {
+		if !is_bare_infer && c.diags != nil && (c.cur_file == binder.FILE_ID_NONE || file_id == c.cur_file) {
 			_check_string_mapping_arg_constraint(c, file_id, ast.ts_type_span(ta_node.params[0]), arg)
 		}
 		switch sym.name {
@@ -1975,7 +1987,7 @@ _type_from_template_literal_type :: proc(
 	}
 	for t, i in n.types {
 		types[i] = get_type_from_type_node(c, file_id, t)
-		if c.diags != nil {
+		if c.diags != nil && (c.cur_file == binder.FILE_ID_NONE || file_id == c.cur_file) {
 			_check_template_literal_placeholder(c, file_id, ast.ts_type_span(t), types[i])
 		}
 	}
@@ -3081,7 +3093,8 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 			case .Generic_Alias_Obj:
 				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
 					if ref, ok := f.nodes[entry.node].(^ast.Ts_Type_Reference); ok && ref != nil {
-						resolved := _type_from_type_reference(c, entry.file_id, ref)
+						raw_resolved := _type_from_type_reference(c, entry.file_id, ref)
+						resolved := raw_resolved
 						if ct.store_kind(&c.store, resolved) == .Mapped {
 							resolved = resolve_mapped_type(c, resolved)
 						}
@@ -3111,6 +3124,13 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 								if idx_heap {
 									delete(idx_snap, c.heap_alloc)
 								}
+							}
+						}
+						if orig_sym, orig_args, has_orig := _alias_origin_get(&c.variance_cache, raw_resolved); has_orig && len(orig_args) > 0 {
+							_record_alias_origin(c, entry.type_id, orig_sym, orig_args)
+						} else if resolved != raw_resolved {
+							if orig_sym2, orig_args2, has_orig2 := _alias_origin_get(&c.variance_cache, resolved); has_orig2 && len(orig_args2) > 0 {
+								_record_alias_origin(c, entry.type_id, orig_sym2, orig_args2)
 							}
 						}
 						if dh := ct.store_header(&c.store, entry.type_id); dh != nil {

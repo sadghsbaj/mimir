@@ -1464,7 +1464,10 @@ _resolve_type_param_list_buf :: proc(
 	// Fourth pass: verify TS2344 (`default_type` must satisfy `constraint`) once all constraints are populated.
 	// Defer inside speculative probes / re-entrant evaluation so `_decl_diags_for_file` never triggers
 	// full synchronous constraint relation inside conditional/relater probes.
-	if c.diags != nil {
+	// Skip cross-file declaration-site checks when lazily resolving another file (`file_id != c.cur_file`)
+	// to prevent thread-order-dependent diagnostics during cyclic member resolution; the owning file
+	// validates its declarations authoritatively when checked as `c.cur_file`.
+	if c.diags != nil && (c.cur_file == binder.FILE_ID_NONE || file_id == c.cur_file) {
 		defer_default_check := c.eval_depth > 0 ||
 			c.relater.call_depth > 0 ||
 			save_tp_diags == nil ||
@@ -1513,7 +1516,7 @@ _get_or_make_type_param :: proc(
 		tp_name := tp.name.name if tp.name != nil else ""
 		emit_diag(c, file_id, tp.span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type_param_constraint", "", tp_name)
 	}
-	if just_def && c.diags != nil && tp.constraint != nil && tp.default_type != nil {
+	if just_def && c.diags != nil && (c.cur_file == binder.FILE_ID_NONE || file_id == c.cur_file) && tp.constraint != nil && tp.default_type != nil {
 		if c.eval_depth > 0 ||
 			c.relater.call_depth > 0 ||
 			c.members_resolving_depth > 0 ||
@@ -1635,7 +1638,7 @@ get_type_param_default :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id {
 					d.default_type = def
 					// Validate TS2344 (`default_type` vs `constraint`) consistently whether
 					// the default was resolved lazily here or eagerly in `_resolve_type_param_list_buf`.
-					if c.diags != nil && tp_ast.constraint != nil && def != ct.TYPE_NONE && def != ct.TYPE_ERROR {
+					if c.diags != nil && (c.cur_file == binder.FILE_ID_NONE || decl_ref.file == c.cur_file) && tp_ast.constraint != nil && def != ct.TYPE_NONE && def != ct.TYPE_ERROR {
 						if d.constraint == ct.TYPE_NONE {
 							_, _ = _resolve_type_param_bounds(c, decl_ref.file, tp_ast, tp_id, true, false)
 						}
@@ -1846,6 +1849,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int,
 			if !sub_no_infer && sub_con != ct.TYPE_NONE && sub_con != ct.TYPE_UNKNOWN && sub_con != id {
 				con_c := _get_base_constraint_type_depth(c, sub_con, depth + 1, &local_cutoff)
 				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN ||
+					(base_c == ct.TYPE_ANY && con_c != ct.TYPE_NONE && con_c != ct.TYPE_UNKNOWN && con_c != ct.TYPE_ANY) ||
 					(base_c == sub_base && ct.store_kind(&c.store, sub_base) == .Type_Parameter) {
 					res = con_c
 				} else if con_c == ct.TYPE_NONE || con_c == ct.TYPE_UNKNOWN {
