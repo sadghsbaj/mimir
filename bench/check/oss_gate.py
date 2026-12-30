@@ -36,11 +36,9 @@ DEFAULT_CORPUS_DIR = REPO_ROOT / "references" / "oss-corpus"
 DEFAULT_MIMIR_BIN = REPO_ROOT / "bin" / "mimir"
 DEFAULT_TSGO_CACHE_PATHS = (
     Path.home() / ".cache" / "mimir-bench" / "bin" / "tsgo",
-    Path("/home/colin/.cache/mimir-bench/bin/tsgo"),
 )
 DEFAULT_TSRS_CACHE_PATHS = (
     Path.home() / ".cache" / "mimir-bench" / "bin" / "tsrs",
-    Path("/home/colin/.cache/mimir-bench/bin/tsrs"),
 )
 
 DEFAULT_TIMEOUT_S = 30.0

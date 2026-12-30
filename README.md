@@ -1,63 +1,70 @@
 # mimir
 
-Compiler and language-tooling foundation in **Odin** (`dev-2026-12`).  
-Arena-allocated, zero-copy source slices, explicit allocators, and structured diagnostics across JavaScript, TypeScript, CSS, Svelte 5, HTML, and common data/markup formats.
+Compiler, typechecker, linter, formatter, and tooling engine in **Odin** (`dev-2026-12`).  
+Arena-allocated, zero-copy source slices, explicit allocators, and compact structured diagnostics across JS/TS/JSX/TSX, React 19, Svelte 5, Astro, CSS, HTML, and common data/markup formats.
 
-## Packages (35 workspace packages)
+> Personal toolchain built primarily for my own projects. Shared as-is under the [MIT License](LICENSE) with no support or stability guarantees.
 
-| Path | Collection / Package | Scope |
-|---|---|---|
-| `packages/core/` | `-collection:mimir=packages/core` | 14 JS/TS core packages: arena, span, str, source, diag, syntax, ast, ecmascript, regex, lexer, parser, cfg, semantic, batch |
-| `packages/check/` | `-collection:mimir_check=packages/check` | 7 TypeScript typechecker packages: tsconfig, libs, resolver, binder, types, program, checker |
-| `packages/css/` | `-collection:mimir_css=packages/css` | 7 CSS packages: syntax, lexer, ast, parser, values, semantic, batch |
-| `packages/svelte/` | `mimir_svelte` | Svelte 5 SFC + `.svelte.ts` parser, runes, scopes, and scoped CSS matcher |
-| `packages/html/` | `mimir_html` | HTML5 tokenizer & parser with embedded `<script>`/`<style>` section extraction |
-| `packages/json/` | `mimir_json` | JSON / JSONC parser and query API |
-| `packages/toml/` | `mimir_toml` | TOML v1.0 parser and query API |
-| `packages/yaml/` | `mimir_yaml` | YAML 1.2.2 Core Schema parser and query API |
-| `packages/md/` | `mimir_md` | CommonMark 0.31.2 + GFM + frontmatter parser and HTML renderer |
-| `packages/xml/` | `mimir_xml` | XML 1.0 + Namespaces 1.0 parser |
-
-## Commands
+## CLI (`cmd/mimir`)
 
 ```bash
-make check               # strict odin check across all 35 packages
-make test                # run unit/conformance/fuzz tests (bad-memory fail gate)
+./scripts/build.sh                   # build -o:speed binary at bin/mimir
+./bin/mimir init                     # scaffold mimir.toml and .mimir/
+./bin/mimir verify                   # run fmt + check + lint
+```
+
+Core commands:
+
+| Command | Scope |
+|---|---|
+| `mimir check` | TypeScript, JSX/TSX, Svelte 5, and Astro typechecker |
+| `mimir fmt` | Formatter for JS/TS/JSX/TSX, Svelte, Astro, CSS, HTML, JSON/JSONC, TOML, YAML, XML, Markdown |
+| `mimir lint` | 113 built-in rules (correctness, security, complexity, React 19, Svelte 5, Astro, HTML/CSS, type-aware `ts/*`, typos, unused/Knip, arch cycles/boundaries, native Odin plugins) |
+| `mimir verify` | Unified `fmt` + `check` + `lint` pipeline (`--fix`, `--changed`) |
+| `mimir map` | SQLite-backed codebase symbol, call, dependency, and complexity index |
+| `mimir refactor` | Syntax-verified atomic multi-file `rename` and `move` |
+| `mimir test` | Unit test wrapper (`--changed`, `--coverage`), Chrome-CDP E2E scenarios, UI chaos testing, mutation testing, and V8 fuzzing |
+| `mimir browser` | Persistent Chrome-CDP browser daemon for DOM/CSS inspection, screenshots, and audits |
+| `mimir perf` | V8 CPU/allocation/leak profiling, browser Web Vitals, and SQLite baselines |
+| `mimir config` / `validate` / `schema` / `report` / `skill` | Config management, bug report workflow, and embedded agent skill sync |
+
+## Workspace Layout (84 packages)
+
+| Path | Scope |
+|---|---|
+| `packages/core/` | 15 JS/TS core packages: arena, span, str, source, diag, syntax, ast, ecmascript, regex, lexer, parser, cfg, complexity, semantic, batch |
+| `packages/check/` | TypeScript, JSX/TSX, Svelte, and Astro typechecker (`tsconfig`, embedded `libs`, `resolver`, `binder`, `types`, `program`, `checker`) |
+| `packages/css/` | Modern CSS syntax, lexer, ast, parser, props, values, semantic, batch |
+| `packages/fmt/` | IR + formatters across all supported web and data dialects |
+| `packages/lint/` | Core registry/suppressions, JS/TS, React, Web (HTML/CSS/Svelte/Astro), type-aware, typos, unused, arch, native plugins |
+| `packages/svelte/`, `packages/astro/`, `packages/html/` | Svelte 5, Astro, and HTML5 parsers and analyzers |
+| `packages/json/`, `packages/toml/`, `packages/yaml/`, `packages/md/`, `packages/xml/` | Data and markup parsers |
+| `packages/map/`, `packages/refactor/`, `packages/sqlite/` | SQLite symbol/call/dependency graph and atomic refactorings |
+| `packages/test/`, `packages/browser/`, `packages/perf/`, `packages/report/` | Testing, Chrome-CDP automation/chaos, profiling, and report tracking |
+| `packages/config/`, `packages/workspace/`, `packages/cli/`, `cmd/mimir/` | Strict `mimir.toml` schema, workspace discovery, and CLI |
+
+## Development Commands
+
+```bash
+make check               # strict odin check across all 84 packages
+make test                # unit, conformance, and fuzz tests (bad-memory fail gate)
 make asan                # run tests under AddressSanitizer
 make verify              # check + test + asan
 make bench               # run -o:speed benchmark suites under bench/
 
 # Scope any target to a package or group:
 make verify PKG=check
-make bench  PKG=svelte
+make test   PKG=lint/react
 
-# Optional reference repos (gitignored under references/) & tsgo comparison:
-make refs REFS=check     # sparse-fetch pinned TypeScript / tsgo / tsrs refs (or REFS=all / --list)
-make bench-tsgo          # cold-CLI Mimir vs tsgo benchmark (--files 100,500)
+# Optional third-party reference repos (gitignored under references/):
+make refs REFS=check     # sparse-fetch pinned TypeScript / tsgo / tsrs refs
 ```
 
-## Minimal Example
-
-```odin
-a: arena.Arena
-_ = arena.init(&a)
-defer arena.destroy(&a)
-
-bag: diag.Diag_Bag
-_ = diag.bag_init(&bag, {}, arena.allocator(&a))
-
-desc, _ := source.descriptor_from_path("app.ts")
-sf, _   := source.from_string(span.SOURCE_ID_FIRST, "app.ts", src, desc)
-
-parsed := parser.parse(&a, &sf, &bag)
-sem    := semantic.analyze(&a, parsed.program, &bag)
-```
-
-More runnable examples (mini JS/CSS linters, TS stripper, formatter, minifier, Svelte adapter) live in [examples/](examples/).
-
-## Documentation
+## Documentation & Licensing
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — package DAGs, memory/ASan contracts, AST & diagnostic layout
 - [docs/CSS_MODERN_FEATURES.md](docs/CSS_MODERN_FEATURES.md) — modern CSS syntax coverage
 - [docs/SVELTE_MODERN_SYNTAX.md](docs/SVELTE_MODERN_SYNTAX.md) — Svelte 5 syntax & runes coverage
-- [AGENTS.md](AGENTS.md) — project conventions and git workflow
+- [examples/](examples/) — minimal runnable Odin library examples
+- [LICENSE](LICENSE) — MIT License
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — bundled TypeScript `lib.*.d.ts` (Apache-2.0) and SQLite C amalgamation (Public Domain)

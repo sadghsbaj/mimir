@@ -65,7 +65,7 @@ DEFAULT_MIMIR_BIN = (
     if (REPO_ROOT / "bin" / "mimir").is_file()
     else REF_ROOT / "bin" / "mimir"
 )
-DEFAULT_TSGO_BIN = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
+DEFAULT_TSGO_BIN = Path.home() / ".cache" / "mimir-bench" / "bin" / "tsgo"
 
 TS_CODE_RE = re.compile(r"\bTS(\d{4,5})\b")
 MIMIR_DIAG_RE = re.compile(r"\b[EW]\[([A-Z]\d{4,5})\]\s+([a-zA-Z0-9_./-]+)")

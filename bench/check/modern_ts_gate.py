@@ -30,8 +30,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MIMIR_BIN = REPO_ROOT / "bin" / "mimir"
 DEFAULT_BASELINE_PATH = REPO_ROOT / "bench" / "baselines" / "check_modern_baseline.json"
-DEFAULT_TSGO_CACHE = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
-DEFAULT_TSRS_CACHE = Path("/home/colin/.cache/mimir-bench/bin/tsrs")
+DEFAULT_TSGO_CACHE = Path.home() / ".cache" / "mimir-bench" / "bin" / "tsgo"
+DEFAULT_TSRS_CACHE = Path.home() / ".cache" / "mimir-bench" / "bin" / "tsrs"
 DEFAULT_OXLINT_PATHS = (
     Path.home() / ".bun" / "bin" / "oxlint",
     Path.home() / ".local" / "bin" / "oxlint",

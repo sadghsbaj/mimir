@@ -25,3 +25,10 @@ MERCHANTABILITY OR NON-INFRINGEMENT.
 See the Apache Version 2.0 License for specific language governing permissions
 and limitations under the License.
 ```
+
+## SQLite C Amalgamation (`sqlite3.c`, `sqlite3.h`)
+
+- **Component:** SQLite C Amalgamation (`3.55.0`)
+- **Bundled Location:** `packages/sqlite/c/sqlite3.c`, `packages/sqlite/c/sqlite3.h`
+- **Upstream Source:** https://sqlite.org/
+- **License:** Public Domain (the SQLite authors disclaim copyright to the source code)

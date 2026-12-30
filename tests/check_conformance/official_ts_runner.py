@@ -90,7 +90,7 @@ DEFAULT_MIMIR_BIN = (
     if (REPO_ROOT / "bin" / "mimir").is_file()
     else REF_ROOT / "bin" / "mimir"
 )
-DEFAULT_TSGO_BIN = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
+DEFAULT_TSGO_BIN = Path.home() / ".cache" / "mimir-bench" / "bin" / "tsgo"
 DEFAULT_ORACLE_CACHE = Path("/tmp/mimir-official-tsgo-oracle-v1.json")
 DEFAULT_COMPILER_ORACLE_CACHE = Path("/tmp/mimir-official-tsgo-compiler-oracle-v1.json")
 

@@ -126,7 +126,6 @@ def extract_leading_reference_libs(text: str) -> list[str]:
 def default_source_dir() -> Path | None:
     candidates = [
         REPO_ROOT / "references" / "typescript-go" / "internal" / "bundled" / "libs",
-        Path("/home/colin/Main/01_programming/01_projects/01_current_projects/mimir/references/typescript-go/internal/bundled/libs"),
         Path.home() / ".cache" / "mimir-bench" / "node" / "node_modules" / "typescript" / "lib",
     ]
     for c in candidates:

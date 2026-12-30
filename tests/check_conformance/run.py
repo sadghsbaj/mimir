@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CASES_DIR = Path(__file__).resolve().parent / "cases"
 DEFAULT_EXTENDED_DIR = Path(__file__).resolve().parent / "extended"
 DEFAULT_MIMIR_BIN = REPO_ROOT / "bin" / "mimir"
-DEFAULT_TSGO_CACHE = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
+DEFAULT_TSGO_CACHE = Path.home() / ".cache" / "mimir-bench" / "bin" / "tsgo"
 
 DEFAULT_TSCONFIG: dict[str, Any] = {
     "compilerOptions": {

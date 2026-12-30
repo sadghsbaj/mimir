@@ -15,7 +15,7 @@
     "ram_gib": 7.77,
     "toolchains": {
       "python": "3.11.2",
-      "odin": "/home/Schaefer/.local/bin/odin version dev-2026-12-nightly:709b1cf",
+      "odin": "odin version dev-2026-12-nightly:709b1cf",
       "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
       "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
       "go": "go version go1.25.4 linux/arm64",

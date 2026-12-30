@@ -31,7 +31,7 @@ python3 bench/suite/runner.py init-host \
   --self-id pi5-arm64 \
   --peer-id ryzen5-7600-x86_64 \
   --peer-ssh fedora \
-  --peer-repo /home/colin/Main/01_programming/01_projects/01_current_projects/mimir
+  --peer-repo /path/to/mimir
 ```
 
 Override ad-hoc via `MIMIR_BENCH_PEER="ssh_alias:/remote/repo[:peer_id]"`.
