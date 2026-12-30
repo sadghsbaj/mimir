@@ -219,6 +219,8 @@ Object_Flag :: enum u32 {
 	Members_Resolving                = 24,
 	Has_Polymorphic_This             = 25,
 	Polymorphic_This_Checked         = 26,
+	Instantiable_Checked             = 27,
+	Is_Instantiable                  = 28,
 }
 
 Object_Flags :: bit_set[Object_Flag; u32]

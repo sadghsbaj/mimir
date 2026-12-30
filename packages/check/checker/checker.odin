@@ -242,6 +242,19 @@ Alias_Inst_Cache :: struct {
 MENTIONS_CACHE_SIZE :: 1024
 MENTIONS_CACHE_MASK :: MENTIONS_CACHE_SIZE - 1
 
+PROP_LOOKUP_CACHE_SIZE :: 1024
+PROP_LOOKUP_CACHE_MASK :: PROP_LOOKUP_CACHE_SIZE - 1
+
+Prop_Lookup_Entry :: struct {
+	type_id:    ct.Type_Id, // TYPE_NONE == empty slot
+	prop_name:  str.Atom,
+	receiver_t: ct.Type_Id,
+	prop:       ct.Prop_Info,
+	found:      bool,
+	_pad:       [3]u8,
+}
+#assert(size_of(Prop_Lookup_Entry) == 44 && align_of(Prop_Lookup_Entry) == 4)
+
 Mentions_Param_Entry :: struct {
 	type_id:    ct.Type_Id, // TYPE_NONE == empty slot
 	params:     [4]ct.Type_Id,
@@ -316,6 +329,8 @@ Checker :: struct {
 	outer_params_cache:        Steady_Pair_Map, // (file_id+1, node_id) -> Type_List_Id+1 (0=miss, 1=empty)
 	alias_inst_cache:          Alias_Inst_Cache,
 	variance_cache:            Variance_Cache,
+	mentions_tp_memo:          Steady_Pair_Map,      // (type_id, target_tp) -> TYPE_TRUE / TYPE_FALSE
+	prop_lookup_cache:         []Prop_Lookup_Entry,  // lazily allocated [1024] L1 direct-mapped prop cache (heap_alloc)
 	mentions_cache:   []Mentions_Param_Entry, // lazily allocated direct-mapped cache (heap_alloc)
 	template_str_buf: [dynamic]u8,            // reusable re-entrant scratch buffer for template literals (heap_alloc)
 	member_builder:   Member_Builder_Stack,   // reusable re-entrant builder stack for Structured_Members (heap_alloc)
@@ -339,6 +354,8 @@ Checker :: struct {
 	resolution_stack:           [dynamic]Resolution_Entry,
 	members_resolving_depth:    int,
 	resolving_type_alias_depth: int,
+	circular_alias_hits:        u32,
+	active_cond_base:           ^_Cond_Base_Active,
 	pending_heritage_merges:        [dynamic]Pending_Heritage_Merge,
 	pending_ref_rematerializations: [dynamic]ct.Type_Id,
 	pending_constraint_checks:      [dynamic]Pending_Constraint_Check,
@@ -422,6 +439,7 @@ Checker :: struct {
 	cur_file:                binder.File_Id,
 	cur_return_type:         ct.Type_Id,
 	cur_inferred_returns:    ^[dynamic]ct.Type_Id,
+	cur_inferred_yields:     ^[dynamic]ct.Type_Id,
 	cur_class_sym:           binder.Symbol_Id,
 	in_constructor_of_class: binder.Symbol_Id,
 	cur_this_type:           ct.Type_Id,
@@ -566,6 +584,7 @@ checker_init :: proc(
 	c.template_literal_results.alloc = allocator
 	c.generic_mapped_memo.alloc = allocator
 	c.outer_params_cache.alloc = allocator
+	c.mentions_tp_memo.alloc = allocator
 	_alias_inst_cache_init(&c.alias_inst_cache, allocator)
 	_variance_cache_init(&c.variance_cache, allocator)
 	_member_builder_init(&c.member_builder, allocator)
@@ -688,6 +707,10 @@ checker_destroy :: proc(c: ^Checker) {
 	}
 	_lazy_lib_destroy(&c.lazy_lib)
 	_variance_cache_destroy(&c.variance_cache)
+	_steady_pair_map_destroy(&c.mentions_tp_memo)
+	if c.prop_lookup_cache != nil {
+		delete(c.prop_lookup_cache, c.heap_alloc)
+	}
 	_alias_inst_cache_destroy(&c.alias_inst_cache)
 	_steady_pair_map_destroy(&c.outer_params_cache)
 	_steady_pair_map_destroy(&c.generic_mapped_memo)
@@ -765,6 +788,8 @@ checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
 	total += uint(len(c.variance_cache.entries)) * size_of(Variance_Cache_Entry)
 	total += uint(len(c.variance_cache.alias_origins.entries)) * size_of(Alias_Origin_Entry)
 	total += uint(len(c.variance_cache.this_arg_cache.entries)) * size_of(Steady_Pair_Entry)
+	total += uint(len(c.mentions_tp_memo.entries)) * size_of(Steady_Pair_Entry)
+	total += uint(len(c.prop_lookup_cache)) * size_of(Prop_Lookup_Entry)
 	total += uint(len(c.infer_memo.entries)) * size_of(Infer_Memo_Entry)
 	total += uint(len(c.infer_memo.long_targets)) * size_of(ct.Type_Id)
 	total += uint(len(c.infer_memo.walk_entries)) * size_of(Infer_Walk_Entry)

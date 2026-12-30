@@ -46,6 +46,7 @@ Prop_Flag :: enum u16 {
 	Computed     = 11,
 	Late_Bound   = 12,
 	Inherited    = 13,
+	Numeric_Key  = 14,
 }
 
 Prop_Flags :: bit_set[Prop_Flag; u16]
