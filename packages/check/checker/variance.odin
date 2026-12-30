@@ -25,6 +25,11 @@ VARIANCE_WALK_MAX_DEPTH :: 24
 @(private = "file")
 VARIANCE_WALK_MAX_VISITED :: 2048
 
+// Per-parameter instantiation budget for speculative polymorphic-`this` lazy
+// conditional/mapped branch expansion so large fluent builders never explode.
+@(private = "file")
+VARIANCE_POLY_THIS_INST_BUDGET :: 256
+
 // Bounded empirical marker-probe fallback limits (ONLY for genuinely `.Unmeasurable`
 // conditionals on small non-nested shapes like Hono `Context<E>`).
 @(private = "file")
@@ -762,6 +767,11 @@ _var_record :: #force_inline proc "contextless" (acc: ^_Struct_Var_Acc, pol: _Va
 }
 
 @(private = "file", require_results)
+_acc_saturated_invariant :: #force_inline proc "contextless" (acc: _Struct_Var_Acc) -> bool {
+	return acc.unmeasurable || (acc.seen_cov && acc.seen_contra && acc.unreliable)
+}
+
+@(private = "file", require_results)
 _acc_to_variance_flags :: #force_inline proc "contextless" (acc: _Struct_Var_Acc) -> ct.Variance_Flags {
 	seen_cov := acc.seen_cov
 	seen_contra := acc.seen_contra
@@ -883,10 +893,33 @@ _Struct_Var_Ctx :: struct {
 	target_tp:          ct.Type_Id,
 	param_idx:          int,
 	strict_self_rec:    bool,
+	inst_start:         int,
 	visited:            _Var_Visited_Set,
 	acc:                _Struct_Var_Acc,
 	active_cond_decls:  [8]binder.Node_Ref,
 	active_cond_len:    int,
+}
+
+@(private = "file", require_results)
+_can_expand_poly_this :: #force_inline proc "contextless" (ctx: ^_Struct_Var_Ctx, depth: int) -> bool {
+	return ctx.root_has_poly_this &&
+		depth <= 3 &&
+		!_acc_saturated_invariant(ctx.acc) &&
+		(ctx.c.instantiation_count - ctx.inst_start) < VARIANCE_POLY_THIS_INST_BUDGET
+}
+
+@(private = "file", require_results)
+_ctx_mentions_target_tp_ex :: #force_inline proc(
+	ctx: ^_Struct_Var_Ctx,
+	tid: ct.Type_Id,
+	mapper_id: ct.Mapper_Id = ct.MAPPER_ID_NONE,
+) -> (found: bool, hit_depth: bool) {
+	if ctx.root_has_poly_this {
+		found = _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ctx.root_this_tp, ctx.root_obj, &hit_depth)
+	} else {
+		found = _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, &hit_depth)
+	}
+	return found, hit_depth
 }
 
 @(private = "file", require_results)
@@ -895,14 +928,8 @@ _ctx_mentions_target_tp :: #force_inline proc(
 	tid: ct.Type_Id,
 	mapper_id: ct.Mapper_Id = ct.MAPPER_ID_NONE,
 ) -> bool {
-	hit_depth := false
-	res: bool
-	if ctx.root_has_poly_this {
-		res = _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ctx.root_this_tp, ctx.root_obj, &hit_depth)
-	} else {
-		res = _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, &hit_depth)
-	}
-	return res || hit_depth
+	found, _ := _ctx_mentions_target_tp_ex(ctx, tid, mapper_id)
+	return found
 }
 
 @(private = "file", require_results)
@@ -928,6 +955,7 @@ _measure_structural_variance_of_param :: proc(
 	ctx.target_tp = target_tp
 	ctx.param_idx = param_idx
 	ctx.strict_self_rec = strict_self_rec
+	ctx.inst_start = c.instantiation_count
 	ctx.acc.hit_cycle_min_depth = max(int)
 	_var_visited_init(&ctx.visited, c.heap_alloc)
 	defer _var_visited_destroy(&ctx.visited)
@@ -953,7 +981,7 @@ _walk_object_members_for_variance :: proc(
 	// or `ensure_object_members_resolved` on nested types can grow `c.store.members`!).
 	prop_count := len(ct.object_props(&c.store, obj))
 	for i in 0 ..< prop_count {
-		if ctx.acc.unmeasurable {
+		if _acc_saturated_invariant(ctx.acc) {
 			return
 		}
 		// Pool P3-K: TypeScript `propertyRelatedTo` checks only read-type `p.type_id`, never setter `write_type_id`.
@@ -963,7 +991,7 @@ _walk_object_members_for_variance :: proc(
 
 	call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, obj_id)))
 	for i in 0 ..< call_count {
-		if ctx.acc.unmeasurable {
+		if _acc_saturated_invariant(ctx.acc) {
 			return
 		}
 		sid := ct.object_call_sigs(&c.store, ct.store_object(&c.store, obj_id))[i]
@@ -972,7 +1000,7 @@ _walk_object_members_for_variance :: proc(
 
 	ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, obj_id)))
 	for i in 0 ..< ctor_count {
-		if ctx.acc.unmeasurable {
+		if _acc_saturated_invariant(ctx.acc) {
 			return
 		}
 		sid := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, obj_id))[i]
@@ -981,7 +1009,7 @@ _walk_object_members_for_variance :: proc(
 
 	idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, obj_id)))
 	for i in 0 ..< idx_count {
-		if ctx.acc.unmeasurable {
+		if _acc_saturated_invariant(ctx.acc) {
 			return
 		}
 		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, obj_id))[i]
@@ -989,7 +1017,7 @@ _walk_object_members_for_variance :: proc(
 			ctx.acc.seen_cov = true
 			ctx.acc.seen_contra = true
 			ctx.acc.unreliable = true
-			continue
+			return
 		}
 		_walk_type_for_variance(ctx, ii.value_type, pol, depth + 1)
 	}
@@ -1003,7 +1031,7 @@ _walk_sig_for_variance :: proc(
 	depth: int,
 	bivariant_callback: bool = false,
 ) {
-	if sig_id == ct.SIG_ID_NONE || ctx.acc.unmeasurable {
+	if sig_id == ct.SIG_ID_NONE || _acc_saturated_invariant(ctx.acc) {
 		return
 	}
 	c := ctx.c
@@ -1047,7 +1075,7 @@ _walk_sig_for_variance :: proc(
 
 	if this_param != ct.TYPE_NONE {
 		_walk_type_for_variance(ctx, this_param, param_pol, depth + 1)
-		if ctx.acc.unmeasurable {
+		if _acc_saturated_invariant(ctx.acc) {
 			return
 		}
 	}
@@ -1057,20 +1085,20 @@ _walk_sig_for_variance :: proc(
 		if use_bivariant_params {
 			if cb_sig, is_cb := _get_callback_param_sig(c, pt); is_cb {
 				_walk_sig_for_variance(ctx, cb_sig, _var_flip(pol), depth + 1, bivariant_callback = true)
-				if ctx.acc.unmeasurable {
+				if _acc_saturated_invariant(ctx.acc) {
 					return
 				}
 				continue
 			}
 		}
 		_walk_type_for_variance(ctx, pt, param_pol, depth + 1)
-		if ctx.acc.unmeasurable {
+		if _acc_saturated_invariant(ctx.acc) {
 			return
 		}
 	}
 
 	_walk_type_for_variance(ctx, ret_type, ret_pol, depth + 1)
-	if !ctx.acc.unmeasurable && pred_type != ct.TYPE_NONE {
+	if !_acc_saturated_invariant(ctx.acc) && pred_type != ct.TYPE_NONE {
 		_walk_type_for_variance(ctx, pred_type, ret_pol, depth + 1)
 	}
 }
@@ -1082,7 +1110,7 @@ _walk_type_for_variance :: proc(
 	pol: _Var_Polarity,
 	depth: int,
 ) {
-	if tid < ct.TYPE_FIRST_DYNAMIC || ctx.acc.unmeasurable {
+	if tid < ct.TYPE_FIRST_DYNAMIC || _acc_saturated_invariant(ctx.acc) {
 		return
 	}
 	if tid == ctx.target_tp {
@@ -1104,7 +1132,8 @@ _walk_type_for_variance :: proc(
 		return
 	}
 	if depth >= VARIANCE_WALK_MAX_DEPTH {
-		if _ctx_mentions_target_tp(ctx, tid) {
+		found, hit_depth := _ctx_mentions_target_tp_ex(ctx, tid)
+		if found || hit_depth {
 			ctx.acc.seen_cov = true
 			ctx.acc.seen_contra = true
 			ctx.acc.unreliable = true
@@ -1149,7 +1178,7 @@ _walk_type_for_variance :: proc(
 		for i in 0 ..< n {
 			m := ct.store_union(&c.store, tid).types[i]
 			_walk_type_for_variance(ctx, m, pol, depth + 1)
-			if ctx.acc.unmeasurable {
+			if _acc_saturated_invariant(ctx.acc) {
 				return
 			}
 		}
@@ -1163,7 +1192,7 @@ _walk_type_for_variance :: proc(
 		for i in 0 ..< n {
 			m := ct.store_intersection(&c.store, tid).types[i]
 			_walk_type_for_variance(ctx, m, pol, depth + 1)
-			if ctx.acc.unmeasurable {
+			if _acc_saturated_invariant(ctx.acc) {
 				return
 			}
 		}
@@ -1177,7 +1206,7 @@ _walk_type_for_variance :: proc(
 		for i in 0 ..< n {
 			el := ct.store_tuple(&c.store, tid).elem_types[i]
 			_walk_type_for_variance(ctx, el, pol, depth + 1)
-			if ctx.acc.unmeasurable {
+			if _acc_saturated_invariant(ctx.acc) {
 				return
 			}
 		}
@@ -1286,6 +1315,7 @@ _walk_type_for_variance :: proc(
 					sub_ctx.target_tp = ctx.target_tp
 					sub_ctx.param_idx = ctx.param_idx
 					sub_ctx.strict_self_rec = ctx.strict_self_rec
+					sub_ctx.inst_start = ctx.inst_start
 					sub_ctx.acc.hit_cycle_min_depth = max(int)
 					_var_visited_init(&sub_ctx.visited, c.heap_alloc)
 					_walk_type_for_variance(&sub_ctx, arg, .Covariant, depth + 1)
@@ -1323,9 +1353,12 @@ _walk_type_for_variance :: proc(
 			needed_mask: u64 = 0
 			any_over_64 := false
 			for arg, j in targs {
-				if arg == ctx.target_tp ||
-					(could_contain_type_variables(c, arg) &&
-						_ctx_mentions_target_tp(ctx, arg)) {
+				mentions := arg == ctx.target_tp
+				if !mentions && could_contain_type_variables(c, arg) {
+					found, hit_depth := _ctx_mentions_target_tp_ex(ctx, arg)
+					mentions = found || (hit_depth && ct.store_kind(&c.store, arg) == .Object && (.Reference in ct.store_object_flags(&c.store, arg)))
+				}
+				if mentions {
 					if j < 64 {
 						needed_mask |= (u64(1) << uint(j))
 					} else {
@@ -1367,7 +1400,7 @@ _walk_type_for_variance :: proc(
 						continue
 					}
 					_walk_type_for_variance(ctx, arg, pol, depth + 1)
-					if ctx.acc.unmeasurable {
+					if _acc_saturated_invariant(ctx.acc) {
 						return
 					}
 				}
@@ -1403,7 +1436,7 @@ _walk_type_for_variance :: proc(
 					if c.variance_cache.active_unmeasurable_by_cond {
 						ctx.acc.unmeasurable_by_cond = true
 					}
-					continue
+					return
 				}
 				if .Unreliable in sv {
 					ctx.acc.unreliable = true
@@ -1417,7 +1450,7 @@ _walk_type_for_variance :: proc(
 				}
 				composed_pol := _var_compose(pol, base_v)
 				_walk_type_for_variance(ctx, arg, composed_pol, depth + 1)
-				if ctx.acc.unmeasurable {
+				if _acc_saturated_invariant(ctx.acc) {
 					return
 				}
 			}
@@ -1656,13 +1689,26 @@ _walk_type_for_variance :: proc(
 							} else {
 								_var_record(&ctx.acc, .Bivariant)
 								_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-								if !ctx.acc.unmeasurable {
+								if !_acc_saturated_invariant(ctx.acc) {
 									_walk_type_for_variance(ctx, false_t, pol, depth + 1)
 								}
 							}
 							return
 						}
 					}
+				}
+			}
+
+			// Exact `tsgo` conditional extends rule: when `target_tp` appears in `extends_type`
+			// of a non-`infer` deferred conditional (e.g. `Assume<T, U>` where `U` is not top
+			// `any`/`unknown`), `tsgo` relates `extends_type` with `.Identity` without setting
+			// `VarianceFlagsUnreliable`, yielding strict `Invariant` (`{.Covariant, .Contravariant}`)!
+			if extends_mentions && len(cd.infer_params) == 0 {
+				inst_ext := instantiate_type(c, cd.extends_type, cd.mapper) if cd.mapper != ct.MAPPER_ID_NONE else cd.extends_type
+				if inst_ext != ct.TYPE_ANY && inst_ext != ct.TYPE_UNKNOWN {
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					return
 				}
 			}
 
@@ -1676,13 +1722,13 @@ _walk_type_for_variance :: proc(
 		if cd.mapper == ct.MAPPER_ID_NONE {
 			if cd.true_type != ct.TYPE_NONE && cd.false_type != ct.TYPE_NONE {
 				_walk_type_for_variance(ctx, cd.true_type, pol, depth + 1)
-				if !ctx.acc.unmeasurable {
+				if !_acc_saturated_invariant(ctx.acc) {
 					_walk_type_for_variance(ctx, cd.false_type, pol, depth + 1)
 				}
 			} else if _has_real_decl(cd.decl) {
 				refs_tp := is_type_param_possibly_referenced(c, ctx.target_tp, cd.decl)
-				refs_this := !refs_tp && ctx.root_has_poly_this &&
-					depth < VARIANCE_WALK_MAX_DEPTH - 2 &&
+				refs_this := !refs_tp &&
+					_can_expand_poly_this(ctx, depth) &&
 					is_type_param_possibly_referenced(c, ctx.root_this_tp, cd.decl)
 				if refs_tp || refs_this {
 					in_active_cond := false
@@ -1712,7 +1758,7 @@ _walk_type_for_variance :: proc(
 					false_t := _resolve_cond_branch_silent(c, tid, false)
 					if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
 						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-						if !ctx.acc.unmeasurable {
+						if !_acc_saturated_invariant(ctx.acc) {
 							_walk_type_for_variance(ctx, false_t, pol, depth + 1)
 						}
 					} else if refs_tp {
@@ -1730,10 +1776,10 @@ _walk_type_for_variance :: proc(
 				(cd.true_type != ct.TYPE_NONE && _ctx_mentions_target_tp(ctx, cd.true_type, cd.mapper)) ||
 				(cd.false_type != ct.TYPE_NONE && _ctx_mentions_target_tp(ctx, cd.false_type, cd.mapper))
 			// Polymorphic `this` bound through `cd.mapper` (e.g. `UpdateWithout<this, ...>`):
-			// resolve and walk branches (cycle/depth-guarded) so `this["_"]["queryResult"]`
-			// inside the branch resolves to `target_tp`!
-			cond_has_poly_this := !cond_mentions_tp && ctx.root_has_poly_this &&
-				depth < VARIANCE_WALK_MAX_DEPTH - 2 &&
+			// resolve and walk branches (bounded to `depth <= 3` and instantiation budget)
+			// so `this["_"]["queryResult"]` inside the branch resolves to `target_tp`!
+			cond_has_poly_this := !cond_mentions_tp &&
+				_can_expand_poly_this(ctx, depth) &&
 				_mapper_targets_mention_tp(c, cd.mapper, ctx.root_this_tp, 0, nil)
 			if cond_mentions_tp || cond_has_poly_this {
 				in_active_cond := false
@@ -1765,7 +1811,7 @@ _walk_type_for_variance :: proc(
 				false_t := _resolve_cond_branch_silent(c, tid, false)
 				if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
 					_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-					if !ctx.acc.unmeasurable {
+					if !_acc_saturated_invariant(ctx.acc) {
 						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
 					}
 				} else if cond_mentions_tp {
@@ -1808,14 +1854,14 @@ _walk_type_for_variance :: proc(
 					mapped_idx_tgt := _apply_mapper_if_tp(c, idx_t.target, md.mapper)
 					hom_array_base, _ = _is_array_or_tuple_base_for_mapped(c, mapped_idx_tgt)
 					_walk_type_for_variance(ctx, mapped_idx_tgt, pol, depth + 1)
-					if ctx.acc.unmeasurable {
+					if _acc_saturated_invariant(ctx.acc) {
 						return
 					}
 				} else if md.optional_mod == .Add && ct.store_kind(&c.store, md.constraint_type) == .Conditional {
 					ctx.acc.unreliable = true
 					con_t := instantiate_type(c, md.constraint_type, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else md.constraint_type
 					_walk_type_for_variance(ctx, con_t, _var_flip(pol), depth + 1)
-					if ctx.acc.unmeasurable {
+					if _acc_saturated_invariant(ctx.acc) {
 						return
 					}
 				} else {
@@ -1859,7 +1905,7 @@ _walk_type_for_variance :: proc(
 			r_obj := ctx.root_obj if ctx.root_has_poly_this else ct.TYPE_NONE
 			need_pop := md.mapper == ct.MAPPER_ID_NONE ||
 				_mapper_targets_mention_tp(c, md.mapper, ctx.target_tp, 0, nil, nil, r_this, r_obj) ||
-				(ctx.root_has_poly_this && _mapper_targets_mention_tp(c, md.mapper, ctx.root_this_tp, 0, nil))
+				(_can_expand_poly_this(ctx, depth) && _mapper_targets_mention_tp(c, md.mapper, ctx.root_this_tp, 0, nil))
 			if need_pop {
 				saved_diags := c.diags
 				c.diags = nil
@@ -1874,8 +1920,8 @@ _walk_type_for_variance :: proc(
 				_walk_type_for_variance(ctx, md.template_type, pol, depth + 1)
 			} else {
 				tmpl_mentions_tp := _ctx_mentions_target_tp(ctx, md.template_type, md.mapper)
-				mapper_has_poly_this := !tmpl_mentions_tp && ctx.root_has_poly_this &&
-					depth < VARIANCE_WALK_MAX_DEPTH - 2 &&
+				mapper_has_poly_this := !tmpl_mentions_tp &&
+					_can_expand_poly_this(ctx, depth) &&
 					_mapper_targets_mention_tp(c, md.mapper, ctx.root_this_tp, 0, nil)
 				if tmpl_mentions_tp || mapper_has_poly_this {
 					// Resolve simple `template_type` mapped directly (e.g. `T[P]` under `T -> target_tp` is covariant!),
@@ -1914,7 +1960,7 @@ _walk_type_for_variance :: proc(
 		for i in 0 ..< n {
 			et := ct.store_template_literal(&c.store, tid).types[i]
 			_walk_type_for_variance(ctx, et, pol, depth + 1)
-			if ctx.acc.unmeasurable {
+			if _acc_saturated_invariant(ctx.acc) {
 				return
 			}
 		}
@@ -1929,7 +1975,7 @@ _walk_type_for_variance :: proc(
 			base_t := sub.base_type
 			con_t := sub.constraint
 			_walk_type_for_variance(ctx, base_t, pol, depth + 1)
-			if !ctx.acc.unmeasurable && con_t != ct.TYPE_NONE {
+			if !_acc_saturated_invariant(ctx.acc) && con_t != ct.TYPE_NONE {
 				_walk_type_for_variance(ctx, con_t, pol, depth + 1)
 			}
 		}
@@ -2061,6 +2107,7 @@ _walk_never_guard_conditional :: proc(
 	sub_ctx.root_has_poly_this = ctx.root_has_poly_this
 	sub_ctx.target_tp = ctx.target_tp
 	sub_ctx.param_idx = ctx.param_idx
+	sub_ctx.inst_start = ctx.inst_start
 	sub_ctx.acc.hit_cycle_min_depth = max(int)
 	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
 	defer _var_visited_destroy(&sub_ctx.visited)
@@ -2178,6 +2225,7 @@ _measure_check_variance_in_tp :: proc(
 	sub_ctx.target_tp = ctx.target_tp
 	sub_ctx.param_idx = ctx.param_idx
 	sub_ctx.strict_self_rec = ctx.strict_self_rec
+	sub_ctx.inst_start = ctx.inst_start
 	sub_ctx.active_cond_decls = ctx.active_cond_decls
 	sub_ctx.active_cond_len = ctx.active_cond_len
 	sub_ctx.acc.hit_cycle_min_depth = max(int)
@@ -3259,6 +3307,7 @@ _measure_alias_structural_variance_of_param :: proc(
 	ctx.root_this_tp = ct.TYPE_NONE
 	ctx.target_tp = target_tp
 	ctx.param_idx = param_idx
+	ctx.inst_start = c.instantiation_count
 	ctx.acc.hit_cycle_min_depth = max(int)
 	_var_visited_init(&ctx.visited, c.heap_alloc)
 	defer _var_visited_destroy(&ctx.visited)

@@ -99,9 +99,12 @@ _relate_objects :: proc(
 	}
 
 	// Hard non-termination guard for infinitely expanding generic coinductive types
-	// (e.g. `interface Inf<T> { next: Inf<Box<T>> }`).
+	// (e.g. `interface Inf<T> { next: Inf<Box<T>> }`), plus unilateral deep-nesting
+	// cutoff (matching `tsgo` `relater.go:3415`) for one-sided expansion such as
+	// `StateMachine.provide<...>()` against stationary `AnyStateMachine`.
 	save_expanding := c.relater.expanding_flags
 	nest_limit :: 2
+	unilateral_nest_limit :: 5
 	if len(c.relater.source_stack) >= nest_limit {
 		if (c.relater.expanding_flags & 1) == 0 && is_deeply_nested_type(c, source, c.relater.source_stack[:], nest_limit, _relater_source_keys(&c.relater)) {
 			c.relater.expanding_flags |= 1
@@ -111,7 +114,10 @@ _relate_objects :: proc(
 		}
 	}
 	defer c.relater.expanding_flags = save_expanding
-	if c.relater.expanding_flags == 3 {
+	unilateral_deep := len(c.relater.source_stack) >= unilateral_nest_limit &&
+		(((c.relater.expanding_flags & 1) != 0 && is_deeply_nested_type(c, source, c.relater.source_stack[:], unilateral_nest_limit, _relater_source_keys(&c.relater))) ||
+			((c.relater.expanding_flags & 2) != 0 && is_deeply_nested_type(c, target, c.relater.target_stack[:], unilateral_nest_limit, _relater_target_keys(&c.relater))))
+	if c.relater.expanding_flags == 3 || unilateral_deep {
 		c.relater.had_unreliable_cutoff = true
 		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
 		return .Maybe

@@ -1716,15 +1716,15 @@ _relate_type_level_deferred :: proc(
 	}
 
 	// 5. Conditional types: try evaluating, structural deferred comparison, or base constraint (`true | false`)!
-	// Exact tsgo unilateral conditional cutoff (relater.go:3575, 3756): if we reach 10 levels of nesting
-	// for the same conditional type on either source or target, assume it is an infinitely expanding
+	// Unilateral conditional nesting cutoff: if we reach 6 levels of nesting for the same
+	// conditional type on either source or target, assume it is an infinitely expanding
 	// recursive conditional type and bail out with `.Maybe`.
-	if sk == .Conditional && is_deeply_nested_type(c, source, c.relater.source_stack[:], 10, _relater_source_keys(&c.relater)) {
+	if sk == .Conditional && is_deeply_nested_type(c, source, c.relater.source_stack[:], 6, _relater_source_keys(&c.relater)) {
 		c.relater.had_unreliable_cutoff = true
 		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
 		return .Maybe
 	}
-	if tk == .Conditional && is_deeply_nested_type(c, target, c.relater.target_stack[:], 10, _relater_target_keys(&c.relater)) {
+	if tk == .Conditional && is_deeply_nested_type(c, target, c.relater.target_stack[:], 6, _relater_target_keys(&c.relater)) {
 		c.relater.had_unreliable_cutoff = true
 		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
 		return .Maybe
@@ -1830,7 +1830,7 @@ _relate_type_level_deferred :: proc(
 		//     (e.g. `K extends keyof TP ? ({} extends Pick<TP, K> ? TD[K] | Exclude<TP[K], undefined> : Exclude<TP[K], undefined>) : TD[K]`
 		//     against `Logic`), then the conditional soundly relates to `target`!
 		//     Cycle protection is already active via `_relate_type_level`'s `active_deferred`/`source_stack`.
-		if kind != .Identity && kind != .Comparable && !cond_has_infer && len(c.relater.source_stack) < 8 {
+		if kind != .Identity && kind != .Comparable && !cond_has_infer && len(c.relater.source_stack) < 6 {
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			t_br := get_conditional_true_type(c, source)
@@ -1838,7 +1838,7 @@ _relate_type_level_deferred :: proc(
 				c.relater.had_unreliable_cutoff = false
 				rt := _relate_types(c, t_br, target, kind, false, in_target_intersection = in_target_intersection)
 				rt_unreliable := c.relater.had_unreliable_cutoff
-				if rt != .False && !rt_unreliable && len(c.relater.source_stack) < 8 {
+				if rt != .False && !rt_unreliable && len(c.relater.source_stack) < 6 {
 					f_br := get_conditional_false_type(c, source)
 					if f_br != ct.TYPE_NONE && f_br != source {
 						rf := _relate_types(c, f_br, target, kind, false, in_target_intersection = in_target_intersection)
@@ -1901,7 +1901,7 @@ _relate_type_level_deferred :: proc(
 			}
 			skip_infer_target := false
 			if tc != nil && len(tc.infer_params) > 0 {
-				if len(c.relater.target_stack) >= 6 {
+				if len(c.relater.target_stack) >= 4 {
 					skip_infer_target = true
 				} else if tc.decl != binder.NODE_REF_NONE {
 					// Walk past trailing identical `target` frames (from source-side reductions
@@ -2036,12 +2036,12 @@ _relate_type_level_deferred :: proc(
 	//    `HTMLElementEventMap[K]` <: `ElementEventMap[K]` in lib.dom.d.ts `addEventListener`),
 	//    source base constraint (including `substitute_indexed_mapped_type`, homomorphic array/tuple
 	//    mapped indexing, and intersection base objects), and concrete-key target `T["k"]` unwrap!
-	if sk == .Indexed_Access && is_deeply_nested_type(c, source, c.relater.source_stack[:], 10, _relater_source_keys(&c.relater)) {
+	if sk == .Indexed_Access && is_deeply_nested_type(c, source, c.relater.source_stack[:], 6, _relater_source_keys(&c.relater)) {
 		c.relater.had_unreliable_cutoff = true
 		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
 		return .Maybe
 	}
-	if tk == .Indexed_Access && is_deeply_nested_type(c, target, c.relater.target_stack[:], 10, _relater_target_keys(&c.relater)) {
+	if tk == .Indexed_Access && is_deeply_nested_type(c, target, c.relater.target_stack[:], 6, _relater_target_keys(&c.relater)) {
 		c.relater.had_unreliable_cutoff = true
 		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
 		return .Maybe
