@@ -740,6 +740,7 @@ _check_astro_props_expr :: proc(
 					if reg_id := ct.store_object(&c.store, props_t).regular_type; reg_id != ct.TYPE_NONE {
 						_ = ct.object_add_prop(&c.store, reg_id, ch_pinfo)
 					}
+					_invalidate_prop_lookup_cache(c)
 				}
 			}
 		}

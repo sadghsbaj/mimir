@@ -1013,6 +1013,7 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 	// (so `function fn() { return fn.n; }` sees `fn.n`).
 	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
 		_populate_exports_into_object(c, obj_id, sym.exports)
+		_invalidate_prop_lookup_cache(c)
 	}
 
 	for i in 0 ..< pending_len {
@@ -1153,6 +1154,9 @@ _populate_function_expando_props :: proc(
 		}
 		for ep in expando_props {
 			_ = ct.object_add_prop(&c.store, obj_id, ep)
+		}
+		if len(expando_props) > 0 {
+			_invalidate_prop_lookup_cache(c)
 		}
 		break
 	}

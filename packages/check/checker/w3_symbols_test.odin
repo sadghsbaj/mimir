@@ -122,6 +122,35 @@ void bad;
 	testing.expect(t, _w3s_has_tag(&res_neg, "property_not_exist"), "missing property on intersection must still fail")
 }
 
+@(test)
+test_w3_perf7_prop_lookup_cache_invalidated_on_static_class_members :: proc(t: ^testing.T) {
+	// Red-team regression: static getter referencing a later unannotated static field must not
+	// poison `prop_lookup_cache` with the provisional `TYPE_ANY` shell before Pass 2B finishes.
+	res_getter := _w3s_check(`
+class C {
+  static get a() { return C.b; }
+  static b = 123;
+}
+const ok: number = C.b;
+const bad: string = C.b;
+void ok; void bad;
+`)
+	defer check_memory_result_destroy(&res_getter)
+	testing.expect_value(t, _w3s_count_tag(&res_getter, "type_not_assignable"), 1)
+
+	// Same check when a static field initializer reads a later unannotated static field.
+	res_field := _w3s_check(`
+class D {
+  static a = D.b;
+  static b = 123;
+}
+const bad: string = D.b;
+void bad;
+`)
+	defer check_memory_result_destroy(&res_field)
+	testing.expect(t, _w3s_has_tag(&res_field, "type_not_assignable"), "C.b must resolve to number, not stale TYPE_ANY")
+}
+
 // =============================================================================
 // 2. Perf-6 & X-1: Deep Generic Alias DAG Caching, Boundary Flattening & Real Cycles
 // =============================================================================

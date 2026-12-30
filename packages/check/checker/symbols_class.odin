@@ -1576,13 +1576,19 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 	// unannotated static getter bodies, and unannotated static method bodies so forward
 	// static references (`static s = C.#method()`, `static get #f() { A.#x = 1; }`, etc.)
 	// resolve cleanly!
+	// Elevate `members_resolving_depth` across Phase 2 (and flush `prop_lookup_cache` on exit)
+	// so provisional `TYPE_ANY` static shells are never cached into `prop_lookup_cache` before
+	// Pass 2B, `prototype`, and merged namespace exports finish mutating `ctor_obj_id`.
 	save_cls := c.cur_class_sym
 	save_this := c.cur_this_type
 	c.cur_class_sym = sym.id
 	c.cur_this_type = final_ctor_t
+	c.members_resolving_depth += 1
 	defer {
 		c.cur_class_sym = save_cls
 		c.cur_this_type = save_this
+		c.members_resolving_depth -= 1
+		_invalidate_prop_lookup_cache(c)
 	}
 
 	if cls.body != nil {

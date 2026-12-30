@@ -3392,6 +3392,53 @@ _mapper_targets_mention_any_info :: proc(
 	return false
 }
 
+// Returns true iff the conditional type's AST node `cond_decl` is lexically nested inside
+// the declaring owner of at least one type parameter in `infos`.
+// Only lexically nested conditionals can capture an unbound outer inference type parameter
+// directly without going through `cd.mapper` (already inspected by `_mapper_targets_mention_any_info`).
+@(private = "file", require_results)
+_cond_decl_in_any_info_scope :: proc(
+	c: ^Checker,
+	cond_decl: binder.Node_Ref,
+	infos: []Inference_Info,
+) -> bool {
+	if c == nil || c.pb == nil || cond_decl == binder.NODE_REF_NONE || len(infos) == 0 {
+		return false
+	}
+	f := binder.get_file(c.pb, cond_decl.file)
+	if f == nil || int(cond_decl.node) >= len(f.parents) {
+		return false
+	}
+	for &info in infos {
+		tp := ct.store_type_param(&c.store, info.type_param)
+		if tp == nil || tp.decl == binder.NODE_REF_NONE || tp.decl.file != cond_decl.file {
+			continue
+		}
+		if int(tp.decl.node) >= len(f.parents) {
+			continue
+		}
+		owner := f.parents[tp.decl.node]
+		if owner != syntax.NODE_ID_NONE && int(owner) < len(f.nodes) {
+			if _, is_tpd := f.nodes[owner].(^ast.Ts_Type_Parameter_Declaration); is_tpd {
+				if int(owner) < len(f.parents) {
+					owner = f.parents[owner]
+				}
+			}
+		}
+		if owner == syntax.NODE_ID_NONE {
+			continue
+		}
+		cur := cond_decl.node
+		for step := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.parents) && step < 64; step += 1 {
+			if cur == owner {
+				return true
+			}
+			cur = f.parents[cur]
+		}
+	}
+	return false
+}
+
 @(private = "package", require_results)
 _type_mentions_any_info :: proc(
 	c: ^Checker,
@@ -3535,19 +3582,22 @@ _type_mentions_any_info :: proc(
 					_type_mentions_any_info(c, cd_val.false_type, raw_infos, depth + 1, v) {
 					return true
 				}
-				// Lazy conditional branches (`true_type` / `false_type` unresolved) may still
-				// reference an unbound outer inference type parameter directly without appearing in
-				// `check_type`, `extends_type`, or `mapper`. Resolve silently with a depth guard.
-				if depth < 6 && (cd_val.resolved_true == ct.TYPE_NONE || cd_val.resolved_false == ct.TYPE_NONE) {
+				// Lazy conditional branches (`true_type` / `false_type` unresolved) can only
+				// lexically reference an unbound outer inference type parameter (without going
+				// through `cd_val.mapper`, already checked above) when the conditional's AST node
+				// is nested inside that type parameter's declaring owner scope.
+				if depth < 6 && cd_val.decl != binder.NODE_REF_NONE &&
+					(cd_val.true_type == ct.TYPE_NONE || cd_val.false_type == ct.TYPE_NONE) &&
+					_cond_decl_in_any_info_scope(c, cd_val.decl, raw_infos) {
 					saved_diags := c.diags
 					c.diags = nil
 					defer c.diags = saved_diags
-					if cd_val.resolved_true == ct.TYPE_NONE {
+					if cd_val.true_type == ct.TYPE_NONE && cd_val.resolved_true == ct.TYPE_NONE {
 						if _type_mentions_any_info(c, get_conditional_true_type(c, id), infos, depth + 1, v) {
 							return true
 						}
 					}
-					if cd_val.resolved_false == ct.TYPE_NONE {
+					if cd_val.false_type == ct.TYPE_NONE && cd_val.resolved_false == ct.TYPE_NONE {
 						if _type_mentions_any_info(c, get_conditional_false_type(c, id), infos, depth + 1, v) {
 							return true
 						}

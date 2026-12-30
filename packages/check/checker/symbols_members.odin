@@ -536,9 +536,16 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 				_, _ = append(&worklist, pair.dst)
 			}
 		}
-		if len(ready) > 0 && c.prop_lookup_cache != nil {
-			mem.zero_slice(c.prop_lookup_cache)
+		if len(ready) > 0 {
+			_invalidate_prop_lookup_cache(c)
 		}
+	}
+}
+
+@(private = "package")
+_invalidate_prop_lookup_cache :: #force_inline proc(c: ^Checker) {
+	if c.prop_lookup_cache != nil {
+		mem.zero_slice(c.prop_lookup_cache)
 	}
 }
 
