@@ -2192,7 +2192,8 @@ _relate_intersection_source_to_object_body :: proc(
 					m = resolved
 					mk = ct.store_kind(&c.store, m)
 				} else {
-					// Deferred mapped types are implicitly indexable (verified below via `_relate_deferred_mapped_to_object_index`).
+					// Deferred mapped constituents of an intersection are implicitly indexable
+					// with 0 concrete props/index sigs (matching `tsgo` `indexSignaturesRelatedTo`).
 					continue
 				}
 			}
@@ -2266,48 +2267,6 @@ _relate_intersection_source_to_object_body :: proc(
 			// (c) Implicit indexability requires ALL constituents to be implicitly indexable.
 			if !all_implicit_indexable {
 				return .False
-			}
-
-			// Check any deferred `.Mapped` constituent against `target` index signature.
-			// Pool X-4: when `m` has `optional_mod == .Add` and `t_idx.key_type != number`, if
-			// another constituent `m2` is a non-optional `.Mapped` covering the same or superset
-			// key constraint (`V & (V | undefined) == V`), strip `optional_mod == .Add`'s `| undefined`!
-			for m, m_idx in m_copy {
-				if ct.store_kind(&c.store, m) == .Mapped {
-					resolved := resolve_mapped_type(c, m)
-					if resolved == m || resolved == ct.TYPE_NONE {
-						strip_opt := false
-						if t_idx.key_type != ct.TYPE_NUMBER {
-							if mmd := ct.store_mapped(&c.store, m); mmd != nil && mmd.optional_mod == .Add && mmd.name_type == ct.TYPE_NONE {
-								m_con := instantiate_type(c, mmd.constraint_type, mmd.mapper)
-								if m_con != ct.TYPE_NONE {
-									for m2, m2_idx in m_copy {
-										if m2_idx == m_idx || ct.store_kind(&c.store, m2) != .Mapped {
-											continue
-										}
-										m2_res := resolve_mapped_type(c, m2)
-										if m2_res != m2 && m2_res != ct.TYPE_NONE {
-											continue
-										}
-										if m2md := ct.store_mapped(&c.store, m2); m2md != nil && m2md.optional_mod != .Add && m2md.name_type == ct.TYPE_NONE {
-											m2_con := instantiate_type(c, m2md.constraint_type, m2md.mapper)
-											if m2_con != ct.TYPE_NONE &&
-												(m_con == m2_con || _relate_types(c, m_con, m2_con, .Assignable, false) != .False) {
-												strip_opt = true
-												break
-											}
-										}
-									}
-								}
-							}
-						}
-						mr := _relate_deferred_mapped_to_object_index(c, m, target, kind, strip_add_optional = strip_opt)
-						if mr == .False {
-							return .False
-						}
-						result = ct.ternary_and(result, mr)
-					}
-				}
 			}
 
 			if t_idx.value_type == ct.TYPE_ANY && kind != .Identity {

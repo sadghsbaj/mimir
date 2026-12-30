@@ -313,7 +313,7 @@ _get_type_param_variances_ex :: proc(
 			members_ensured = true
 			ensure_object_members_resolved(c, base_t)
 			if bh := ct.store_header(&c.store, base_t); bh == nil || (.Members_Resolving in bh.object_flags) {
-				out[i] = {.Unmeasurable}
+				out[i] = {.Covariant, .Contravariant, .Unreliable}
 				continue
 			}
 		}
@@ -895,10 +895,14 @@ _ctx_mentions_target_tp :: #force_inline proc(
 	tid: ct.Type_Id,
 	mapper_id: ct.Mapper_Id = ct.MAPPER_ID_NONE,
 ) -> bool {
+	hit_depth := false
+	res: bool
 	if ctx.root_has_poly_this {
-		return _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ctx.root_this_tp, ctx.root_obj)
+		res = _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ctx.root_this_tp, ctx.root_obj, &hit_depth)
+	} else {
+		res = _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0, nil, nil, ct.TYPE_NONE, ct.TYPE_NONE, &hit_depth)
 	}
-	return _type_mentions_target_tp(ctx.c, tid, ctx.target_tp, mapper_id, 0)
+	return res || hit_depth
 }
 
 @(private = "file", require_results)
@@ -982,8 +986,10 @@ _walk_object_members_for_variance :: proc(
 		}
 		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, obj_id))[i]
 		if ii.key_type != ct.TYPE_NONE && _ctx_mentions_target_tp(ctx, ii.key_type) {
-			ctx.acc.unmeasurable = true
-			return
+			ctx.acc.seen_cov = true
+			ctx.acc.seen_contra = true
+			ctx.acc.unreliable = true
+			continue
 		}
 		_walk_type_for_variance(ctx, ii.value_type, pol, depth + 1)
 	}
@@ -1086,15 +1092,22 @@ _walk_type_for_variance :: proc(
 	c := ctx.c
 	// Polymorphic `this` of the measured class/interface in contravariant/invariant position
 	// flips variance on self-recursion (`interface Bad<T> { val: T; fn: (x: this) => void }`).
+	// Per `tsgo` `relater.go:1960`, `.Unmeasurable` is reserved strictly for `-?` mapped types;
+	// contravariant `this` and depth/visited cutoffs yield `Invariant | Unreliable` so
+	// `Foo<T...> <: Foo<any...>` resolves in O(1) while differing concrete args still fall back.
 	if ctx.root_this_tp != ct.TYPE_NONE && tid == ctx.root_this_tp {
 		if pol == .Contravariant || pol == .Invariant {
-			ctx.acc.unmeasurable = true
+			ctx.acc.seen_cov = true
+			ctx.acc.seen_contra = true
+			ctx.acc.unreliable = true
 		}
 		return
 	}
 	if depth >= VARIANCE_WALK_MAX_DEPTH {
 		if _ctx_mentions_target_tp(ctx, tid) {
-			ctx.acc.unmeasurable = true
+			ctx.acc.seen_cov = true
+			ctx.acc.seen_contra = true
+			ctx.acc.unreliable = true
 		}
 		return
 	}
@@ -1117,7 +1130,9 @@ _walk_type_for_variance :: proc(
 
 	entered, overflow := _var_visited_enter(&ctx.visited, tid, pol)
 	if overflow {
-		ctx.acc.unmeasurable = true
+		ctx.acc.seen_cov = true
+		ctx.acc.seen_contra = true
+		ctx.acc.unreliable = true
 		return
 	}
 	if !entered {
@@ -1276,11 +1291,13 @@ _walk_type_for_variance :: proc(
 					_walk_type_for_variance(&sub_ctx, arg, .Covariant, depth + 1)
 					_var_visited_destroy(&sub_ctx.visited)
 					if sub_ctx.acc.unmeasurable {
-						ctx.acc.unmeasurable = true
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
 						if sub_ctx.acc.unmeasurable_by_cond {
 							ctx.acc.unmeasurable_by_cond = true
 						}
-						return
+						continue
 					}
 					if sub_ctx.acc.seen_contra {
 						ctx.acc.seen_cov = true
@@ -1323,7 +1340,9 @@ _walk_type_for_variance :: proc(
 				needed_mask = ~u64(0)
 			}
 			if target_sym == binder.SYMBOL_ID_NONE {
-				ctx.acc.unmeasurable = true
+				ctx.acc.seen_cov = true
+				ctx.acc.seen_contra = true
+				ctx.acc.unreliable = true
 				return
 			}
 
@@ -1357,8 +1376,11 @@ _walk_type_for_variance :: proc(
 
 			sub_vars, _ := _get_type_param_variances_ex(c, target_sym, needed_mask)
 			if len(sub_vars) == 0 {
-				// Unresolvable target (e.g. `Members_Resolving` or non-object).
-				ctx.acc.unmeasurable = true
+				// Unresolvable target (e.g. `Members_Resolving` or non-object): yield
+				// `Invariant | Unreliable` (NOT `.Unmeasurable`) per `tsgo` `relater.go:1960`.
+				ctx.acc.seen_cov = true
+				ctx.acc.seen_contra = true
+				ctx.acc.unreliable = true
 				return
 			}
 			for arg, j in targs {
@@ -1366,16 +1388,22 @@ _walk_type_for_variance :: proc(
 					continue
 				}
 				if j >= len(sub_vars) {
-					ctx.acc.unmeasurable = true
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					ctx.acc.unreliable = true
 					return
 				}
 				sv := sub_vars[j]
 				if .Unmeasurable in sv {
-					ctx.acc.unmeasurable = true
+					// Nested `.Unmeasurable` degrades to `Invariant | Unreliable` on outer types
+					// (direct `-?` mapped types still produce `.Unmeasurable` on their owning type).
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					ctx.acc.unreliable = true
 					if c.variance_cache.active_unmeasurable_by_cond {
 						ctx.acc.unmeasurable_by_cond = true
 					}
-					return
+					continue
 				}
 				if .Unreliable in sv {
 					ctx.acc.unreliable = true
@@ -1399,7 +1427,9 @@ _walk_type_for_variance :: proc(
 		// Case B: Uninstantiated nominal class/interface cannot introduce `target_tp` unless self.
 		if (.Class in obj_flags) || (.Interface in obj_flags) {
 			if tid == ctx.root_obj && (pol == .Contravariant || pol == .Invariant) {
-				ctx.acc.unmeasurable = true
+				ctx.acc.seen_cov = true
+				ctx.acc.seen_contra = true
+				ctx.acc.unreliable = true
 			}
 			return
 		}
@@ -1649,27 +1679,88 @@ _walk_type_for_variance :: proc(
 				if !ctx.acc.unmeasurable {
 					_walk_type_for_variance(ctx, cd.false_type, pol, depth + 1)
 				}
-			} else if _has_real_decl(cd.decl) && is_type_param_possibly_referenced(c, ctx.target_tp, cd.decl) {
-				true_t := _resolve_cond_branch_silent(c, tid, true)
-				false_t := _resolve_cond_branch_silent(c, tid, false)
-				if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
-					_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-					if !ctx.acc.unmeasurable {
-						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+			} else if _has_real_decl(cd.decl) {
+				refs_tp := is_type_param_possibly_referenced(c, ctx.target_tp, cd.decl)
+				refs_this := !refs_tp && ctx.root_has_poly_this &&
+					depth < VARIANCE_WALK_MAX_DEPTH - 2 &&
+					is_type_param_possibly_referenced(c, ctx.root_this_tp, cd.decl)
+				if refs_tp || refs_this {
+					in_active_cond := false
+					for ci in 0 ..< ctx.active_cond_len {
+						if ctx.active_cond_decls[ci] == cd.decl {
+							in_active_cond = true
+							break
+						}
 					}
-				} else {
-					ctx.acc.seen_cov = true
-					ctx.acc.seen_contra = true
-					ctx.acc.unreliable = true
-					ctx.acc.unmeasurable_by_cond = true
+					if in_active_cond {
+						if refs_tp {
+							ctx.acc.seen_cov = true
+							ctx.acc.seen_contra = true
+							ctx.acc.unreliable = true
+							ctx.acc.unmeasurable_by_cond = true
+						}
+						return
+					}
+					saved_cond_len := ctx.active_cond_len
+					if ctx.active_cond_len < len(ctx.active_cond_decls) {
+						ctx.active_cond_decls[ctx.active_cond_len] = cd.decl
+						ctx.active_cond_len += 1
+					}
+					defer ctx.active_cond_len = saved_cond_len
+
+					true_t := _resolve_cond_branch_silent(c, tid, true)
+					false_t := _resolve_cond_branch_silent(c, tid, false)
+					if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
+						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+						if !ctx.acc.unmeasurable {
+							_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+						}
+					} else if refs_tp {
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+						ctx.acc.unmeasurable_by_cond = true
+					}
 				}
 			}
 		} else {
 			r_this := ctx.root_this_tp if ctx.root_has_poly_this else ct.TYPE_NONE
 			r_obj := ctx.root_obj if ctx.root_has_poly_this else ct.TYPE_NONE
-			if _mapper_targets_mention_tp(c, cd.mapper, ctx.target_tp, 0, nil, nil, r_this, r_obj) ||
+			cond_mentions_tp := _mapper_targets_mention_tp(c, cd.mapper, ctx.target_tp, 0, nil, nil, r_this, r_obj) ||
 				(cd.true_type != ct.TYPE_NONE && _ctx_mentions_target_tp(ctx, cd.true_type, cd.mapper)) ||
-				(cd.false_type != ct.TYPE_NONE && _ctx_mentions_target_tp(ctx, cd.false_type, cd.mapper)) {
+				(cd.false_type != ct.TYPE_NONE && _ctx_mentions_target_tp(ctx, cd.false_type, cd.mapper))
+			// Polymorphic `this` bound through `cd.mapper` (e.g. `UpdateWithout<this, ...>`):
+			// resolve and walk branches (cycle/depth-guarded) so `this["_"]["queryResult"]`
+			// inside the branch resolves to `target_tp`!
+			cond_has_poly_this := !cond_mentions_tp && ctx.root_has_poly_this &&
+				depth < VARIANCE_WALK_MAX_DEPTH - 2 &&
+				_mapper_targets_mention_tp(c, cd.mapper, ctx.root_this_tp, 0, nil)
+			if cond_mentions_tp || cond_has_poly_this {
+				in_active_cond := false
+				if _has_real_decl(cd.decl) {
+					for ci in 0 ..< ctx.active_cond_len {
+						if ctx.active_cond_decls[ci] == cd.decl {
+							in_active_cond = true
+							break
+						}
+					}
+				}
+				if in_active_cond {
+					if cond_mentions_tp {
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+						ctx.acc.unmeasurable_by_cond = true
+					}
+					return
+				}
+				saved_cond_len := ctx.active_cond_len
+				if _has_real_decl(cd.decl) && ctx.active_cond_len < len(ctx.active_cond_decls) {
+					ctx.active_cond_decls[ctx.active_cond_len] = cd.decl
+					ctx.active_cond_len += 1
+				}
+				defer ctx.active_cond_len = saved_cond_len
+
 				true_t := _resolve_cond_branch_silent(c, tid, true)
 				false_t := _resolve_cond_branch_silent(c, tid, false)
 				if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
@@ -1677,7 +1768,7 @@ _walk_type_for_variance :: proc(
 					if !ctx.acc.unmeasurable {
 						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
 					}
-				} else {
+				} else if cond_mentions_tp {
 					ctx.acc.seen_cov = true
 					ctx.acc.seen_contra = true
 					ctx.acc.unreliable = true
@@ -1763,31 +1854,54 @@ _walk_type_for_variance :: proc(
 				}
 			}
 		}
-		if md.mapper == ct.MAPPER_ID_NONE {
-			_walk_type_for_variance(ctx, md.template_type, pol, depth + 1)
-		} else if _ctx_mentions_target_tp(ctx, md.template_type, md.mapper) {
-			// Resolve simple `template_type` mapped directly (e.g. `T[P]` under `T -> target_tp` is covariant!),
-			// or instantiate mapped templates (e.g. `ZodFormattedError<T[K]>`, `OutputTypeOfTuple<T>`)
-			// silently under `md.mapper` so monotone/recursive templates measure exact variance.
-			if ia := ct.store_indexed_access(&c.store, md.template_type); ia != nil && ia.index_type == md.type_param {
-				mapped_obj := _apply_mapper_if_tp(c, ia.object_type, md.mapper)
-				_walk_type_for_variance(ctx, mapped_obj, pol, depth + 1)
-			} else if depth < VARIANCE_WALK_MAX_DEPTH - 2 {
+		if md.template_type == ct.TYPE_NONE && depth < VARIANCE_WALK_MAX_DEPTH - 2 {
+			r_this := ctx.root_this_tp if ctx.root_has_poly_this else ct.TYPE_NONE
+			r_obj := ctx.root_obj if ctx.root_has_poly_this else ct.TYPE_NONE
+			need_pop := md.mapper == ct.MAPPER_ID_NONE ||
+				_mapper_targets_mention_tp(c, md.mapper, ctx.target_tp, 0, nil, nil, r_this, r_obj) ||
+				(ctx.root_has_poly_this && _mapper_targets_mention_tp(c, md.mapper, ctx.root_this_tp, 0, nil))
+			if need_pop {
 				saved_diags := c.diags
 				c.diags = nil
-				inst_tmpl := instantiate_type(c, md.template_type, md.mapper)
-				c.diags = saved_diags
-				if inst_tmpl != ct.TYPE_NONE && inst_tmpl != md.template_type {
-					_walk_type_for_variance(ctx, inst_tmpl, pol, depth + 1)
-				} else {
-					ctx.acc.seen_cov = true
-					ctx.acc.seen_contra = true
-					ctx.acc.unreliable = true
+				if pop_md := _ensure_mapped_template_populated(c, tid); pop_md != nil {
+					md = pop_md^
 				}
+				c.diags = saved_diags
+			}
+		}
+		if md.template_type != ct.TYPE_NONE {
+			if md.mapper == ct.MAPPER_ID_NONE {
+				_walk_type_for_variance(ctx, md.template_type, pol, depth + 1)
 			} else {
-				ctx.acc.seen_cov = true
-				ctx.acc.seen_contra = true
-				ctx.acc.unreliable = true
+				tmpl_mentions_tp := _ctx_mentions_target_tp(ctx, md.template_type, md.mapper)
+				mapper_has_poly_this := !tmpl_mentions_tp && ctx.root_has_poly_this &&
+					depth < VARIANCE_WALK_MAX_DEPTH - 2 &&
+					_mapper_targets_mention_tp(c, md.mapper, ctx.root_this_tp, 0, nil)
+				if tmpl_mentions_tp || mapper_has_poly_this {
+					// Resolve simple `template_type` mapped directly (e.g. `T[P]` under `T -> target_tp` is covariant!),
+					// or instantiate mapped templates (e.g. `ZodFormattedError<T[K]>`, `OutputTypeOfTuple<T>`)
+					// silently under `md.mapper` so monotone/recursive templates measure exact variance.
+					if ia := ct.store_indexed_access(&c.store, md.template_type); ia != nil && ia.index_type == md.type_param {
+						mapped_obj := _apply_mapper_if_tp(c, ia.object_type, md.mapper)
+						_walk_type_for_variance(ctx, mapped_obj, pol, depth + 1)
+					} else if depth < VARIANCE_WALK_MAX_DEPTH - 2 {
+						saved_diags := c.diags
+						c.diags = nil
+						inst_tmpl := instantiate_type(c, md.template_type, md.mapper)
+						c.diags = saved_diags
+						if inst_tmpl != ct.TYPE_NONE && inst_tmpl != md.template_type {
+							_walk_type_for_variance(ctx, inst_tmpl, pol, depth + 1)
+						} else if tmpl_mentions_tp {
+							ctx.acc.seen_cov = true
+							ctx.acc.seen_contra = true
+							ctx.acc.unreliable = true
+						}
+					} else if tmpl_mentions_tp {
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+					}
+				}
 			}
 		}
 
@@ -2373,6 +2487,7 @@ _type_mentions_target_tp :: proc(
 	cutoff: ^bool = nil,
 	root_this_tp: ct.Type_Id = ct.TYPE_NONE,
 	root_obj: ct.Type_Id = ct.TYPE_NONE,
+	depth_cutoff: ^bool = nil,
 ) -> bool {
 	if tid < ct.TYPE_FIRST_DYNAMIC || target_tp == ct.TYPE_NONE {
 		return false
@@ -2381,6 +2496,9 @@ _type_mentions_target_tp :: proc(
 		if cutoff != nil {
 			cutoff^ = true
 		}
+		if depth_cutoff != nil {
+			depth_cutoff^ = true
+		}
 		return false
 	}
 	if tid == target_tp {
@@ -2388,7 +2506,7 @@ _type_mentions_target_tp :: proc(
 			return true
 		}
 		mapped := instantiate_type(c, tid, mapper_id)
-		return mapped == target_tp || (mapped != tid && _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj))
+		return mapped == target_tp || (mapped != tid && _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff))
 	}
 	h := ct.store_header(&c.store, tid)
 	if h == nil {
@@ -2399,7 +2517,7 @@ _type_mentions_target_tp :: proc(
 		if mapper_id != ct.MAPPER_ID_NONE {
 			mapped := instantiate_type(c, tid, mapper_id)
 			if mapped != tid {
-				return _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj)
+				return _type_mentions_target_tp(c, mapped, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
 			}
 		}
 		return false
@@ -2444,7 +2562,7 @@ _type_mentions_target_tp :: proc(
 			n := len(u.types)
 			for i in 0 ..< n {
 				m := ct.store_union(&c.store, tid).types[i]
-				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 					res = true
 					break
 				}
@@ -2455,7 +2573,7 @@ _type_mentions_target_tp :: proc(
 			n := len(inter.types)
 			for i in 0 ..< n {
 				m := ct.store_intersection(&c.store, tid).types[i]
-				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+				if _type_mentions_target_tp(c, m, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 					res = true
 					break
 				}
@@ -2466,7 +2584,7 @@ _type_mentions_target_tp :: proc(
 			n := len(tup.elem_types)
 			for i in 0 ..< n {
 				el := ct.store_tuple(&c.store, tid).elem_types[i]
-				if _type_mentions_target_tp(c, el, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+				if _type_mentions_target_tp(c, el, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 					res = true
 					break
 				}
@@ -2480,7 +2598,7 @@ _type_mentions_target_tp :: proc(
 				n_args := len(ct.object_type_args(&c.store, obj))
 				for i in 0 ..< n_args {
 					a := ct.object_type_args(&c.store, ct.store_object(&c.store, tid))[i]
-					if _type_mentions_target_tp(c, a, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+					if _type_mentions_target_tp(c, a, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 						res = true
 						break
 					}
@@ -2494,7 +2612,7 @@ _type_mentions_target_tp :: proc(
 				if mapper_id != ct.MAPPER_ID_NONE {
 					next_m, _ = ct.combine_mappers(&c.store, next_m, mapper_id)
 				}
-				res = _type_mentions_target_tp(c, obj_target, target_tp, next_m, depth + 1, v, child_cut, root_this_tp, root_obj)
+				res = _type_mentions_target_tp(c, obj_target, target_tp, next_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 			} else {
 				if .Members_Resolved not_in obj_flags {
 					if child_cut != nil {
@@ -2509,21 +2627,21 @@ _type_mentions_target_tp :: proc(
 						s_this := sig.this_param
 						s_pred := sig.predicate.type_id
 						n_params := len(sig.params)
-						if _type_mentions_target_tp(c, s_ret, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+						if _type_mentions_target_tp(c, s_ret, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 							res = true
 							break
 						}
-						if s_this != ct.TYPE_NONE && _type_mentions_target_tp(c, s_this, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+						if s_this != ct.TYPE_NONE && _type_mentions_target_tp(c, s_this, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 							res = true
 							break
 						}
-						if s_pred != ct.TYPE_NONE && _type_mentions_target_tp(c, s_pred, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+						if s_pred != ct.TYPE_NONE && _type_mentions_target_tp(c, s_pred, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 							res = true
 							break
 						}
 						for pi in 0 ..< n_params {
 							pt := ct.store_signature(&c.store, sid).params[pi].type_id
-							if _type_mentions_target_tp(c, pt, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+							if _type_mentions_target_tp(c, pt, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 								res = true
 								break
 							}
@@ -2540,13 +2658,13 @@ _type_mentions_target_tp :: proc(
 						if sig := ct.store_signature(&c.store, sid); sig != nil {
 							s_ret := sig.return_type
 							n_params := len(sig.params)
-							if _type_mentions_target_tp(c, s_ret, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+							if _type_mentions_target_tp(c, s_ret, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 								res = true
 								break
 							}
 							for pi in 0 ..< n_params {
 								pt := ct.store_signature(&c.store, sid).params[pi].type_id
-								if _type_mentions_target_tp(c, pt, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+								if _type_mentions_target_tp(c, pt, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 									res = true
 									break
 								}
@@ -2561,7 +2679,7 @@ _type_mentions_target_tp :: proc(
 					n_props := len(ct.object_props(&c.store, ct.store_object(&c.store, tid)))
 					for pi in 0 ..< n_props {
 						pt := ct.object_props(&c.store, ct.store_object(&c.store, tid))[pi].type_id
-						if _type_mentions_target_tp(c, pt, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+						if _type_mentions_target_tp(c, pt, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 							res = true
 							break
 						}
@@ -2571,8 +2689,8 @@ _type_mentions_target_tp :: proc(
 					n_idxs := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, tid)))
 					for ii_i in 0 ..< n_idxs {
 						ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, tid))[ii_i]
-						if _type_mentions_target_tp(c, ii.key_type, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-							_type_mentions_target_tp(c, ii.value_type, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+						if _type_mentions_target_tp(c, ii.key_type, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+							_type_mentions_target_tp(c, ii.value_type, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 							res = true
 							break
 						}
@@ -2582,7 +2700,7 @@ _type_mentions_target_tp :: proc(
 		}
 	case .Index:
 		if idx := ct.store_index_type(&c.store, tid); idx != nil {
-			res = _type_mentions_target_tp(c, idx.target, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj)
+			res = _type_mentions_target_tp(c, idx.target, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 		}
 	case .Indexed_Access:
 		if ia := ct.store_indexed_access(&c.store, tid); ia != nil {
@@ -2590,36 +2708,36 @@ _type_mentions_target_tp :: proc(
 			ia_idx := ia.index_type
 			if root_this_tp != ct.TYPE_NONE && root_obj != ct.TYPE_NONE {
 				if resolved_t, ok := _resolve_this_indexed_access(c, tid, mapper_id, root_this_tp, root_obj, 0); ok && resolved_t != tid {
-					res = _type_mentions_target_tp(c, resolved_t, target_tp, ct.MAPPER_ID_NONE, depth + 1, v, child_cut, root_this_tp, root_obj)
+					res = _type_mentions_target_tp(c, resolved_t, target_tp, ct.MAPPER_ID_NONE, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 					break
 				}
 			}
-			res = _type_mentions_target_tp(c, ia_obj, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-				_type_mentions_target_tp(c, ia_idx, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj)
+			res = _type_mentions_target_tp(c, ia_obj, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+				_type_mentions_target_tp(c, ia_idx, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 		}
 	case .Conditional:
 		if cd_ptr := ct.store_conditional(&c.store, tid); cd_ptr != nil {
 			cd := cd_ptr^
 			inner_m := cd.mapper if mapper_id == ct.MAPPER_ID_NONE else mapper_id
-			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj) {
+			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 				res = true
 			} else {
-				res = _type_mentions_target_tp(c, cd.check_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-					_type_mentions_target_tp(c, cd.extends_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-					_type_mentions_target_tp(c, cd.true_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-					_type_mentions_target_tp(c, cd.false_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj)
+				res = _type_mentions_target_tp(c, cd.check_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+					_type_mentions_target_tp(c, cd.extends_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+					_type_mentions_target_tp(c, cd.true_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+					_type_mentions_target_tp(c, cd.false_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 			}
 		}
 	case .Mapped:
 		if md_ptr := ct.store_mapped(&c.store, tid); md_ptr != nil {
 			md := md_ptr^
 			inner_m := md.mapper if mapper_id == ct.MAPPER_ID_NONE else mapper_id
-			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj) {
+			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 				res = true
 			} else {
-				res = _type_mentions_target_tp(c, md.constraint_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-					(md.name_type != ct.TYPE_NONE && _type_mentions_target_tp(c, md.name_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj)) ||
-					_type_mentions_target_tp(c, md.template_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj)
+				res = _type_mentions_target_tp(c, md.constraint_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+					(md.name_type != ct.TYPE_NONE && _type_mentions_target_tp(c, md.name_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)) ||
+					_type_mentions_target_tp(c, md.template_type, target_tp, inner_m, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 			}
 		}
 	case .Template_Literal:
@@ -2627,7 +2745,7 @@ _type_mentions_target_tp :: proc(
 			n := len(tpl.types)
 			for i in 0 ..< n {
 				et := ct.store_template_literal(&c.store, tid).types[i]
-				if _type_mentions_target_tp(c, et, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) {
+				if _type_mentions_target_tp(c, et, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) {
 					res = true
 					break
 				}
@@ -2635,14 +2753,14 @@ _type_mentions_target_tp :: proc(
 		}
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, tid); sm != nil {
-			res = _type_mentions_target_tp(c, sm.target, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj)
+			res = _type_mentions_target_tp(c, sm.target, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff)
 		}
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, tid); sub != nil {
 			sub_base := sub.base_type
 			sub_con := sub.constraint
-			res = _type_mentions_target_tp(c, sub_base, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj) ||
-				(sub_con != ct.TYPE_NONE && _type_mentions_target_tp(c, sub_con, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj))
+			res = _type_mentions_target_tp(c, sub_base, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff) ||
+				(sub_con != ct.TYPE_NONE && _type_mentions_target_tp(c, sub_con, target_tp, mapper_id, depth + 1, v, child_cut, root_this_tp, root_obj, depth_cutoff))
 		}
 	}
 
@@ -2669,6 +2787,7 @@ _mapper_targets_mention_tp :: proc(
 	cutoff: ^bool = nil,
 	root_this_tp: ct.Type_Id = ct.TYPE_NONE,
 	root_obj: ct.Type_Id = ct.TYPE_NONE,
+	depth_cutoff: ^bool = nil,
 ) -> bool {
 	if mapper_id == ct.MAPPER_ID_NONE {
 		return false
@@ -2676,6 +2795,9 @@ _mapper_targets_mention_tp :: proc(
 	if depth >= 16 {
 		if cutoff != nil {
 			cutoff^ = true
+		}
+		if depth_cutoff != nil {
+			depth_cutoff^ = true
 		}
 		return false
 	}
@@ -2688,20 +2810,20 @@ _mapper_targets_mention_tp :: proc(
 	case .Identity:
 		return false
 	case .Simple:
-		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj)
+		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
 	case .Array:
 		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
 		n := len(tgts)
 		for i in 0 ..< n {
 			t := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))[i]
-			if _type_mentions_target_tp(c, t, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj) {
+			if _type_mentions_target_tp(c, t, target_tp, ct.MAPPER_ID_NONE, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff) {
 				return true
 			}
 		}
 		return false
 	case .Merged, .Composite:
-		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj) ||
-			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj)
+		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff) ||
+			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1, visited, cutoff, root_this_tp, root_obj, depth_cutoff)
 	}
 	return false
 }

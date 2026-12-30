@@ -1771,6 +1771,44 @@ _relate_types :: proc(
 		if kind != .Identity && could_contain_type_variables(c, source) {
 			ik := _pack_relater_pair(source, target)
 			if !_is_active_deferred_pair(&c.relater, ik) {
+				// Cluster X-E2: First try one-step shallow base-constraint reduction on non-Type_Parameter
+				// instantiable constituents (`.Indexed_Access`, `.Conditional`, `.Mapped`) WITHOUT widening
+				// bare `.Type_Parameter`s — e.g. `Config["context"] & {}` -> `(TContext | undefined) & {}`
+				// -> `TContext & {}` instead of transitively widening `TContext` to `Record<string, any>`.
+				if shallow_src := _get_shallow_intersection_base_constraint(c, inter_types); shallow_src != ct.TYPE_NONE && shallow_src != source && shallow_src != ct.TYPE_UNKNOWN {
+					is_root := _is_relater_root(&c.relater)
+					sh_maybe := len(c.relater.maybe_keys)
+					sh_unreliable := c.relater.had_unreliable_cutoff
+					sh_mismatch := c.relater.mismatch
+					_, _ = append(&c.relater.active_deferred, ik)
+					sr := _relate_types(c, shallow_src, target, kind, false, in_target_intersection = in_target_intersection)
+					_ = pop(&c.relater.active_deferred)
+					if sr != .False {
+						sr_unreliable := c.relater.had_unreliable_cutoff
+						sr_was_maybe := sr == .Maybe
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							c.relater.had_unreliable_cutoff = false
+							if sr == .Maybe {
+								sr = .True
+							}
+						}
+						if can_cache_compound && _can_cache_relation(c, hits_before) && sr == .True && !(sr_was_maybe && sr_unreliable) {
+							_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
+						}
+						return sr
+					}
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+					} else {
+						if len(c.relater.maybe_keys) > sh_maybe {
+							resize(&c.relater.maybe_keys, sh_maybe)
+						}
+						c.relater.had_unreliable_cutoff = sh_unreliable
+					}
+					c.relater.mismatch = sh_mismatch
+				}
 				base_src := get_base_constraint_type(c, source)
 				if base_src != source && base_src != ct.TYPE_NONE && base_src != ct.TYPE_UNKNOWN {
 					is_root := _is_relater_root(&c.relater)
@@ -2929,4 +2967,55 @@ _relate_indexed_fn_to_union_by_finite_key :: proc(
 		}
 	}
 	return true
+}
+
+// One-step shallow base-constraint reduction on non-`Type_Parameter` instantiable
+// constituents of an intersection (`.Indexed_Access`, `.Conditional`, `.Mapped`) WITHOUT
+// widening bare `.Type_Parameter`s — e.g. `Config["context"] & {}` -> `(TContext | undefined) & {}`
+// -> `TContext & {}` (preserving `TContext` instead of transitively widening it to its constraint).
+@(private = "file", require_results)
+_get_shallow_intersection_base_constraint :: proc(
+	c: ^Checker,
+	inter_types: []ct.Type_Id,
+) -> ct.Type_Id {
+	if len(inter_types) == 0 {
+		return ct.TYPE_NONE
+	}
+	s_stack: [16]ct.Type_Id = ---
+	s_buf, s_heap := _stack_or_heap_alloc(ct.Type_Id, s_stack[:], len(inter_types), c.heap_alloc)
+	if len(s_buf) != len(inter_types) {
+		return ct.TYPE_NONE
+	}
+	defer if s_heap {
+		delete(s_buf, c.heap_alloc)
+	}
+
+	changed := false
+	for m, i in inter_types {
+		reduced := m
+		#partial switch ct.store_kind(&c.store, m) {
+		case .Indexed_Access:
+			if b := get_indexed_access_base_constraint(c, m); b != ct.TYPE_NONE && b != m && b != ct.TYPE_ERROR && b != ct.TYPE_UNKNOWN {
+				reduced = b
+			}
+		case .Conditional:
+			if b := get_conditional_default_constraint(c, m); b != ct.TYPE_NONE && b != m && b != ct.TYPE_ERROR && b != ct.TYPE_UNKNOWN {
+				reduced = b
+			}
+		case .Mapped:
+			if mmd := ct.store_mapped(&c.store, m); mmd != nil && mmd.optional_mod != .Remove {
+				if b := get_mapped_base_constraint(c, m); b != ct.TYPE_NONE && b != m && b != ct.TYPE_ERROR && b != ct.TYPE_UNKNOWN {
+					reduced = b
+				}
+			}
+		}
+		s_buf[i] = reduced
+		if reduced != m {
+			changed = true
+		}
+	}
+	if !changed {
+		return ct.TYPE_NONE
+	}
+	return make_reduced_intersection(c, s_buf)
 }

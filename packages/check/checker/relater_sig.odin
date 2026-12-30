@@ -113,7 +113,7 @@ _relate_signatures :: proc(
 		// Trivial return-type short-circuits BEFORE erasing return types!
 		s_raw_ret := s_ep.return_type
 		t_raw_ret := t_ep.return_type
-		if t_raw_ret == ct.TYPE_VOID && kind == .Assignable {
+		if t_raw_ret == ct.TYPE_VOID && (kind == .Assignable || kind == .Comparable) {
 			return param_res
 		}
 		if t_raw_ret == ct.TYPE_ANY || (t_raw_ret == ct.TYPE_UNKNOWN && kind != .Strict_Subtype) {
@@ -133,7 +133,7 @@ _relate_signatures :: proc(
 		if t_has_tp {
 			t_ret, _ = _get_erased_sig_ret_and_pred(c, tgt_sig_id, t_raw_ret, t_ep.predicate.type_id)
 		}
-		if t_ret == ct.TYPE_VOID && kind == .Assignable {
+		if t_ret == ct.TYPE_VOID && (kind == .Assignable || kind == .Comparable) {
 			return param_res
 		}
 		ret_r := _relate_types(c, s_ret, t_ret, kind, false)
@@ -798,8 +798,8 @@ _relate_instantiated_signatures :: proc(
 		}
 	}
 
-	// Return type check: `void` target return type accepts ANY source return type in Assignable!
-	if t.return_type == ct.TYPE_VOID && kind == .Assignable {
+	// Return type check: `void` target return type accepts ANY source return type in Assignable & Comparable!
+	if t.return_type == ct.TYPE_VOID && (kind == .Assignable || kind == .Comparable) {
 		return result
 	}
 	ret_r := _relate_types(c, s.return_type, t.return_type, kind, false)
@@ -1013,7 +1013,7 @@ _relate_bivariant_callback_params :: proc(
 		result = ct.ternary_and(result, r)
 	}
 	// - Callback return type: bivariant (`t.return_type <: s.return_type` OR `s.return_type <: t.return_type`).
-	if s.return_type == ct.TYPE_VOID && kind == .Assignable {
+	if s.return_type == ct.TYPE_VOID && (kind == .Assignable || kind == .Comparable) {
 		return result
 	}
 	saved_m := len(c.relater.maybe_keys)
@@ -1447,7 +1447,8 @@ _relate_type_level_deferred :: proc(
 		// Base constraint of a deferred homomorphic mapped type (e.g. `Partial<Props>` where
 		// `Props extends Record<string, any>` has base constraint `Partial<Record<string, any>>` = `{ [key: string]: any }`,
 		// or `{ [P in keyof T]: Template }` over a tuple/array-constrained `T` has base constraint `readonly (Template[P := number])[]`).
-		if base_mapped := _eval_homomorphic_mapped_base_constraint(c, source, target); base_mapped != ct.TYPE_NONE && base_mapped != source {
+		base_mapped := _eval_homomorphic_mapped_base_constraint(c, source, target)
+		if base_mapped != ct.TYPE_NONE && base_mapped != source {
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			if r := _relate_types(c, base_mapped, target, kind, false); r != .False {
@@ -1457,6 +1458,27 @@ _relate_type_level_deferred :: proc(
 				resize(&c.relater.maybe_keys, saved_maybe)
 			}
 			c.relater.had_unreliable_cutoff = saved_unreliable
+		}
+		// Cluster X-C: General mapped base constraint (`get_mapped_base_constraint`), e.g. when a
+		// deferred mapped type reduces to a non-`.Mapped` base object/record/union constraint.
+		// Soundness: skip `optional_mod == .Remove` (`-?`) because `Required<P>` is NOT covariant
+		// in `P`'s base constraint (`Required<{}>` is not assignable to `Required<Partial<Base>>`).
+		if kind != .Identity {
+			if smd_bc := ct.store_mapped(&c.store, source); smd_bc != nil && smd_bc.optional_mod != .Remove {
+				if base_m := get_mapped_base_constraint(c, source); base_m != source && base_m != base_mapped &&
+					base_m != ct.TYPE_NONE && base_m != ct.TYPE_ERROR && base_m != ct.TYPE_UNKNOWN &&
+					ct.store_kind(&c.store, base_m) != .Mapped {
+					saved_maybe := len(c.relater.maybe_keys)
+					saved_unreliable := c.relater.had_unreliable_cutoff
+					if r := _relate_types(c, base_m, target, kind, false, in_target_intersection = in_target_intersection); r != .False {
+						return r
+					}
+					if len(c.relater.maybe_keys) > saved_maybe {
+						resize(&c.relater.maybe_keys, saved_maybe)
+					}
+					c.relater.had_unreliable_cutoff = saved_unreliable
+				}
+			}
 		}
 		// Homomorphic mapped type over an intersection (`Required<Update<Base, P>> <: Base`,
 		// `Required<Update<T, { a: "hi" }>> <: Base`, etc.) where `optional_mod != .Add`.
@@ -1502,19 +1524,28 @@ _relate_type_level_deferred :: proc(
 		if kind != .Identity {
 			if tmd := ct.store_mapped(&c.store, target); tmd != nil {
 				t_md := tmd^
-				if t_md.optional_mod != .Remove {
-					keys_remapped := t_md.name_type != ct.TYPE_NONE
-					t_tmpl := instantiate_type(c, t_md.template_type, t_md.mapper)
-					// 1. Direct identity `{ [P in Q]: S[P] }` (without key remapping).
-					if !keys_remapped && ct.store_kind(&c.store, t_tmpl) == .Indexed_Access {
-						if tia := ct.store_indexed_access(&c.store, t_tmpl); tia != nil &&
-							tia.object_type == source && tia.index_type == t_md.type_param {
-							return .True
-						}
+				keys_remapped := t_md.name_type != ct.TYPE_NONE
+				t_tmpl := instantiate_type(c, t_md.template_type, t_md.mapper)
+				// 1. Direct identity `{ [P in Q]: S[P] }` (without key remapping or `-?`).
+				if t_md.optional_mod != .Remove && !keys_remapped && ct.store_kind(&c.store, t_tmpl) == .Indexed_Access {
+					if tia := ct.store_indexed_access(&c.store, t_tmpl); tia != nil &&
+						tia.object_type == source && tia.index_type == t_md.type_param {
+						return .True
 					}
+				}
+				t_con_inst := instantiate_type(c, t_md.constraint_type, t_md.mapper)
+				t_keys_eff := instantiate_type(c, t_md.name_type, t_md.mapper) if keys_remapped else t_con_inst
+				// Cluster X-D: A mapped type over a `never`-constrained key domain can only ever
+				// instantiate to `{}` — relate `source` directly to `ct.TYPE_EMPTY_OBJECT`!
+				if t_con_inst == ct.TYPE_NEVER || t_keys_eff == ct.TYPE_NEVER ||
+					(t_keys_eff != ct.TYPE_NONE && get_base_constraint_type(c, t_keys_eff) == ct.TYPE_NEVER) ||
+					(t_con_inst != ct.TYPE_NONE && t_con_inst != t_keys_eff && get_base_constraint_type(c, t_con_inst) == ct.TYPE_NEVER) {
+					return _relate_types(c, source, ct.TYPE_EMPTY_OBJECT, kind, false, in_target_intersection = in_target_intersection)
+				}
+				if t_md.optional_mod != .Remove {
 					// 2 & 3. Non-mapped source against deferred mapped target.
 					if sk != .Mapped {
-						t_keys := instantiate_type(c, t_md.name_type, t_md.mapper) if keys_remapped else instantiate_type(c, t_md.constraint_type, t_md.mapper)
+						t_keys := t_keys_eff
 						include_opt := t_md.optional_mod == .Add
 						keys_ok := include_opt
 						if !keys_ok {
@@ -1726,8 +1757,10 @@ _relate_type_level_deferred :: proc(
 		}
 		// 5a. O(1)-cached resolved base constraint (distributive conditional constraint +
 		//     recursive nested conditional reduction with least-fixed-point cycle guard!).
+		//     When `tk == .Conditional` and `base_c == TYPE_UNKNOWN`, still relate `unknown`
+		//     against `target` so `unknown <: unknown && unknown <: unknown` succeeds in O(1).
 		base_c := get_conditional_base_constraint(c, source)
-		if base_c != source && base_c != ct.TYPE_NONE && base_c != ct.TYPE_UNKNOWN {
+		if base_c != source && base_c != ct.TYPE_NONE && (base_c != ct.TYPE_UNKNOWN || tk == .Conditional) {
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			if r := _relate_types(c, base_c, target, kind, false, in_target_intersection = in_target_intersection); r != .False {
@@ -1739,14 +1772,16 @@ _relate_type_level_deferred :: proc(
 			c.relater.had_unreliable_cutoff = saved_unreliable
 			// Exact `tsgo` `relater.go:3709` polymorphic-`this` fallback for deferred conditional
 			// base constraints (e.g. `InstanceType<Request>` -> `IncomingMessage[this := InstanceType<Request>]`).
-			if base_with_this := get_type_with_this_argument(c, base_c, source); base_with_this != base_c {
-				if r := _relate_types(c, base_with_this, target, kind, false, in_target_intersection = in_target_intersection); r != .False {
-					return r
+			if base_c != ct.TYPE_UNKNOWN {
+				if base_with_this := get_type_with_this_argument(c, base_c, source); base_with_this != base_c {
+					if r := _relate_types(c, base_with_this, target, kind, false, in_target_intersection = in_target_intersection); r != .False {
+						return r
+					}
+					if len(c.relater.maybe_keys) > saved_maybe {
+						resize(&c.relater.maybe_keys, saved_maybe)
+					}
+					c.relater.had_unreliable_cutoff = saved_unreliable
 				}
-				if len(c.relater.maybe_keys) > saved_maybe {
-					resize(&c.relater.maybe_keys, saved_maybe)
-				}
-				c.relater.had_unreliable_cutoff = saved_unreliable
 			}
 		}
 		// 5b. Default constraint preserving `Substitution(T, U)` and exact `tsgo` unconstrained `infer`
@@ -1853,9 +1888,10 @@ _relate_type_level_deferred :: proc(
 			}
 		} else if kind != .Identity {
 			// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
-			// Exact `tsgo` (`relater.go:3578-3595`): only expand when `target` has no `infer` params and
-			// `source` is not an instantiation of the same conditional declaration, and instantiate
-			// `t_false` lazily ONLY if `t_true` succeeds!
+			// Instantiate `t_false` lazily ONLY if `t_true` succeeds, skip when `source` is an instantiation
+			// of the same conditional declaration, and guard recursive/deep `infer`-bearing targets
+			// (e.g. `ts-pattern` `InvertPattern`) while preserving non-recursive `infer` targets
+			// (e.g. `kysely` `ExtractRow<N>`, `radashi` `MappedOutput<TMapping, TInput>`).
 			tc := ct.store_conditional(&c.store, target)
 			same_cond_decl := false
 			if sk == .Conditional && tc != nil && tc.decl != binder.NODE_REF_NONE {
@@ -1863,7 +1899,30 @@ _relate_type_level_deferred :: proc(
 					same_cond_decl = true
 				}
 			}
-			if tc != nil && len(tc.infer_params) == 0 && !same_cond_decl {
+			skip_infer_target := false
+			if tc != nil && len(tc.infer_params) > 0 {
+				if len(c.relater.target_stack) >= 6 {
+					skip_infer_target = true
+				} else if tc.decl != binder.NODE_REF_NONE {
+					// Walk past trailing identical `target` frames (from source-side reductions
+					// such as Step 5a that kept `target` unchanged), then check if `tc.decl`
+					// already appears earlier on `target_stack` (recursive conditional with `infer`).
+					end_idx := len(c.relater.target_stack)
+					for end_idx > 0 && c.relater.target_stack[end_idx - 1] == target {
+						end_idx -= 1
+					}
+					for ti in 0 ..< end_idx {
+						prev_t := c.relater.target_stack[ti]
+						if ct.store_kind(&c.store, prev_t) == .Conditional {
+							if pcd := ct.store_conditional(&c.store, prev_t); pcd != nil && pcd.decl == tc.decl {
+								skip_infer_target = true
+								break
+							}
+						}
+					}
+				}
+			}
+			if tc != nil && !same_cond_decl && !skip_infer_target {
 				t_true := get_conditional_true_type(c, target)
 				if t_true != ct.TYPE_NONE && t_true != target {
 					rt := _relate_types(c, source, t_true, kind, false, in_target_intersection = in_target_intersection)
@@ -3572,7 +3631,7 @@ _relate_erased_ref_signatures :: proc(
 	// Trivial return-type short-circuits BEFORE erasing or outer-instantiating return types!
 	s_raw_ret := s_ep.return_type
 	t_raw_ret := t_ep.return_type
-	if t_raw_ret == ct.TYPE_VOID && kind == .Assignable {
+	if t_raw_ret == ct.TYPE_VOID && (kind == .Assignable || kind == .Comparable) {
 		return param_res
 	}
 	if t_raw_ret == ct.TYPE_ANY || (t_raw_ret == ct.TYPE_UNKNOWN && kind != .Strict_Subtype) {
@@ -3601,7 +3660,7 @@ _relate_erased_ref_signatures :: proc(
 		t_ret = instantiate_type(c, t_ret, t_mapper)
 	}
 
-	if t_ret == ct.TYPE_VOID && kind == .Assignable {
+	if t_ret == ct.TYPE_VOID && (kind == .Assignable || kind == .Comparable) {
 		return param_res
 	}
 	ret_r := _relate_types(c, s_ret, t_ret, kind, false)
