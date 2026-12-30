@@ -470,6 +470,7 @@ Checker :: struct {
 	eval_depth:               int,
 	lazy_mapped_depth:        int,
 	mapped_eval_depth:        int,
+	mapped_eval_decls:        [16]binder.Node_Ref,
 	reverse_infer_depth:      int,
 	reverse_infer_steps:      int,
 	in_array_literal_depth:   int,
