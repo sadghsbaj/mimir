@@ -552,6 +552,123 @@ get_property_of_mapped_type :: proc(
 			return {}, false, false, false
 		}
 		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+			// P7: For homomorphic mapped types over instantiable intersections (e.g.
+			// `Partial<Base<F, D> & Cond<F>>`), look up `key_atom` across concrete/resolved
+			// constituents of `hs` before falling back to `base_hs`!
+			if hh.kind == .Intersection {
+				if inter := ct.store_intersection(&c.store, hs); inter != nil && len(inter.types) > 0 {
+					m_stack: [32]ct.Type_Id = ---
+					m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+					if len(m_copy) == len(inter.types) {
+						defer if m_heap {
+							delete(m_copy, c.heap_alloc)
+						}
+						ft_stack: [16]ct.Type_Id = ---
+						found_types, ft_heap := _stack_or_heap_alloc(ct.Type_Id, ft_stack[:], len(m_copy), c.heap_alloc)
+						defer if ft_heap {
+							delete(found_types, c.heap_alloc)
+						}
+						fo_stack: [16]bool = ---
+						found_opts, fo_heap := _stack_or_heap_alloc(bool, fo_stack[:], len(m_copy), c.heap_alloc)
+						defer if fo_heap {
+							delete(found_opts, c.heap_alloc)
+						}
+						found_len := 0
+						all_opt := true
+						all_ro := true
+						first_orig_flags: ct.Prop_Flags
+						for m in m_copy {
+							mk := ct.store_kind(&c.store, m)
+							orig_p: ct.Prop_Info
+							has_orig := false
+							if mk == .Object {
+								if _, _, is_arr := get_array_element_type(c, m); !is_arr {
+									orig_p, has_orig = _find_own_keyof_prop_of_object(c, m, key_atom)
+								}
+							} else if mk == .Mapped {
+								if mp, mfound, mhandled, _ := get_property_of_mapped_type(c, m, key_atom); mhandled && mfound {
+									orig_p = mp
+									has_orig = true
+								}
+							} else if mk == .Intersection {
+								orig_p, has_orig = get_property_of_type(c, m, key_atom)
+							}
+							if !has_orig {
+								continue
+							}
+							if found_len == 0 {
+								first_orig_flags = orig_p.flags
+							}
+							is_opt := .Optional in orig_p.flags
+							if !is_opt {
+								all_opt = false
+							}
+							if .Readonly not_in orig_p.flags {
+								all_ro = false
+							}
+							if found_len < len(found_types) && found_len < len(found_opts) {
+								found_types[found_len] = orig_p.type_id
+								found_opts[found_len] = is_opt
+								found_len += 1
+							}
+						}
+						if found_len > 0 {
+							key_type := _prop_key_type(c, key_atom, first_orig_flags)
+							key_mapper: ct.Mapper_Id
+							if data.mapper != ct.MAPPER_ID_NONE {
+								key_mapper, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, key_type)
+								key_mapper, _ = ct.merge_mappers(&c.store, key_mapper, data.mapper)
+							} else {
+								key_mapper, _ = ct.make_simple_mapper(&c.store, data.type_param, key_type)
+							}
+							val_t := instantiate_type(c, data.template_type, key_mapper)
+							if ct.store_kind(&c.store, val_t) == .Indexed_Access && _is_homomorphic_direct_indexed_template(c, data, hs) {
+								if found_len >= 2 && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+									for fi in 0 ..< found_len {
+										if found_opts[fi] {
+											found_types[fi], _ = ct.make_union2(&c.store, found_types[fi], ct.TYPE_UNDEFINED)
+										}
+									}
+								}
+								val_t, _ = ct.make_intersection(&c.store, found_types[:found_len])
+							}
+							pflags: ct.Prop_Flags
+							if all_opt {
+								pflags += {.Optional}
+							}
+							if all_ro {
+								pflags += {.Readonly}
+							}
+							if .Numeric_Key in first_orig_flags {
+								pflags += {.Numeric_Key}
+							}
+							switch data.readonly_mod {
+							case .None:
+							case .Add:
+								pflags += {.Readonly}
+							case .Remove:
+								pflags -= {.Readonly}
+							}
+							switch data.optional_mod {
+							case .None:
+							case .Add:
+								pflags += {.Optional}
+							case .Remove:
+								was_opt := .Optional in pflags
+								pflags -= {.Optional}
+								if was_opt && c.opts.strict_null_checks && !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
+									val_t = _strip_undefined(c, val_t)
+								}
+							}
+							return ct.Prop_Info{
+								name    = key_atom,
+								type_id = val_t,
+								flags   = pflags,
+							}, true, true, false
+						}
+					}
+				}
+			}
 			// Check the base constraint of an instantiable homomorphic source (e.g. `Boxified<T>`
 			// where `T extends any[]` -> `Box<any>[]`, providing `.pop()`, `.concat()`, etc.).
 			base_hs := get_base_constraint_type(c, hs)
@@ -584,13 +701,7 @@ get_property_of_mapped_type :: proc(
 			return {}, false, true, true
 		}
 
-		kstr := atom_str(c, key_atom)
-		key_type: ct.Type_Id
-		if sym_t, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-			key_type = sym_t
-		} else {
-			key_type, _ = ct.make_string_literal(&c.store, key_atom, kstr)
-		}
+		key_type := _prop_key_type(c, key_atom, orig_prop.flags)
 
 		key_mapper: ct.Mapper_Id
 		if data.mapper != ct.MAPPER_ID_NONE {
@@ -601,7 +712,7 @@ get_property_of_mapped_type :: proc(
 		}
 
 		val_t := instantiate_type(c, data.template_type, key_mapper)
-		pflags := orig_prop.flags & {.Optional, .Readonly}
+		pflags := orig_prop.flags & {.Optional, .Readonly, .Numeric_Key}
 		if c.opts.exact_optional_property_types && (.Optional in orig_prop.flags) &&
 			_is_homomorphic_direct_indexed_template(c, data, hs) {
 			val_t = orig_prop.type_id
@@ -1531,18 +1642,27 @@ eval_mapped_type :: proc(
 			}
 
 			prop_atom := str.ATOM_NONE
+			is_numeric_key := false
 			if lit := ct.store_literal(&c.store, ok_id); lit != nil {
-				prop_atom = lit.str_atom if lit.kind == .String else intern_str(c, lit.raw_text)
+				if lit.kind == .String {
+					prop_atom = lit.str_atom
+				} else {
+					prop_atom = intern_str(c, lit.raw_text)
+					is_numeric_key = lit.kind == .Number
+				}
 			} else if ct.store_kind(&c.store, ok_id) == .Unique_Symbol {
 				prop_atom = _unique_symbol_key_atom(c, ok_id)
 			} else {
 				continue
 			}
 			pflags: ct.Prop_Flags
+			if is_numeric_key {
+				pflags += {.Numeric_Key}
+			}
 			prop_val := val_t
 			if homomorphic_src != ct.TYPE_NONE && orig_prop_atom != str.ATOM_NONE {
 				if orig, found := get_property_of_type(c, homomorphic_src, orig_prop_atom); found {
-					pflags = orig.flags & {.Optional, .Readonly}
+					pflags = (orig.flags & {.Optional, .Readonly, .Numeric_Key}) | (pflags & {.Numeric_Key})
 					if c.opts.exact_optional_property_types && (.Optional in orig.flags) &&
 						_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
 						prop_val = orig.type_id
@@ -2211,24 +2331,13 @@ _collect_homomorphic_mapped_keys :: proc(
 			if (.Private in p.flags) || (.Protected in p.flags) {
 				continue
 			}
-			kstr := atom_str(c, p.name)
-			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-				if skip_dedup {
-					if sym_type != ct.TYPE_NONE && sym_type != ct.TYPE_NEVER {
-						_, _ = append(keys, sym_type)
-					}
-				} else {
-					_append_unique_key(keys, sym_type)
-				}
-				continue
-			}
-			lit, _ := ct.make_string_literal(&c.store, p.name, kstr)
+			key_t := _prop_key_type(c, p.name, p.flags)
 			if skip_dedup {
-				if lit != ct.TYPE_NONE && lit != ct.TYPE_NEVER {
-					_, _ = append(keys, lit)
+				if key_t != ct.TYPE_NONE && key_t != ct.TYPE_NEVER {
+					_, _ = append(keys, key_t)
 				}
 			} else {
-				_append_unique_key(keys, lit)
+				_append_unique_key(keys, key_t)
 			}
 		}
 		is_mapped_src := false

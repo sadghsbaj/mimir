@@ -1903,7 +1903,7 @@ make_object_type :: proc(
 	}
 	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
-		object_flags = obj_flags,
+		object_flags = obj_flags - {.Instantiable_Checked, .Is_Instantiable},
 		payload_idx  = payload_idx,
 		symbol       = symbol,
 		kind         = .Object,
@@ -4195,7 +4195,7 @@ _are_discriminant_props_disjoint :: proc "contextless" (
 @(private = "file", require_results)
 _is_unit_or_unit_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
 	h := paged_pool_get(&s.headers, int(id))
-	if (h.flags & (TYPE_FLAGS_UNIT | {.Boolean})) != {} || h.flags == {.Never} {
+	if (h.flags & (TYPE_FLAGS_UNIT | {.Boolean})) != {} {
 		return true
 	}
 	if h.kind == .Union {

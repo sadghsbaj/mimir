@@ -108,7 +108,8 @@ _template_placeholder_base_constraint :: proc(c: ^Checker, ty: ct.Type_Id, depth
 // Example: `` `prefix_${T}` `` with `T extends "a" | "b"` -> `"prefix_a" | "prefix_b"`;
 // `` `id_${T}` `` with `T extends number` -> `` `id_${number}` ``; otherwise `string`.
 @(private = "package", require_results)
-get_template_literal_base_constraint :: proc(c: ^Checker, tpl_id: ct.Type_Id, act: ^_Cond_Base_Active = nil) -> ct.Type_Id {
+get_template_literal_base_constraint :: proc(c: ^Checker, tpl_id: ct.Type_Id, act_in: ^_Cond_Base_Active = nil) -> ct.Type_Id {
+	act := act_in if act_in != nil else c.active_cond_base
 	tpl := ct.store_template_literal(&c.store, tpl_id)
 	if tpl == nil || len(tpl.texts) == 0 {
 		return ct.TYPE_STRING
@@ -1288,7 +1289,8 @@ _match_infer_object :: proc(
 			}
 			return false
 		}
-		if !_match_infer_pattern(c, sp.type_id, tp.type_id, infer_params, slots, depth + 1, contravariant, hit_instantiable) {
+		sp_t, tp_t := _normalize_infer_prop_types(c, sp, tp)
+		if !_match_infer_pattern(c, sp_t, tp_t, infer_params, slots, depth + 1, contravariant, hit_instantiable) {
 			return false
 		}
 	}
@@ -1323,6 +1325,35 @@ _match_infer_object :: proc(
 	}
 
 	return true
+}
+
+// Symmetric optional property normalization for conditional `infer` matching:
+// when target property `tp` is optional (under `strictNullChecks && !exactOptionalPropertyTypes`):
+// - if source `sp` is also optional (e.g. from `Omit`/`Partial` where `sp.type_id` already
+//   absorbed `| undefined`), strip `undefined` from `sp_t` when non-empty so `{ p?: infer U }`
+//   captures `T` and `{ p?: Fn }` matches cleanly (preserving `.Object` target for overload matching);
+//   if `sp_t` is strictly `undefined`, union `tp_t` with `undefined`.
+// - if source `sp` is required (e.g. `{ p: Fn | undefined }`), union `tp_t` with `undefined`.
+@(private = "package", require_results)
+_normalize_infer_prop_types :: proc(
+	c: ^Checker,
+	sp, tp: ct.Prop_Info,
+) -> (sp_t, tp_t: ct.Type_Id) {
+	sp_t = sp.type_id
+	tp_t = tp.type_id
+	if (.Optional in tp.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+		if .Optional in sp.flags {
+			stripped := _strip_undefined(c, sp_t)
+			if stripped != ct.TYPE_NEVER {
+				sp_t = stripped
+			} else if tp_t != ct.TYPE_NONE {
+				tp_t, _ = ct.make_union2(&c.store, tp_t, ct.TYPE_UNDEFINED)
+			}
+		} else if tp_t != ct.TYPE_NONE {
+			tp_t, _ = ct.make_union2(&c.store, tp_t, ct.TYPE_UNDEFINED)
+		}
+	}
+	return sp_t, tp_t
 }
 
 @(private = "file", require_results)
@@ -1384,6 +1415,13 @@ _match_infer_signature :: proc(
 	t := tsig^
 	param_contra := !contravariant
 
+	// Structural type-predicate mismatch is independent of free type parameters in `s`:
+	// check BEFORE matching parameters so `hit_instantiable` is not dirtied on e.g.
+	// `(x: In) => boolean` vs `(x: any, ...rest: any) => x is infer U`.
+	if t.predicate.kind != .None && s.predicate.kind != t.predicate.kind {
+		return false
+	}
+
 	// Match `this` parameter if target specifies one (e.g. `ThisParameterType<T>`).
 	if t.this_param != ct.TYPE_NONE {
 		s_this := s.this_param if s.this_param != ct.TYPE_NONE else ct.TYPE_UNKNOWN
@@ -1396,17 +1434,21 @@ _match_infer_signature :: proc(
 
 	// Match leading fixed positional parameters (contravariant position).
 	for i in 0 ..< t_fixed {
+		tp_t, t_ok := _sig_param_type_at(c, &t, i)
+		if !t_ok {
+			tp_t = t.params[i].type_id
+		}
 		if i < len(s.params) {
 			sp_t, ok := _sig_param_type_at(c, &s, i)
 			if ok {
-				if !_match_infer_pattern(c, sp_t, t.params[i].type_id, infer_params, slots, depth + 1, param_contra, hit_instantiable) {
+				if !_match_infer_pattern(c, sp_t, tp_t, infer_params, slots, depth + 1, param_contra, hit_instantiable) {
 					return false
 				}
 			}
 		} else if s.has_rest {
 			sp_t, ok := _sig_param_type_at(c, &s, i)
 			if ok {
-				if !_match_infer_pattern(c, sp_t, t.params[i].type_id, infer_params, slots, depth + 1, param_contra, hit_instantiable) {
+				if !_match_infer_pattern(c, sp_t, tp_t, infer_params, slots, depth + 1, param_contra, hit_instantiable) {
 					return false
 				}
 			}
@@ -2200,8 +2242,8 @@ eval_string_mapping_type :: proc(
 		return ct.TYPE_STRING
 	}
 
-	if (h.flags & ct.Type_Flags{.Any, .Never, .Error_Flag}) != {} {
-		return target
+	if .Never in h.flags {
+		return ct.TYPE_NEVER
 	}
 
 	// Distribute over unions.

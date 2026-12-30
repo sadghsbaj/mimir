@@ -412,13 +412,7 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 					if (.Private in p.flags) || (.Protected in p.flags) {
 						continue
 					}
-					kstr := atom_str(c, p.name)
-					if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-						_, _ = append(&keys, sym_type)
-						continue
-					}
-					lit, _ := ct.make_string_literal(&c.store, p.name, kstr)
-					_, _ = append(&keys, lit)
+					_, _ = append(&keys, _prop_key_type(c, p.name, p.flags))
 				}
 				if idx_count > 0 {
 					mapper := _get_or_create_ref_mapper(c, target, ref_target) if is_ref else anon_mapper
@@ -471,13 +465,7 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 			if (.Private in p.flags) || (.Protected in p.flags) {
 				continue
 			}
-			kstr := atom_str(c, p.name)
-			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-				_, _ = append(&keys, sym_type)
-				continue
-			}
-			lit, _ := ct.make_string_literal(&c.store, p.name, kstr)
-			_, _ = append(&keys, lit)
+			_, _ = append(&keys, _prop_key_type(c, p.name, p.flags))
 		}
 		is_mapped_obj := false
 		if _has_real_decl(obj.decl) {
@@ -591,17 +579,18 @@ _collect_ts_signature_ast_keys :: proc(
 			if s == nil {
 				continue
 			}
-			key_atom, key_ok, _ := _property_key_atom_or_type(c, file_id, ast.ts_property_signature_key(s), s.computed)
+			key_expr := ast.ts_property_signature_key(s)
+			key_atom, key_ok, _ := _property_key_atom_or_type(c, file_id, key_expr, s.computed)
 			if !key_ok {
 				continue
 			}
-			kstr := atom_str(c, key_atom)
-			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-				_, _ = append(keys, sym_type)
-			} else {
-				lit, _ := ct.make_string_literal(&c.store, key_atom, kstr)
-				_, _ = append(keys, lit)
+			kflags := ct.Prop_Flags{}
+			if !s.computed {
+				if _, is_num := key_expr.(^ast.Numeric_Literal); is_num {
+					kflags += {.Numeric_Key}
+				}
 			}
+			_, _ = append(keys, _prop_key_type(c, key_atom, kflags))
 
 		case ^ast.Ts_Method_Signature:
 			if s == nil {
@@ -611,13 +600,13 @@ _collect_ts_signature_ast_keys :: proc(
 			if !key_ok {
 				continue
 			}
-			kstr := atom_str(c, key_atom)
-			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-				_, _ = append(keys, sym_type)
-			} else {
-				lit, _ := ct.make_string_literal(&c.store, key_atom, kstr)
-				_, _ = append(keys, lit)
+			kflags := ct.Prop_Flags{}
+			if !s.computed {
+				if _, is_num := s.key.(^ast.Numeric_Literal); is_num {
+					kflags += {.Numeric_Key}
+				}
 			}
+			_, _ = append(keys, _prop_key_type(c, key_atom, kflags))
 
 		case ^ast.Ts_Index_Signature:
 			if s == nil || len(s.parameters) == 0 || s.parameters[0] == nil {
@@ -638,6 +627,24 @@ _collect_ts_signature_ast_keys :: proc(
 			}
 		}
 	}
+}
+
+// Convert a property name + flags into its `keyof` literal/unique-symbol type,
+// emitting a numeric literal type when `Prop_Flag.Numeric_Key` is set (TS `keyof { 0: string }` == `0`).
+@(private = "package", require_results)
+_prop_key_type :: proc(c: ^Checker, name: str.Atom, flags: ct.Prop_Flags) -> ct.Type_Id {
+	kstr := atom_str(c, name)
+	if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
+		return sym_type
+	}
+	if .Numeric_Key in flags {
+		if num_val, num_ok := strconv.parse_f64(kstr); num_ok {
+			lit, _ := ct.make_number_literal(&c.store, num_val)
+			return lit
+		}
+	}
+	lit, _ := ct.make_string_literal(&c.store, name, kstr)
+	return lit
 }
 
 @(private = "package", require_results)
@@ -678,7 +685,11 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 	if obj_t == ct.TYPE_ANY {
 		return ct.TYPE_ANY
 	}
-	if obj_t == ct.TYPE_NEVER || idx_t == ct.TYPE_NEVER {
+	if obj_t == ct.TYPE_NEVER {
+		return ct.TYPE_NEVER
+	}
+	if idx_t == ct.TYPE_NEVER && ct.store_kind(&c.store, obj_t) != .Type_Parameter &&
+		ct.store_kind(&c.store, obj_t) != .Union {
 		return ct.TYPE_NEVER
 	}
 
@@ -938,6 +949,11 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 	// `BaseSchema<InferOutput<T>, ...>["~types"]`, `T[][number]`, `[T, U][0]`,
 	// `(Foo<T> & {})["prop"]`) resolve directly against their known structure!
 	obj_kind := ct.store_kind(&c.store, obj_t)
+	// P8d: Keep `T[never]` deferred when `T` is a `.Type_Parameter` (matching TS `getIndexedAccessType`,
+	// since `T` could instantiate to `any` where `any[never]` is `any`), while collapsing non-TP `X[never]` to `never`.
+	if idx_t == ct.TYPE_NEVER && obj_kind != .Type_Parameter {
+		return ct.TYPE_NEVER
+	}
 	if obj_kind == .Object && _is_instantiable_type(c, idx_t) {
 		// Materialized concrete-key mapped object indexed by generic `idx_t` (TS PR #47109):
 		// recover the originating `.Mapped` template and substitute `P := idx_t`!
@@ -1057,6 +1073,7 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 	}
 
 	// Concrete property lookup by string/number literal or unique symbol (works on Objects, Intersections, Apparent Primitives).
+	is_concrete_prop_key := false
 	if lit := ct.store_literal(&c.store, idx_t); lit != nil {
 		prop_atom := str.ATOM_NONE
 		if lit.kind == .String {
@@ -1065,6 +1082,7 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 			prop_atom = intern_str(c, lit.raw_text)
 		}
 		if prop_atom != str.ATOM_NONE {
+			is_concrete_prop_key = true
 			if prop, ok := get_property_of_type(c, obj_t, prop_atom); ok {
 				pt := prop.type_id
 				if (.Optional in prop.flags) && c.opts.strict_null_checks {
@@ -1075,12 +1093,15 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 		}
 	} else if ct.store_kind(&c.store, idx_t) == .Unique_Symbol {
 		prop_atom := _unique_symbol_key_atom(c, idx_t)
-		if prop, ok := get_property_of_type(c, obj_t, prop_atom); ok {
-			pt := prop.type_id
-			if (.Optional in prop.flags) && c.opts.strict_null_checks {
-				pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+		if prop_atom != str.ATOM_NONE {
+			is_concrete_prop_key = true
+			if prop, ok := get_property_of_type(c, obj_t, prop_atom); ok {
+				pt := prop.type_id
+				if (.Optional in prop.flags) && c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+				}
+				return pt
 			}
-			return pt
 		}
 	}
 
@@ -1091,6 +1112,30 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 
 	if idx_t == ct.TYPE_ANY {
 		return ct.TYPE_ANY
+	}
+
+	// P3-B: Missing concrete literal/unique-symbol key on a resolved non-instantiable `.Object`
+	// or `.Intersection` with no matching index signature recovers to `TYPE_ERROR` (matching `tsgo`'s
+	// `errorType` recovery so `Missing | false` collapses to `error`/`any` without cascading FPs).
+	if is_concrete_prop_key && c.members_resolving_depth == 0 && len(c.pending_heritage_merges) == 0 &&
+		(obj_kind == .Object || obj_kind == .Intersection) && !_is_instantiable_type(c, obj_t) {
+		all_resolved := true
+		if obj_kind == .Object {
+			if oh := ct.store_header(&c.store, obj_t); oh == nil || (.Members_Resolving in oh.object_flags) {
+				all_resolved = false
+			}
+		} else if inter := ct.store_intersection(&c.store, obj_t); inter != nil {
+			for m in inter.types {
+				mh := ct.store_header(&c.store, m)
+				if mh == nil || (mh.kind == .Object && (.Members_Resolving in mh.object_flags)) {
+					all_resolved = false
+					break
+				}
+			}
+		}
+		if all_resolved {
+			return ct.TYPE_ERROR
+		}
 	}
 
 	ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
@@ -1147,6 +1192,9 @@ _tuple_elem_type_at_variadic :: proc(
 				return ct.TYPE_ANY, true, true
 			}
 			defer delete(parts)
+			// P3-G: For a generic variadic spread `[...TRouters][0]`, TS produces `TRouters[number]`
+			// without adding `| undefined` under `noUncheckedIndexedAccess`!
+			all_generic_variadic := true
 			for j in i ..< n {
 				t_cur := ct.store_tuple(&c.store, tuple_id)
 				ej := t_cur.elem_types[j]
@@ -1154,20 +1202,28 @@ _tuple_elem_type_at_variadic :: proc(
 				if .Variadic in fj {
 					if arr_el, _, is_arr := get_array_element_type(c, ej); is_arr {
 						ej = arr_el
+						all_generic_variadic = false
 					} else if ct.store_kind(&c.store, ej) == .Tuple {
 						ej = _tuple_element_union(c, ej)
+						all_generic_variadic = false
+					} else if _is_instantiable_type(c, ej) {
+						ej = eval_indexed_access_type(c, ej, ct.TYPE_NUMBER)
 					} else if con := get_type_param_constraint(c, ej); con != ct.TYPE_NONE {
 						if con_el, _, con_arr := get_array_element_type(c, con); con_arr {
 							ej = con_el
 						}
+						all_generic_variadic = false
 					}
-				} else if (.Optional in fj) && c.opts.strict_null_checks {
-					ej, _ = ct.make_union2(&c.store, ej, ct.TYPE_UNDEFINED)
+				} else {
+					all_generic_variadic = false
+					if (.Optional in fj) && c.opts.strict_null_checks {
+						ej, _ = ct.make_union2(&c.store, ej, ct.TYPE_UNDEFINED)
+					}
 				}
 				_, _ = append(&parts, ej)
 			}
 			u, _ := ct.make_union(&c.store, parts[:])
-			return u, true, true
+			return u, !all_generic_variadic, true
 		}
 		if i == idx {
 			et := tup_now.elem_types[i]
@@ -1426,13 +1482,14 @@ eval_tuple_type :: proc(
 // `{ [T in TB]: keyof DB[T] & string }[TB]` or `{ [T in TB]: `${T & string}.${keyof DB[T] & string}` }[TB]`),
 // cleanly reducing nested `.Indexed_Access`, `.Conditional`, `.Template_Literal`, `.Intersection`, `.Union`!
 @(private = "file", require_results)
-_reduce_indexed_access_sub_constraint :: proc(c: ^Checker, id: ct.Type_Id, depth: int, act: ^_Cond_Base_Active = nil) -> ct.Type_Id {
+_reduce_indexed_access_sub_constraint :: proc(c: ^Checker, id: ct.Type_Id, depth: int, act_in: ^_Cond_Base_Active = nil) -> ct.Type_Id {
 	if depth >= 8 || id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
 		return id
 	}
+	act := act_in if act_in != nil else c.active_cond_base
 	#partial switch ct.store_kind(&c.store, id) {
 	case .Conditional:
-		next := _get_conditional_base_constraint_rec(c, id, act, depth + 1) if act != nil else get_conditional_base_constraint(c, id)
+		next := _get_conditional_base_constraint_rec(c, id, act, max(depth + 1, act.cur_depth + 1)) if act != nil else get_conditional_base_constraint(c, id)
 		if next != id && next != ct.TYPE_NONE && next != ct.TYPE_UNKNOWN {
 			return next
 		}
@@ -1527,13 +1584,7 @@ _mapped_could_access_optional_prop :: proc(c: ^Checker, obj_id, index_type: ct.T
 		if .Optional not_in p.flags {
 			continue
 		}
-		kstr := atom_str(c, p.name)
-		key_t: ct.Type_Id
-		if sym_t, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
-			key_t = sym_t
-		} else {
-			key_t, _ = ct.make_string_literal(&c.store, p.name, kstr)
-		}
+		key_t := _prop_key_type(c, p.name, p.flags)
 		if is_type_assignable_to(c, key_t, idx_con) {
 			return true
 		}
@@ -1717,20 +1768,36 @@ _is_opaque_instantiable_member :: proc(c: ^Checker, id: ct.Type_Id, depth: int =
 }
 
 @(private = "package", require_results)
-get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth: int = 0, act: ^_Cond_Base_Active = nil) -> ct.Type_Id {
+get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth: int = 0, act_in: ^_Cond_Base_Active = nil) -> ct.Type_Id {
 	if ia_id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
 		return ia_id
 	}
 	if cached, hit := _steady_type_map_get(&c.base_constraint_memo, ia_id); hit {
 		return cached
 	}
+	act := act_in if act_in != nil else c.active_cond_base
+	if act != nil {
+		if act.visited_nodes >= _COND_BASE_MAX_VISITED || act.cur_depth >= _COND_BASE_MAX_DEPTH {
+			act.hit_cycle = true
+			act.hit_depth_cutoff = true
+			c.base_constraint_cycle_epoch += 1
+			return ia_id
+		}
+	}
 	if depth >= 8 || c.base_constraint_active_len >= 8 || c.base_constraint_active_len >= len(c.base_constraint_active) {
 		c.base_constraint_cycle_epoch += 1
+		if act != nil {
+			act.hit_cycle = true
+			act.hit_depth_cutoff = true
+		}
 		return ia_id
 	}
 	for i in 0 ..< c.base_constraint_active_len {
 		if c.base_constraint_active[i] == ia_id {
 			c.base_constraint_cycle_epoch += 1
+			if act != nil {
+				act.hit_cycle = true
+			}
 			return ia_id
 		}
 	}
@@ -1740,6 +1807,16 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 	}
 	ia_obj := ia.object_type
 	ia_idx := ia.index_type
+
+	prev_act_depth := 0
+	if act != nil {
+		act.visited_nodes += 1
+		prev_act_depth = act.cur_depth
+		act.cur_depth = max(act.cur_depth + 1, depth)
+	}
+	defer if act != nil {
+		act.cur_depth = prev_act_depth
+	}
 
 	c.base_constraint_active[c.base_constraint_active_len] = ia_id
 	c.base_constraint_active_len += 1
@@ -1773,6 +1850,24 @@ _get_indexed_access_base_constraint_uncached :: proc(
 	if ct.store_kind(&c.store, ia_obj) == .Tuple {
 		if lit := ct.store_literal(&c.store, ia_idx); lit != nil && lit.kind == .String && lit.str_atom == c.atom_length {
 			return ct.TYPE_NUMBER
+		}
+		// P9b: Simplify `[R][R extends unknown ? 0 : never]` / `[R][R extends any ? 0 : never]`
+		// (classic pre-TS-5.4 `StaticNoInfer<R>` / `DoNotInfer<R>` encoding) directly to `R`'s base constraint!
+		if ct.store_kind(&c.store, ia_idx) == .Conditional {
+			if tup := ct.store_tuple(&c.store, ia_obj); tup != nil &&
+				len(tup.elem_types) == 1 && len(tup.elem_flags) == 1 &&
+				(tup.elem_flags[0] & {.Optional, .Rest, .Variadic}) == {} {
+				elem0 := tup.elem_types[0]
+				if cd := ct.store_conditional(&c.store, ia_idx); cd != nil && len(cd.infer_params) == 0 {
+					inst_ext := instantiate_type(c, cd.extends_type, cd.mapper)
+					if inst_ext == ct.TYPE_UNKNOWN || inst_ext == ct.TYPE_ANY {
+						t_br := get_conditional_true_type(c, ia_idx)
+						if t_lit := ct.store_literal(&c.store, t_br); t_lit != nil && t_lit.kind == .Number && t_lit.num_val == 0 {
+							return _reduce_indexed_access_sub_constraint(c, elem0, depth + 1, act)
+						}
+					}
+				}
+			}
 		}
 	}
 	if ct.store_kind(&c.store, ia_obj) == .Mapped {
@@ -1838,6 +1933,25 @@ _get_indexed_access_base_constraint_uncached :: proc(
 				}
 			}
 			if non_empty_count >= 2 {
+				// D-2: For a single concrete property key on an intersection (e.g.
+				// `(K & { readonly config: C })['type']` where `K extends PQHKTBase` uses polymorphic `this`),
+				// resolve via `get_property_of_type(c, base_obj_inter, prop_atom)` so polymorphic `this`
+				// binds to the FULL intersection receiver instead of each constituent in isolation!
+				if prop_atom, is_concrete := _concrete_prop_atom_from_key(c, ia_idx); is_concrete {
+					base_obj_inter := get_base_constraint_type(c, ia_obj)
+					if base_obj_inter != ct.TYPE_NONE && base_obj_inter != ct.TYPE_UNKNOWN &&
+						base_obj_inter != ct.TYPE_ERROR && base_obj_inter != ct.TYPE_NEVER {
+						if prop, found := get_property_of_type(c, base_obj_inter, prop_atom); found {
+							pt := prop.type_id
+							if (.Optional in prop.flags) && c.opts.strict_null_checks {
+								pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+							}
+							if pt != ct.TYPE_NONE && pt != ct.TYPE_ERROR && pt != ia_id {
+								return pt
+							}
+						}
+					}
+				}
 				m_stack: [16]ct.Type_Id = ---
 				m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
 				if len(m_copy) == len(inter.types) {
@@ -1850,13 +1964,17 @@ _get_indexed_access_base_constraint_uncached :: proc(
 						delete(parts, c.heap_alloc)
 					}
 					parts_len := 0
+					saw_unknown := false
 					for m in m_copy {
 						if m == ct.TYPE_EMPTY_OBJECT {
 							continue
 						}
-						if sub_ia := eval_indexed_access_type(c, m, ia_idx); sub_ia != ct.TYPE_NONE && sub_ia != ct.TYPE_ERROR && sub_ia != ct.TYPE_UNKNOWN && sub_ia != ia_id {
+						if sub_ia := eval_indexed_access_type(c, m, ia_idx); sub_ia != ct.TYPE_NONE && sub_ia != ct.TYPE_ERROR && sub_ia != ia_id {
 							sub_base := get_indexed_access_base_constraint(c, sub_ia, depth + 1, act) if ct.store_kind(&c.store, sub_ia) == .Indexed_Access else sub_ia
-							if sub_base != ct.TYPE_NONE && sub_base != ct.TYPE_ERROR && sub_base != ct.TYPE_UNKNOWN && parts_len < len(parts) {
+							if sub_base == ct.TYPE_UNKNOWN {
+								saw_unknown = true
+							} else if sub_base != ct.TYPE_NONE && sub_base != ct.TYPE_ERROR &&
+								ct.store_kind(&c.store, sub_base) != .Indexed_Access && parts_len < len(parts) {
 								parts[parts_len] = sub_base
 								parts_len += 1
 							}
@@ -1866,6 +1984,8 @@ _get_indexed_access_base_constraint_uncached :: proc(
 						if res, err := ct.make_intersection(&c.store, parts[:parts_len]); err == nil && res != ct.TYPE_NONE && res != ia_id {
 							return res
 						}
+					} else if saw_unknown {
+						return ct.TYPE_UNKNOWN
 					}
 				}
 			}
@@ -1961,9 +2081,21 @@ _get_indexed_access_base_constraint_uncached :: proc(
 		}
 	}
 
-	// 3. Intersection base object: try indexing each constituent with original `ia_idx` first
-	//    (preserves mapped intersections like `{ a: number } & { [K in P]: V }`), then `base_idx`.
+	// 3. Intersection base object: for concrete property keys, resolve via `get_property_of_type`
+	//    on the full intersection so polymorphic `this` receives `base_obj`; otherwise try indexing
+	//    each constituent with original `ia_idx` first, then `base_idx`.
 	if ct.store_kind(&c.store, base_obj) == .Intersection {
+		if prop_atom, is_concrete := _concrete_prop_atom_from_key(c, ia_idx); is_concrete {
+			if prop, found := get_property_of_type(c, base_obj, prop_atom); found {
+				pt := prop.type_id
+				if (.Optional in prop.flags) && c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+				}
+				if pt != ct.TYPE_NONE && pt != ct.TYPE_ERROR && pt != ia_id {
+					return pt
+				}
+			}
+		}
 		if inter := ct.store_intersection(&c.store, base_obj); inter != nil && len(inter.types) > 0 {
 			m_stack: [16]ct.Type_Id = ---
 			m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
@@ -1977,12 +2109,15 @@ _get_indexed_access_base_constraint_uncached :: proc(
 					delete(r_buf, c.heap_alloc)
 				}
 				r_len := 0
+				saw_unknown := false
 				for m in m_copy {
 					ev := eval_indexed_access_type(c, m, ia_idx)
 					if ct.store_kind(&c.store, ev) == .Indexed_Access && base_idx != ia_idx {
 						ev = eval_indexed_access_type(c, m, base_idx)
 					}
-					if ev != ct.TYPE_NONE && ev != ct.TYPE_ERROR && ev != ct.TYPE_UNKNOWN &&
+					if ev == ct.TYPE_UNKNOWN {
+						saw_unknown = true
+					} else if ev != ct.TYPE_NONE && ev != ct.TYPE_ERROR &&
 						ct.store_kind(&c.store, ev) != .Indexed_Access && r_len < len(r_buf) {
 						r_buf[r_len] = ev
 						r_len += 1
@@ -1995,6 +2130,9 @@ _get_indexed_access_base_constraint_uncached :: proc(
 					res, _ := ct.make_intersection(&c.store, r_buf[:r_len])
 					return res
 				}
+				if saw_unknown {
+					return ct.TYPE_UNKNOWN
+				}
 			}
 		}
 	}
@@ -2006,7 +2144,7 @@ _get_indexed_access_base_constraint_uncached :: proc(
 			return ev
 		}
 	}
-	if base_obj != ia_obj || base_idx != ia_idx {
+	if base_obj != ct.TYPE_UNKNOWN && (base_obj != ia_obj || base_idx != ia_idx) {
 		ev := eval_indexed_access_type(c, base_obj, base_idx)
 		if ev != ia_id && ev != ct.TYPE_NONE {
 			return ev
@@ -2418,6 +2556,24 @@ _mapped_literal_key_atom :: proc(c: ^Checker, id: ct.Type_Id) -> str.Atom {
 	return str.ATOM_NONE
 }
 
+@(private = "file", require_results)
+_is_pure_index_domain_type :: proc "contextless" (c: ^Checker, id: ct.Type_Id) -> bool {
+	if id == ct.TYPE_STRING || id == ct.TYPE_NUMBER || id == ct.TYPE_ES_SYMBOL {
+		return true
+	}
+	if ct.store_kind(&c.store, id) == .Union {
+		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if m != ct.TYPE_STRING && m != ct.TYPE_NUMBER && m != ct.TYPE_ES_SYMBOL {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // Resolve guaranteed concrete keys of a deferred mapped constraint like `Extract<keyof T, 'b'>`,
 // `Exclude<keyof T, 'a'>`, `Exclude<keyof T, 'b'> | 'c'`, or `keyof (T | U)` by substituting
 // `keyof T` with `eval_keyof_type(base_constraint(T))`.
@@ -2446,19 +2602,49 @@ _resolve_mapped_constraint_known_keys :: proc(c: ^Checker, id: ct.Type_Id, depth
 			resolved_check := _resolve_mapped_constraint_known_keys(c, inst_check, depth + 1)
 			inst_ext := instantiate_type(c, data.extends_type, data.mapper)
 			resolved_ext := _resolve_mapped_constraint_known_keys(c, inst_ext, depth + 1)
-			if resolved_check != inst_check && resolved_check != ct.TYPE_NONE &&
-				resolved_ext == inst_ext &&
-				ct.store_kind(&c.store, data.check_type) == .Type_Parameter {
-				sm, _ := ct.make_shadow_simple_mapper(&c.store, data.check_type, resolved_check)
-				merged := sm
-				if data.mapper != ct.MAPPER_ID_NONE {
-					merged, _ = ct.merge_mappers(&c.store, sm, data.mapper)
-				}
-				return _eval_conditional_loop(c, id, data, merged, 0)
-			}
 			if (resolved_check != inst_check || resolved_ext != inst_ext) &&
 				resolved_check != ct.TYPE_NONE && resolved_ext != ct.TYPE_NONE &&
 				len(data.infer_params) == 0 {
+				if ct.store_kind(&c.store, data.check_type) == .Type_Parameter {
+					// P9b: For `Exclude<keyof M, keyof Rec>` (`T extends U ? never : T`) where `U`
+					// (`keyof Rec`) is instantiable, `Rec` could instantiate to `{}` (`keyof {} == never`),
+					// so the sound upper bound of `Exclude<keyof M, keyof Rec>` is `resolved_check`
+					// (`keyof base(M)`), keeping `Omit<M, keyof Rec> & Rec` properly bounded!
+					eff_ext := resolved_ext
+					if data.is_distributive && _is_instantiable_type(c, inst_ext) {
+						true_is_never := data.true_type == ct.TYPE_NEVER
+						if !true_is_never && data.true_type == ct.TYPE_NONE {
+							if t_ast, _, ok := _get_conditional_branch_ast(c, data.decl, true); ok && t_ast != nil {
+								_, true_is_never = _unwrap_paren_type_ast(t_ast).(^ast.Ts_Never_Keyword)
+							}
+						}
+						if true_is_never && _is_cond_false_branch_check_type(c, &data, inst_check) &&
+							_is_pure_index_domain_type(c, resolved_check) {
+							return resolved_check
+						}
+					}
+					merged := data.mapper
+					if ct.store_kind(&c.store, data.extends_type) == .Type_Parameter && eff_ext != inst_ext {
+						sm_ext, _ := ct.make_shadow_simple_mapper(&c.store, data.extends_type, eff_ext)
+						merged = sm_ext if merged == ct.MAPPER_ID_NONE else merged
+						if data.mapper != ct.MAPPER_ID_NONE {
+							merged, _ = ct.merge_mappers(&c.store, sm_ext, data.mapper)
+						}
+					}
+					if resolved_check != inst_check {
+						sm, _ := ct.make_shadow_simple_mapper(&c.store, data.check_type, resolved_check)
+						if merged != ct.MAPPER_ID_NONE {
+							merged, _ = ct.merge_mappers(&c.store, sm, merged)
+						} else {
+							merged = sm
+						}
+					}
+					eval_data := data
+					if ct.store_kind(&c.store, data.extends_type) != .Type_Parameter && eff_ext != inst_ext {
+						eval_data.extends_type = eff_ext
+					}
+					return _eval_conditional_loop(c, ct.TYPE_NONE, eval_data, merged, 0)
+				}
 				eval_data := data
 				eval_data.check_type = resolved_check
 				eval_data.extends_type = resolved_ext
@@ -2776,13 +2962,25 @@ _is_instantiable_type :: proc(
 	visited: ^_Type_Visit_Set = nil,
 	bound: []ct.Type_Id = nil,
 	mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
+	uncertain: ^bool = nil,
 ) -> bool {
-	if depth >= 16 || id < ct.TYPE_FIRST_DYNAMIC {
+	if id < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	if depth >= 16 {
+		if uncertain != nil {
+			uncertain^ = true
+		}
 		return false
 	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
 		return false
+	}
+	// Perf-6: O(1) bitflag cache on `Type_Header.object_flags` for unbound unmapped queries!
+	can_flag_cache := len(bound) == 0 && mapper == ct.MAPPER_ID_NONE
+	if can_flag_cache && (.Instantiable_Checked in h.object_flags) {
+		return .Is_Instantiable in h.object_flags
 	}
 	if h.kind == .Type_Parameter {
 		if len(bound) > 0 && _type_id_in_slice(id, bound) {
@@ -2792,7 +2990,7 @@ _is_instantiable_type :: proc(
 			if mapped, ok := ct.mapper_lookup(&c.store, mapper, id); ok {
 				local_mv: _Type_Visit_Set = ---
 				local_mv.len = 0
-				return _is_instantiable_type(c, mapped, depth + 1, &local_mv, bound, ct.MAPPER_ID_NONE)
+				return _is_instantiable_type(c, mapped, depth + 1, &local_mv, bound, ct.MAPPER_ID_NONE, uncertain)
 			}
 		}
 		return true
@@ -2804,8 +3002,76 @@ _is_instantiable_type :: proc(
 		v = &local_v
 	}
 	if !_type_visit_enter(v, id) {
+		if uncertain != nil {
+			uncertain^ = true
+		}
 		return false
 	}
+
+	local_uncertain := false
+	child_uncertain := &local_uncertain if can_flag_cache else uncertain
+	res := _is_instantiable_type_body(c, id, h, depth, v, bound, mapper, child_uncertain)
+
+	if can_flag_cache {
+		if local_uncertain && uncertain != nil {
+			uncertain^ = true
+		}
+		if (res || !local_uncertain) && !c.oom {
+			if h_now := ct.store_header(&c.store, id); h_now != nil {
+				safe_to_cache := true
+				#partial switch h_now.kind {
+				case .Object:
+					if .Members_Resolving in h_now.object_flags {
+						safe_to_cache = false
+					} else if .Reference not_in h_now.object_flags && .Anonymous in h_now.object_flags {
+						if .Members_Resolved not_in h_now.object_flags {
+							safe_to_cache = false
+						} else if !res {
+							// Deferred class methods can mutate `sig.return_type` in place (e.g. inferring
+							// polymorphic `this`); skip caching `false` on callable anonymous objects.
+							if obj := ct.store_object(&c.store, id); obj == nil ||
+								len(ct.object_call_sigs(&c.store, obj)) > 0 ||
+								len(ct.object_construct_sigs(&c.store, obj)) > 0 {
+								safe_to_cache = false
+							}
+						}
+					}
+				case .Mapped:
+					if .Members_Resolving in h_now.object_flags {
+						safe_to_cache = false
+					} else if md := ct.store_mapped(&c.store, id); md == nil || md.template_type == ct.TYPE_NONE {
+						safe_to_cache = false
+					}
+				case .Tuple:
+					if !res && len(c.pending_deferred_types) > 0 {
+						if tup := ct.store_tuple(&c.store, id); tup == nil || len(tup.elem_types) == 0 {
+							safe_to_cache = false
+						}
+					}
+				}
+				if safe_to_cache {
+					h_now.object_flags += {.Instantiable_Checked}
+					if res {
+						h_now.object_flags += {.Is_Instantiable}
+					}
+				}
+			}
+		}
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_is_instantiable_type_body :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	h: ^ct.Type_Header,
+	depth: int,
+	v: ^_Type_Visit_Set,
+	bound: []ct.Type_Id,
+	mapper: ct.Mapper_Id,
+	uncertain: ^bool,
+) -> bool {
 	switch h.kind {
 	case .Intrinsic, .Literal, .Unique_Symbol:
 		return false
@@ -2816,7 +3082,7 @@ _is_instantiable_type :: proc(
 			return true
 		}
 		if idx := ct.store_index_type(&c.store, id); idx != nil {
-			return _is_instantiable_type(c, idx.target, depth + 1, v, bound, mapper)
+			return _is_instantiable_type(c, idx.target, depth + 1, v, bound, mapper, uncertain)
 		}
 		return false
 	case .Indexed_Access:
@@ -2824,8 +3090,8 @@ _is_instantiable_type :: proc(
 			return true
 		}
 		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
-			return _is_instantiable_type(c, ia.object_type, depth + 1, v, bound, mapper) ||
-				_is_instantiable_type(c, ia.index_type, depth + 1, v, bound, mapper)
+			return _is_instantiable_type(c, ia.object_type, depth + 1, v, bound, mapper, uncertain) ||
+				_is_instantiable_type(c, ia.index_type, depth + 1, v, bound, mapper, uncertain)
 		}
 		return false
 	case .Conditional:
@@ -2839,7 +3105,7 @@ _is_instantiable_type :: proc(
 		eff_m := cd.mapper if cd.mapper != ct.MAPPER_ID_NONE else mapper
 		local_cv: _Type_Visit_Set = ---
 		local_cv.len = 0
-		if _is_instantiable_type(c, cd.check_type, depth + 1, &local_cv, bound, eff_m) {
+		if _is_instantiable_type(c, cd.check_type, depth + 1, &local_cv, bound, eff_m, uncertain) {
 			return true
 		}
 		ext_bound := bound
@@ -2858,12 +3124,12 @@ _is_instantiable_type :: proc(
 			ext_bound = ext_bound_buf[:n]
 		}
 		local_cv.len = 0
-		if _is_instantiable_type(c, cd.extends_type, depth + 1, &local_cv, ext_bound, eff_m) {
+		if _is_instantiable_type(c, cd.extends_type, depth + 1, &local_cv, ext_bound, eff_m, uncertain) {
 			return true
 		}
 		if cd.true_type != ct.TYPE_NONE {
 			local_cv.len = 0
-			if _is_instantiable_type(c, cd.true_type, depth + 1, &local_cv, ext_bound, eff_m) {
+			if _is_instantiable_type(c, cd.true_type, depth + 1, &local_cv, ext_bound, eff_m, uncertain) {
 				return true
 			}
 		} else if cd.decl != binder.NODE_REF_NONE && c.eval_depth < MAX_EVAL_DEPTH {
@@ -2876,7 +3142,7 @@ _is_instantiable_type :: proc(
 				c.diags = saved_diags
 				if t_ty != ct.TYPE_NONE {
 					local_cv.len = 0
-					if _is_instantiable_type(c, t_ty, depth + 1, &local_cv, ext_bound, ct.MAPPER_ID_NONE) {
+					if _is_instantiable_type(c, t_ty, depth + 1, &local_cv, ext_bound, ct.MAPPER_ID_NONE, uncertain) {
 						return true
 					}
 				}
@@ -2884,7 +3150,7 @@ _is_instantiable_type :: proc(
 		}
 		if cd.false_type != ct.TYPE_NONE {
 			local_cv.len = 0
-			if _is_instantiable_type(c, cd.false_type, depth + 1, &local_cv, bound, eff_m) {
+			if _is_instantiable_type(c, cd.false_type, depth + 1, &local_cv, bound, eff_m, uncertain) {
 				return true
 			}
 		} else if cd.decl != binder.NODE_REF_NONE && c.eval_depth < MAX_EVAL_DEPTH {
@@ -2897,7 +3163,7 @@ _is_instantiable_type :: proc(
 				c.diags = saved_diags
 				if f_ty != ct.TYPE_NONE {
 					local_cv.len = 0
-					if _is_instantiable_type(c, f_ty, depth + 1, &local_cv, bound, ct.MAPPER_ID_NONE) {
+					if _is_instantiable_type(c, f_ty, depth + 1, &local_cv, bound, ct.MAPPER_ID_NONE, uncertain) {
 						return true
 					}
 				}
@@ -2905,26 +3171,29 @@ _is_instantiable_type :: proc(
 		}
 		return false
 	case .Mapped:
+		if (.Members_Resolving in h.object_flags) && uncertain != nil {
+			uncertain^ = true
+		}
 		return _is_mapped_type_instantiable(c, id, depth + 1, v, bound, mapper)
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, id); sub != nil {
-			if _is_instantiable_type(c, sub.base_type, depth + 1, v, bound, mapper) {
+			if _is_instantiable_type(c, sub.base_type, depth + 1, v, bound, mapper, uncertain) {
 				return true
 			}
 			if len(bound) > 0 && sub.constraint != ct.TYPE_NONE {
-				return _is_instantiable_type(c, sub.constraint, depth + 1, v, bound, mapper)
+				return _is_instantiable_type(c, sub.constraint, depth + 1, v, bound, mapper, uncertain)
 			}
 		}
 		return false
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
-			return _is_instantiable_type(c, sm.target, depth + 1, v, bound, mapper)
+			return _is_instantiable_type(c, sm.target, depth + 1, v, bound, mapper, uncertain)
 		}
 		return false
 	case .Template_Literal:
 		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
 			for t in tpl.types {
-				if _is_instantiable_type(c, t, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, t, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
@@ -2933,7 +3202,7 @@ _is_instantiable_type :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _is_instantiable_type(c, el, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, el, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
@@ -2942,7 +3211,7 @@ _is_instantiable_type :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _is_instantiable_type(c, m, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, m, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
@@ -2951,7 +3220,7 @@ _is_instantiable_type :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _is_instantiable_type(c, m, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, m, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
@@ -2964,7 +3233,7 @@ _is_instantiable_type :: proc(
 		}
 		if .Reference in h.object_flags {
 			for a in ct.object_type_args(&c.store, obj) {
-				if _is_instantiable_type(c, a, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, a, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
@@ -2973,6 +3242,9 @@ _is_instantiable_type :: proc(
 		if .Anonymous in h.object_flags {
 			if .Members_Resolved not_in h.object_flags {
 				if .Members_Resolving in h.object_flags {
+					if uncertain != nil {
+						uncertain^ = true
+					}
 					return false
 				}
 				ensure_object_members_resolved(c, id)
@@ -2980,19 +3252,24 @@ _is_instantiable_type :: proc(
 				if obj == nil {
 					return false
 				}
+				if h2 := ct.store_header(&c.store, id); h2 != nil && (.Members_Resolved not_in h2.object_flags) {
+					if uncertain != nil {
+						uncertain^ = true
+					}
+				}
 			}
 			prop_count := len(ct.object_props(&c.store, obj))
 			for i in 0 ..< prop_count {
 				p := ct.object_props(&c.store, ct.store_object(&c.store, id))[i]
-				if _is_instantiable_type(c, p.type_id, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, p.type_id, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
 			idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, id)))
 			for i in 0 ..< idx_count {
 				ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, id))[i]
-				if _is_instantiable_type(c, ii.key_type, depth + 1, v, bound, mapper) ||
-					_is_instantiable_type(c, ii.value_type, depth + 1, v, bound, mapper) {
+				if _is_instantiable_type(c, ii.key_type, depth + 1, v, bound, mapper, uncertain) ||
+					_is_instantiable_type(c, ii.value_type, depth + 1, v, bound, mapper, uncertain) {
 					return true
 				}
 			}
