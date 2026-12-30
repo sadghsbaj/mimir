@@ -1091,6 +1091,7 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 	c.cross_file_relation_steps = 0
 	c.cross_file_budget_depth = 0
 	c.file_overload_probes = 0
+	c.instantiation_limit_hits = 0
 	c.file_aborted = false
 	c.file_abort_diag_emitted = false
 
@@ -2530,9 +2531,6 @@ _exit_cross_file_budget :: proc "contextless" (c: ^Checker, guard: Cross_File_Bu
 _is_module_level_decl :: proc(c: ^Checker, ref: binder.Node_Ref) -> bool {
 	if c == nil || ref.file == binder.FILE_ID_NONE {
 		return false
-	}
-	if c.cur_file != binder.FILE_ID_NONE && ref.file != c.cur_file {
-		return true
 	}
 	f := binder.get_file(c.pb, ref.file)
 	if f == nil || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.parents) {

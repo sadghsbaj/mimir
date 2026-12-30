@@ -1891,9 +1891,11 @@ _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -
 			return _context_prefers_literal(c, md.resolved_object, depth + 1)
 		}
 	} else if k == .Conditional {
-		if _context_prefers_literal(c, get_conditional_true_type(c, ctx), depth + 1) ||
-			_context_prefers_literal(c, get_conditional_false_type(c, ctx), depth + 1) {
-			return true
+		if depth < 3 {
+			if _context_prefers_literal(c, get_conditional_true_type(c, ctx), depth + 1) ||
+				_context_prefers_literal(c, get_conditional_false_type(c, ctx), depth + 1) {
+				return true
+			}
 		}
 	} else if k == .Tuple {
 		if tup := ct.store_tuple(&c.store, ctx); tup != nil {

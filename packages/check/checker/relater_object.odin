@@ -1536,14 +1536,37 @@ _relate_variadic_tuple_elems :: proc(
 	return _relate_types(c, s_rest_el, t_rest_el, kind, false)
 }
 
+@(private = "package")
+_Tuple_Union_Visit :: struct {
+	ids:    [16]ct.Type_Id,
+	len:    int,
+	visits: int,
+}
+
 @(private = "file", require_results)
 _extract_variadic_elem_type :: proc(
 	c: ^Checker,
 	ty: ct.Type_Id,
 	depth: int = 0,
+	visited: ^_Tuple_Union_Visit = nil,
 ) -> (ct.Type_Id, bool) {
-	if depth >= 8 || ty == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
+	if ty == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
 		return ct.TYPE_NONE, false
+	}
+	if visited != nil {
+		for i in 0 ..< visited.len {
+			if visited.ids[i] == ty {
+				return ct.TYPE_NEVER, true
+			}
+		}
+	}
+	if depth >= 8 {
+		return ct.TYPE_NONE, false
+	}
+	local_visited: _Tuple_Union_Visit
+	v := visited
+	if v == nil {
+		v = &local_visited
 	}
 	if arr_el, _, is_arr := get_array_element_type(c, ty); is_arr {
 		return arr_el, true
@@ -1552,13 +1575,22 @@ _extract_variadic_elem_type :: proc(
 	if k == .Tuple {
 		c.eval_depth += 1
 		defer c.eval_depth -= 1
-		return _tuple_element_union(c, ty), true
+		return _tuple_element_union(c, ty, depth, v), true
 	}
 	if k == .Union {
 		u := ct.store_union(&c.store, ty)
 		if u == nil || len(u.types) == 0 {
 			return ct.TYPE_NONE, false
 		}
+		if v.len >= len(v.ids) || v.visits >= 64 {
+			return ct.TYPE_NEVER, true
+		}
+		prev_len := v.len
+		v.ids[prev_len] = ty
+		v.len = prev_len + 1
+		v.visits += 1
+		defer v.len = prev_len
+
 		m_stack: [16]ct.Type_Id = ---
 		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
 		if len(members) != len(u.types) {
@@ -1580,7 +1612,7 @@ _extract_variadic_elem_type :: proc(
 				parts[i] = ct.TYPE_NEVER
 				continue
 			}
-			el, ok := _extract_variadic_elem_type(c, m, depth + 1)
+			el, ok := _extract_variadic_elem_type(c, m, depth + 1, v)
 			if !ok {
 				return ct.TYPE_NONE, false
 			}
@@ -1612,7 +1644,7 @@ _extract_variadic_elem_type :: proc(
 		}
 		n := 0
 		for m in members {
-			if el, ok := _extract_variadic_elem_type(c, m, depth + 1); ok {
+			if el, ok := _extract_variadic_elem_type(c, m, depth + 1, v); ok {
 				parts[n] = el
 				n += 1
 			}
@@ -1634,14 +1666,16 @@ _unwrap_tuple_rest_elem :: proc(
 	et: ct.Type_Id,
 	ef: ct.Tuple_Elem_Flags,
 	unwrap_tparam: bool,
+	depth: int = 0,
+	visited: ^_Tuple_Union_Visit = nil,
 ) -> ct.Type_Id {
 	if .Variadic in ef {
-		if el, ok := _extract_variadic_elem_type(c, et); ok {
+		if el, ok := _extract_variadic_elem_type(c, et, depth, visited); ok {
 			return el
 		}
 		if unwrap_tparam {
 			if con := get_base_constraint_type(c, et); con != ct.TYPE_NONE && con != et {
-				if el, ok := _extract_variadic_elem_type(c, con); ok {
+				if el, ok := _extract_variadic_elem_type(c, con, depth, visited); ok {
 					return el
 				}
 			}
@@ -1711,30 +1745,61 @@ _relate_tuple_to_object :: proc(
 }
 
 @(private = "package", require_results)
-_tuple_element_union :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Type_Id {
+_tuple_element_union :: proc(
+	c: ^Checker,
+	tuple_id: ct.Type_Id,
+	depth: int = 0,
+	visited: ^_Tuple_Union_Visit = nil,
+) -> ct.Type_Id {
+	if depth >= 8 || tuple_id == ct.TYPE_NONE {
+		return ct.TYPE_NEVER
+	}
+	local_visited: _Tuple_Union_Visit
+	v := visited
+	if v == nil {
+		v = &local_visited
+	} else {
+		if v.visits >= 64 || v.len >= len(v.ids) {
+			return ct.TYPE_NEVER
+		}
+		for i in 0 ..< v.len {
+			if v.ids[i] == tuple_id {
+				return ct.TYPE_NEVER
+			}
+		}
+	}
 	tup := ct.store_tuple(&c.store, tuple_id)
 	if tup == nil || len(tup.elem_types) == 0 {
 		return ct.TYPE_NEVER
 	}
+	prev_len := v.len
+	v.ids[prev_len] = tuple_id
+	v.len = prev_len + 1
+	v.visits += 1
+	defer v.len = prev_len
+
 	// Copy arena-backed slice headers before calling helpers that may grow `c.store.tuples`.
 	elem_types := tup.elem_types
 	elem_flags := tup.elem_flags
-	elems, err := make([dynamic]ct.Type_Id, 0, len(elem_types), c.heap_alloc)
-	if err != nil {
+	e_stack: [16]ct.Type_Id = ---
+	elems, e_heap := _stack_or_heap_alloc(ct.Type_Id, e_stack[:], len(elem_types), c.heap_alloc)
+	if len(elems) != len(elem_types) {
 		return ct.TYPE_ANY
 	}
-	defer delete(elems)
+	defer if e_heap {
+		delete(elems, c.heap_alloc)
+	}
 	for et, i in elem_types {
 		ef := elem_flags[i]
 		t := et
 		if .Variadic in ef {
-			t = _unwrap_tuple_rest_elem(c, t, ef, true)
+			t = _unwrap_tuple_rest_elem(c, t, ef, true, depth + 1, v)
 		} else if .Optional in ef && c.opts.strict_null_checks {
 			t, _ = ct.make_union2(&c.store, t, ct.TYPE_UNDEFINED)
 		}
-		_, _ = append(&elems, t)
+		elems[i] = t
 	}
-	u, _ := ct.make_union(&c.store, elems[:])
+	u, _ := ct.make_union(&c.store, elems)
 	return u
 }
 

@@ -1256,17 +1256,22 @@ _relate_type_level_deferred :: proc(
 		//     (e.g. `K extends keyof TP ? ({} extends Pick<TP, K> ? TD[K] | Exclude<TP[K], undefined> : Exclude<TP[K], undefined>) : TD[K]`
 		//     against `Logic`), then the conditional soundly relates to `target`!
 		//     Cycle protection is already active via `_relate_type_level`'s `active_deferred`/`source_stack`.
-		if kind != .Identity && kind != .Comparable && !cond_has_infer {
+		if kind != .Identity && kind != .Comparable && !cond_has_infer && len(c.relater.source_stack) < 8 {
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			t_br := get_conditional_true_type(c, source)
-			f_br := get_conditional_false_type(c, source)
-			if t_br != ct.TYPE_NONE && t_br != source && f_br != ct.TYPE_NONE && f_br != source {
+			if t_br != ct.TYPE_NONE && t_br != source {
+				c.relater.had_unreliable_cutoff = false
 				rt := _relate_types(c, t_br, target, kind, false, in_target_intersection = in_target_intersection)
-				if rt != .False {
-					rf := _relate_types(c, f_br, target, kind, false, in_target_intersection = in_target_intersection)
-					if rf != .False {
-						return ct.ternary_and(rt, rf)
+				rt_unreliable := c.relater.had_unreliable_cutoff
+				if rt != .False && !rt_unreliable && len(c.relater.source_stack) < 8 {
+					f_br := get_conditional_false_type(c, source)
+					if f_br != ct.TYPE_NONE && f_br != source {
+						rf := _relate_types(c, f_br, target, kind, false, in_target_intersection = in_target_intersection)
+						if rf != .False {
+							c.relater.had_unreliable_cutoff = saved_unreliable || c.relater.had_unreliable_cutoff
+							return ct.ternary_and(rt, rf)
+						}
 					}
 				}
 			}
@@ -1356,6 +1361,11 @@ _relate_type_level_deferred :: proc(
 		}
 	}
 	if tk == .Index && kind != .Identity {
+		if is_deeply_nested_type(c, target, c.relater.target_stack[:], 6, _relater_target_keys(&c.relater)) {
+			c.relater.had_unreliable_cutoff = true
+			c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+			return .Maybe
+		}
 		if ti := ct.store_index_type(&c.store, target); ti != nil {
 			// Copy `ti.target` BEFORE any helper call (which may grow `c.store.index_types`).
 			ti_target := ti.target
@@ -1366,6 +1376,11 @@ _relate_type_level_deferred :: proc(
 			// constraints (`T extends { [K in keyof T]: string }`) from falsely succeeding.
 			imm_con := ct.TYPE_NONE
 			ti_k := ct.store_kind(&c.store, ti_target)
+			if ti_k == .Conditional && is_deeply_nested_type(c, ti_target, c.relater.target_stack[:], 6, _relater_target_keys(&c.relater)) {
+				c.relater.had_unreliable_cutoff = true
+				c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+				return .Maybe
+			}
 			if ti_k == .Type_Parameter {
 				imm_con = get_type_param_constraint(c, ti_target)
 			} else if ti_k == .Conditional {
@@ -2284,6 +2299,11 @@ _relate_deferred_mapped_to_object_index :: proc(
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
 ) -> ct.Ternary {
+	if is_deeply_nested_type(c, source, c.relater.source_stack[:], 4, _relater_source_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
 	smd := ct.store_mapped(&c.store, source)
 	if smd == nil {
 		return .False

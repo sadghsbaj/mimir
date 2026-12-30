@@ -1431,13 +1431,14 @@ _worker_check_one :: proc(
 	checker_alive: ^bool,
 	fid: binder.File_Id,
 ) {
-	// Check memory budget, OOM, and complexity-abort state BEFORE starting the next file
-	// so an aborted or limit-hit file NEVER leaves half-built / TYPE_ERROR types to poison subsequent files.
+	// Check memory budget, OOM, and file-abort state BEFORE starting the next file
+	// so an aborted or OOM file NEVER leaves half-built / TYPE_ERROR types to poison subsequent files.
+	// Transient benign `instantiation_limit_hits` are reset per-file in `_check_file_raw` and
+	// already excluded from steady-state/relation caches, so they do not require destroying the worker.
 	need_reset := slot.files_checked > 0 && (
 		c.oom ||
 		c.store.budget_exceeded ||
 		c.file_aborted ||
-		c.instantiation_limit_hits > 0 ||
 		(slot.budget_bytes > 0 && checker_estimated_bytes(c) > slot.budget_bytes)
 	)
 	if need_reset {

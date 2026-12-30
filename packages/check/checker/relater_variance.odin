@@ -30,7 +30,7 @@ is_deeply_nested_type :: proc(
 	}
 	target := t
 	th := ct.store_header(&c.store, target)
-	if th != nil && (th.kind == .Indexed_Access || th.kind == .Substitution) {
+	if th != nil && (th.kind == .Indexed_Access || th.kind == .Substitution || th.kind == .Index) {
 		target = _recursion_identity_target(c, t)
 		th = ct.store_header(&c.store, target)
 	}
@@ -48,10 +48,11 @@ is_deeply_nested_type :: proc(
 		return false
 	}
 	// Fast-skip scanning `stack` when `target` has no `alias_symbol` and is not a recursive
-	// `.Reference` / `.Instantiated` / `.Mapped` / `.Conditional` (eliminates stack scans on plain objects/unions/tuples).
+	// `.Reference` / `.Instantiated` / `.Mapped` / `.Conditional` / `.Index` (eliminates stack scans on plain objects/unions/tuples).
 	if th.alias_symbol == binder.SYMBOL_ID_NONE &&
 		th.kind != .Mapped &&
 		th.kind != .Conditional &&
+		th.kind != .Index &&
 		!(th.kind == .Object && ((.Reference in th.object_flags) || (.Instantiated in th.object_flags))) {
 		return false
 	}
@@ -268,6 +269,9 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	target: ct.Type_Id,
 	kind: Relation_Kind,
 ) -> bool {
+	if _relater_should_abort(c) || len(c.relater.source_stack) >= 24 {
+		return false
+	}
 	// Only enable required-property verification when the winning constituent could have
 	// bypassed structural required-property verification via same-alias variance
 	// (e.g. `Omit<any, K> & { ... } <: Omit<Obj, K>`).
@@ -1650,6 +1654,12 @@ _recursion_identity_target :: proc "contextless" (c: ^Checker, t_in: ct.Type_Id)
 		if h.kind == .Substitution {
 			if sub := ct.store_substitution(&c.store, t); sub != nil {
 				t = sub.base_type
+				continue
+			}
+		}
+		if h.kind == .Index {
+			if idx := ct.store_index_type(&c.store, t); idx != nil {
+				t = idx.target
 				continue
 			}
 		}

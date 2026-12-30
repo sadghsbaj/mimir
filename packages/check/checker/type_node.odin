@@ -1448,12 +1448,25 @@ _resolve_type_param_list_buf :: proc(
 	}
 
 	// Fourth pass: verify TS2344 (`default_type` must satisfy `constraint`) once all constraints are populated.
+	// Defer inside speculative probes / re-entrant evaluation so `_decl_diags_for_file` never triggers
+	// full synchronous constraint relation inside conditional/relater probes.
 	if c.diags != nil {
+		defer_default_check := c.eval_depth > 0 ||
+			c.relater.call_depth > 0 ||
+			save_tp_diags == nil ||
+			c.members_resolving_depth > 0 ||
+			c.resolving_type_alias_depth > 0 ||
+			len(c.pending_heritage_merges) > 0
+		to_decl_diags := c.has_decl_diags && c.diags == &c.decl_diags
 		for &tp, i in decl.params {
 			if !just_resolved_def[i] || tp.constraint == nil || tp.default_type == nil || out[i] == ct.TYPE_ERROR {
 				continue
 			}
-			_check_type_param_default_constraint(c, file_id, &tp, out[i])
+			if defer_default_check {
+				_queue_type_param_default_constraint(c, file_id, &tp, out[i], to_decl_diags)
+			} else {
+				_check_type_param_default_constraint(c, file_id, &tp, out[i])
+			}
 		}
 	}
 	return out, on_heap
@@ -1487,9 +1500,49 @@ _get_or_make_type_param :: proc(
 		emit_diag(c, file_id, tp.span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type_param_constraint", "", tp_name)
 	}
 	if just_def && c.diags != nil && tp.constraint != nil && tp.default_type != nil {
-		_check_type_param_default_constraint(c, file_id, tp, id)
+		if c.eval_depth > 0 ||
+			c.relater.call_depth > 0 ||
+			c.members_resolving_depth > 0 ||
+			c.resolving_type_alias_depth > 0 ||
+			len(c.pending_heritage_merges) > 0 {
+			_queue_type_param_default_constraint(c, file_id, tp, id, c.has_decl_diags && c.diags == &c.decl_diags)
+		} else {
+			_check_type_param_default_constraint(c, file_id, tp, id)
+		}
 	}
 	return id
+}
+
+@(private = "file")
+_queue_type_param_default_constraint :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tp: ^ast.Ts_Type_Parameter,
+	tp_id: ct.Type_Id,
+	to_decl_diags: bool,
+) {
+	data := ct.store_type_param(&c.store, tp_id)
+	if data == nil {
+		return
+	}
+	con := data.constraint
+	def := data.default_type
+	if con == ct.TYPE_NONE || def == ct.TYPE_NONE || con == ct.TYPE_ERROR || def == ct.TYPE_ERROR || con == def {
+		return
+	}
+	con_m := ct.MAPPER_ID_NONE
+	if could_contain_type_variables(c, con) {
+		con_m, _ = ct.make_simple_mapper(&c.store, tp_id, def)
+	}
+	_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
+		file_id        = file_id,
+		span           = ast.ts_type_span(tp.default_type),
+		arg            = def,
+		constraint     = ct.TYPE_NONE,
+		raw_constraint = con,
+		mapper         = con_m,
+		to_decl_diags  = to_decl_diags,
+	})
 }
 
 @(private = "file")
@@ -1573,20 +1626,13 @@ get_type_param_default :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id {
 							_, _ = _resolve_type_param_bounds(c, decl_ref.file, tp_ast, tp_id, true, false)
 						}
 						if d2 := ct.store_type_param(&c.store, tp_id); d2 != nil && d2.constraint != ct.TYPE_NONE && d2.constraint != ct.TYPE_ERROR && d2.constraint != def {
-							if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 || len(c.pending_heritage_merges) > 0 {
-								con_m := ct.MAPPER_ID_NONE
-								if could_contain_type_variables(c, d2.constraint) {
-									con_m, _ = ct.make_simple_mapper(&c.store, tp_id, def)
-								}
-								_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
-									file_id        = decl_ref.file,
-									span           = ast.ts_type_span(tp_ast.default_type),
-									arg            = def,
-									constraint     = ct.TYPE_NONE,
-									raw_constraint = d2.constraint,
-									mapper         = con_m,
-									to_decl_diags  = c.has_decl_diags && c.diags == &c.decl_diags,
-								})
+							if c.members_resolving_depth > 0 ||
+								c.resolving_type_alias_depth > 0 ||
+								len(c.pending_heritage_merges) > 0 ||
+								c.eval_depth > 0 ||
+								c.relater.call_depth > 0 ||
+								save_diags == nil {
+								_queue_type_param_default_constraint(c, decl_ref.file, tp_ast, tp_id, c.has_decl_diags && c.diags == &c.decl_diags)
 							} else {
 								_check_type_param_default_constraint(c, decl_ref.file, tp_ast, tp_id)
 							}

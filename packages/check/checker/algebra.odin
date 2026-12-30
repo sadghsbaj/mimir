@@ -3110,129 +3110,26 @@ _is_mapped_type_instantiable :: proc(
 		}
 	}
 	if md.template_type != ct.TYPE_NONE && could_contain_type_variables(c, md.template_type) {
-		if len(bound) > 0 || mapper != ct.MAPPER_ID_NONE {
-			eff_m := md.mapper if md.mapper != ct.MAPPER_ID_NONE else mapper
-			m_bound_buf: [16]ct.Type_Id = ---
-			n := min(len(bound), len(m_bound_buf) - 1)
-			if n > 0 {
-				copy(m_bound_buf[:n], bound[:n])
+		eff_m := md.mapper
+		if eff_m == ct.MAPPER_ID_NONE {
+			eff_m = mapper
+		} else if mapper != ct.MAPPER_ID_NONE && eff_m != mapper {
+			if combined, err := ct.combine_mappers(&c.store, eff_m, mapper); err == nil && combined != ct.MAPPER_ID_NONE {
+				eff_m = combined
 			}
+		}
+		m_bound_buf: [16]ct.Type_Id = ---
+		n := min(len(bound), len(m_bound_buf) - 1)
+		if n > 0 {
+			copy(m_bound_buf[:n], bound[:n])
+		}
+		if md.type_param != ct.TYPE_NONE {
 			m_bound_buf[n] = md.type_param
-			local_mv: _Type_Visit_Set = ---
-			local_mv.len = 0
-			return _is_instantiable_type(c, md.template_type, depth + 1, &local_mv, m_bound_buf[:n + 1], eff_m)
+			n += 1
 		}
-		return _template_has_free_instantiable(c, md.template_type, md.type_param, md.mapper, depth + 1, v)
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_template_has_free_instantiable :: proc(
-	c: ^Checker,
-	id: ct.Type_Id,
-	bound_param: ct.Type_Id,
-	mapper: ct.Mapper_Id,
-	depth: int,
-	v: ^_Type_Visit_Set,
-) -> bool {
-	if depth >= 16 || id == ct.TYPE_NONE || id == bound_param {
-		return false
-	}
-	h := ct.store_header(&c.store, id)
-	if h == nil {
-		return false
-	}
-	#partial switch h.kind {
-	case .Intrinsic, .Literal, .Unique_Symbol:
-		return false
-	case .Type_Parameter:
-		if mapper != ct.MAPPER_ID_NONE {
-			if mapped, ok := ct.mapper_lookup(&c.store, mapper, id); ok {
-				return _is_instantiable_type(c, mapped, depth + 1, v)
-			}
-		}
-		return true
-	case .Indexed_Access:
-		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
-			return _template_has_free_instantiable(c, ia.object_type, bound_param, mapper, depth + 1, v) ||
-				_template_has_free_instantiable(c, ia.index_type, bound_param, mapper, depth + 1, v)
-		}
-		return false
-	case .Index:
-		if ix := ct.store_index_type(&c.store, id); ix != nil {
-			return _template_has_free_instantiable(c, ix.target, bound_param, mapper, depth + 1, v)
-		}
-		return false
-	case .Union:
-		if u := ct.store_union(&c.store, id); u != nil {
-			for m in u.types {
-				if _template_has_free_instantiable(c, m, bound_param, mapper, depth + 1, v) {
-					return true
-				}
-			}
-		}
-		return false
-	case .Intersection:
-		if inter := ct.store_intersection(&c.store, id); inter != nil {
-			for m in inter.types {
-				if _template_has_free_instantiable(c, m, bound_param, mapper, depth + 1, v) {
-					return true
-				}
-			}
-		}
-		return false
-	case .Tuple:
-		if tup := ct.store_tuple(&c.store, id); tup != nil {
-			for el in tup.elem_types {
-				if _template_has_free_instantiable(c, el, bound_param, mapper, depth + 1, v) {
-					return true
-				}
-			}
-		}
-		return false
-	case .Object:
-		obj := ct.store_object(&c.store, id)
-		if obj == nil {
-			return false
-		}
-		if .Reference in h.object_flags {
-			for a in ct.object_type_args(&c.store, obj) {
-				if _template_has_free_instantiable(c, a, bound_param, mapper, depth + 1, v) {
-					return true
-				}
-			}
-			return false
-		}
-		if .Anonymous in h.object_flags {
-			for p in ct.object_props(&c.store, obj) {
-				if _template_has_free_instantiable(c, p.type_id, bound_param, mapper, depth + 1, v) {
-					return true
-				}
-			}
-		}
-		return false
-	case .Template_Literal:
-		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
-			for t in tpl.types {
-				if _template_has_free_instantiable(c, t, bound_param, mapper, depth + 1, v) {
-					return true
-				}
-			}
-		}
-		return false
-	case .String_Mapping:
-		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
-			return _template_has_free_instantiable(c, sm.target, bound_param, mapper, depth + 1, v)
-		}
-		return false
-	case .Substitution:
-		if sub := ct.store_substitution(&c.store, id); sub != nil {
-			return _template_has_free_instantiable(c, sub.base_type, bound_param, mapper, depth + 1, v)
-		}
-		return false
-	case .Conditional, .Mapped:
-		return true
+		local_mv: _Type_Visit_Set = ---
+		local_mv.len = 0
+		return _is_instantiable_type(c, md.template_type, depth + 1, &local_mv, m_bound_buf[:n], eff_m)
 	}
 	return false
 }
