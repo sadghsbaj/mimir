@@ -217,6 +217,7 @@ resolve_options_from_tsconfig :: proc(
 	}
 
 	type_roots: []string
+	disable_default_type_roots := false
 	if opts != nil && len(opts.type_roots) > 0 {
 		roots, err := make([]string, len(opts.type_roots), alloc)
 		if err == .None {
@@ -225,6 +226,13 @@ resolve_options_from_tsconfig :: proc(
 			}
 			type_roots = roots
 		}
+	} else if opts != nil && .Type_Roots in opts.present {
+		// Explicitly configured `"typeRoots": []` disables default ancestor `node_modules/@types`.
+		disable_default_type_roots = true
+	} else if len(base_dir) > 0 {
+		// Omitted `typeRoots`: compute default effective `typeRoots` walking ancestor `<dir>/node_modules/@types`
+		// directories from `base_dir`, matching TypeScript's `CompilerOptions.GetEffectiveTypeRoots`.
+		type_roots = _compute_default_type_roots_alloc(base_dir, alloc)
 	}
 
 	custom_conds: []string
@@ -250,7 +258,47 @@ resolve_options_from_tsconfig :: proc(
 		resolve_json_module           = resolve_json,
 		allow_importing_ts_extensions = allow_ts_ext,
 		allow_arbitrary_extensions    = allow_arb_ext,
+		disable_default_type_roots    = disable_default_type_roots,
 	}
+}
+
+@(private = "file", require_results)
+_compute_default_type_roots_alloc :: proc(base_dir: string, alloc: mem.Allocator) -> []string {
+	if len(base_dir) == 0 {
+		return nil
+	}
+	norm_buf: [1024]u8 = ---
+	cur, ok := _normalize_path_stack(norm_buf[:], base_dir)
+	if !ok || len(cur) == 0 {
+		cur = base_dir
+	}
+
+	ancestors: [MAX_TYPE_ROOT_ANCESTORS]string
+	count := 0
+	for count < MAX_TYPE_ROOT_ANCESTORS && len(cur) > 0 {
+		ancestors[count] = cur
+		count += 1
+		if cur == "." || cur == "/" {
+			break
+		}
+		parent := resolver.dirname(cur)
+		if parent == cur || len(parent) == 0 {
+			break
+		}
+		cur = parent
+	}
+	if count == 0 {
+		return nil
+	}
+
+	roots, err := make([]string, count, alloc)
+	if err != .None {
+		return nil
+	}
+	for i in 0 ..< count {
+		roots[i] = _rebase_path_alloc(ancestors[i], "node_modules/@types", alloc)
+	}
+	return roots
 }
 
 // =============================================================================
@@ -894,10 +942,11 @@ _Pending_Edge :: struct {
 
 @(private = "file")
 _Pending_Unresolved :: struct {
-	specifier: string,
-	span:      sp.Span,
-	source_id: sp.Source_Id,
-	kind:      resolver.Import_Kind,
+	specifier:        string,
+	span:             sp.Span,
+	source_id:        sp.Source_Id,
+	kind:             resolver.Import_Kind,
+	is_arbitrary_ext: bool,
 }
 
 @(private = "file")
@@ -2199,16 +2248,15 @@ _load_files_internal :: proc(
 					!pending_files[idx].is_declaration_file &&
 					!(p.options.skip_lib_check && pending_files[idx].is_external_lib) &&
 					rm.kind == .Source_DTS &&
-					resolver.is_arbitrary_extension_dts(rm.resolved_path) {
-					diag.bag_push(&p.diags, diag.Diagnostic{
-						span      = req.span,
-						source_id = sid,
-						code      = diag.DIAG_T_CANNOT_FIND_MODULE,
-						severity  = .Error,
-						tag       = "program.allow_arbitrary_extensions_required",
-						expected  = "--allowArbitraryExtensions",
-						found     = req.specifier,
-						hint      = "module was resolved to an arbitrary-extension declaration file, but '--allowArbitraryExtensions' is not set",
+					rm.is_arbitrary_extension_substitution {
+					// Defer until all ambient module declarations (e.g. `declare module '*.css' {}`)
+					// are loaded so matching ambient modules take precedence over `--allowArbitraryExtensions`.
+					_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
+						specifier        = req.specifier,
+						span             = req.span,
+						source_id        = sid,
+						kind             = req.import_kind,
+						is_arbitrary_ext = true,
 					})
 				}
 				target_path := _norm_owned(&p.arena, rm.resolved_path)
@@ -2741,6 +2789,23 @@ _load_files_internal :: proc(
 				continue
 			}
 			for u in pf.unresolved {
+				if u.is_arbitrary_ext {
+					if _, _, matched := program_match_ambient_module(p, u.specifier); matched {
+						continue
+					}
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = u.span,
+						source_id = u.source_id,
+						code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+						severity  = .Error,
+						tag       = "program.allow_arbitrary_extensions_required",
+						expected  = "--allowArbitraryExtensions",
+						found     = u.specifier,
+						hint      = "module was resolved to an arbitrary-extension declaration file, but '--allowArbitraryExtensions' is not set",
+					})
+					continue
+				}
+
 				if u.kind == .Triple_Slash_Types {
 					diag.bag_push(&p.diags, diag.Diagnostic{
 						span      = u.span,

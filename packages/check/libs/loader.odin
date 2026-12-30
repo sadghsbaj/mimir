@@ -933,7 +933,54 @@ read_lib_file :: proc(
 		}
 	}
 
+	// 3. Try legacy TypeScript 5.x `lib.esnext.*.d.ts` alias filename (and its src/lib fallback)
+	//    when a newer standardized ES20XX lib file is absent from an older TS `lib_dir`
+	//    (e.g. TS 5.9 ships `lib.esnext.float16.d.ts` rather than `lib.es2025.float16.d.ts`).
+	if legacy, has_legacy := _legacy_esnext_lib_filename(canonical_filename); has_legacy {
+		cand3 := join_dir_file(&c.arena, c.lib_dir, legacy)
+		if data, hit := reader(cand3, alloc, c.user_data); hit {
+			return cand3, data, true
+		}
+		legacy_src := source_tree_lib_filename(legacy)
+		if legacy_src != legacy {
+			cand4 := join_dir_file(&c.arena, c.lib_dir, legacy_src)
+			if data, hit := reader(cand4, alloc, c.user_data); hit {
+				return cand4, data, true
+			}
+		}
+	}
+
 	return "", "", false
+}
+
+@(private = "file", require_results)
+_legacy_esnext_lib_filename :: proc "contextless" (canonical: string) -> (string, bool) {
+	Legacy_Alias :: struct {
+		canonical: string,
+		legacy:    string,
+	}
+	@(rodata, static)
+	LEGACY_ALIASES := [?]Legacy_Alias{
+		{"lib.es2018.asynciterable.d.ts", "lib.esnext.asynciterable.d.ts"},
+		{"lib.es2019.symbol.d.ts", "lib.esnext.symbol.d.ts"},
+		{"lib.es2020.bigint.d.ts", "lib.esnext.bigint.d.ts"},
+		{"lib.es2021.weakref.d.ts", "lib.esnext.weakref.d.ts"},
+		{"lib.es2024.object.d.ts", "lib.esnext.object.d.ts"},
+		{"lib.es2024.regexp.d.ts", "lib.esnext.regexp.d.ts"},
+		{"lib.es2024.string.d.ts", "lib.esnext.string.d.ts"},
+		{"lib.es2025.collection.d.ts", "lib.esnext.collection.d.ts"},
+		{"lib.es2025.float16.d.ts", "lib.esnext.float16.d.ts"},
+		{"lib.es2025.intl.d.ts", "lib.esnext.intl.d.ts"},
+		{"lib.es2025.iterator.d.ts", "lib.esnext.iterator.d.ts"},
+		{"lib.es2025.promise.d.ts", "lib.esnext.promise.d.ts"},
+		{"lib.es2025.regexp.d.ts", "lib.esnext.regexp.d.ts"},
+	}
+	for entry in LEGACY_ALIASES {
+		if ascii_eq_fold(canonical, entry.canonical) {
+			return entry.legacy, true
+		}
+	}
+	return "", false
 }
 
 @(private = "file", require_results)

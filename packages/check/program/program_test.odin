@@ -2333,6 +2333,12 @@ test_allow_arbitrary_extensions_ts6263 :: proc(t: ^testing.T) {
 		opts.allow_arbitrary_extensions = true
 		opts.present += {.Allow_Arbitrary_Extensions}
 		ro := resolve_options_from_tsconfig(&opts, "/arb", nil, context.allocator)
+		defer {
+			for tr in ro.type_roots {
+				delete(tr, context.allocator)
+			}
+			delete(ro.type_roots, context.allocator)
+		}
 		testing.expect(t, ro.allow_arbitrary_extensions)
 	}
 
@@ -3092,5 +3098,150 @@ declare module 'mylib/vanilla' {
 		testing.expect(t, ok_k, "expected interned augmented member key")
 		_, found_member := binder.symbol_table_pool_get(&p.pb.tables, sm_sym.members, k_atom)
 		testing.expect(t, found_member, "augmented StoreMutators member must be merged onto vanilla.ts symbol")
+	}
+}
+
+@(test)
+test_report_0002_default_type_roots_pnpm_dedup :: proc(t: ^testing.T) {
+	// Reproduces Report 0002: tsconfig omits `typeRoots`, specifies `"types": ["node"]`,
+	// project has `apps/desktop/node_modules/@types/node` (@types/node@22), while
+	// `.pnpm/electron@45.8.2/node_modules/electron/electron.d.ts` has `/// <reference types="node" />`
+	// next to `.pnpm/electron@45.8.2/node_modules/@types/node` (@types/node@24).
+	// Primary default `typeRoots` (`apps/desktop/node_modules/@types`) MUST win over containing_dir!
+	files := [?]Memory_File{
+		{
+			path    = "/repo/apps/desktop/node_modules/@types/node/index.d.ts",
+			content = `declare global { interface NodeVersionMarker { v22: true; } } export {};`,
+		},
+		{
+			path    = "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/@types/node/index.d.ts",
+			content = `declare global { interface NodeVersionMarker { v24: true; } } export {};`,
+		},
+		{
+			path    = "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/electron/package.json",
+			content = `{"name": "electron", "types": "electron.d.ts"}`,
+		},
+		{
+			path    = "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/electron/electron.d.ts",
+			content = "/// <reference types=\"node\" />\nexport declare const app: { name: string };\n",
+		},
+		{
+			path    = "/repo/apps/desktop/node_modules/electron/package.json",
+			content = `{"name": "electron", "types": "../../../../node_modules/.pnpm/electron@45.8.2/node_modules/electron/electron.d.ts"}`,
+		},
+		{
+			path    = "/repo/apps/desktop/src/main.ts",
+			content = `import { app } from "electron"; export const n: string = app.name;`,
+		},
+	}
+
+	cfg := default_load_config()
+	cfg.base_dir = "/repo/apps/desktop"
+	cfg.options.no_lib = true
+	types_list := [1]string{"node"}
+	cfg.options.types = types_list[:]
+	cfg.options.present += {.No_Lib, .Types}
+
+	p, ok := program_load_memory(files[:], []string{"/repo/apps/desktop/src/main.ts"}, cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "program with omitted typeRoots and pnpm electron must load cleanly")
+
+	_, has_v22 := program_file_by_path(p, "/repo/apps/desktop/node_modules/@types/node/index.d.ts")
+	_, has_v24 := program_file_by_path(p, "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/@types/node/index.d.ts")
+	testing.expect(t, has_v22, "project apps/desktop/node_modules/@types/node must be loaded")
+	testing.expect(t, !has_v24, "transitive .pnpm electron peer @types/node@24 must NOT be loaded when default typeRoots resolves node")
+}
+
+@(test)
+test_report_0006_exports_d_css_ts_and_ambient_css_no_ts6263 :: proc(t: ^testing.T) {
+	// 1. Positive: explicit `package.json#exports` `"types": "./index.d.css.ts"` passes
+	//    WITHOUT `--allowArbitraryExtensions` (even with no ambient `*.css`).
+	exports_files := [?]Memory_File{
+		{
+			path    = "/proj/node_modules/@fontsource/inter/package.json",
+			content = `{"name":"@fontsource/inter","exports":{"./400.css":{"types":"./index.d.css.ts","default":"./400.css"}}}`,
+		},
+		{
+			path    = "/proj/node_modules/@fontsource/inter/index.d.css.ts",
+			content = `export {};`,
+		},
+		{
+			path    = "/proj/node_modules/@fontsource/inter/400.css",
+			content = `body {}`,
+		},
+		{
+			path    = "/proj/src/main.ts",
+			content = `import "@fontsource/inter/400.css"; export const ok = 1;`,
+		},
+	}
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/proj"
+		cfg.options.no_lib = true
+		cfg.options.module_resolution = .Bundler
+		cfg.options.present += {.No_Lib, .Module_Resolution}
+
+		p, ok := program_load_memory(exports_files[:], []string{"/proj/src/main.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "explicit exports types './index.d.css.ts' must pass without --allowArbitraryExtensions")
+		testing.expect_value(t, len(p.diags.items), 0)
+	}
+
+	// 2. Positive: direct synthesized `./styles.css` -> `./styles.d.css.ts` passes WITHOUT
+	//    `--allowArbitraryExtensions` when an ambient `declare module '*.css' {}` matches (e.g. `vite/client`).
+	ambient_css_files := [?]Memory_File{
+		{
+			path    = "/proj/src/env.d.ts",
+			content = `declare module '*.css' {}`,
+		},
+		{
+			path    = "/proj/src/styles.d.css.ts",
+			content = `export {};`,
+		},
+		{
+			path    = "/proj/src/main.ts",
+			content = `import "./styles.css"; export const ok = 1;`,
+		},
+	}
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/proj"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(ambient_css_files[:], []string{"/proj/src/main.ts", "/proj/src/env.d.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "ambient declare module '*.css' must suppress TS6263 for ./styles.css")
+		testing.expect_value(t, len(p.diags.items), 0)
+	}
+
+	// 3. Negative: direct synthesized `./styles.css` -> `./styles.d.css.ts` WITHOUT ambient `*.css`
+	//    and WITHOUT `--allowArbitraryExtensions` STILL emits `program.allow_arbitrary_extensions_required`!
+	no_ambient_files := [?]Memory_File{
+		{
+			path    = "/proj/src/styles.d.css.ts",
+			content = `export {};`,
+		},
+		{
+			path    = "/proj/src/main.ts",
+			content = `import "./styles.css"; export const ok = 1;`,
+		},
+	}
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/proj"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(no_ambient_files[:], []string{"/proj/src/main.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "direct ./styles.css -> ./styles.d.css.ts without ambient module must require --allowArbitraryExtensions")
+		found := false
+		for d in p.diags.items {
+			if d.tag == "program.allow_arbitrary_extensions_required" {
+				found = true
+			}
+		}
+		testing.expect(t, found, "expected program.allow_arbitrary_extensions_required diagnostic")
 	}
 }

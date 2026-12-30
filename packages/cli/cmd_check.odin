@@ -226,7 +226,9 @@ _run_check_with_config :: proc(
 		base_dir                     = cfg.project_root,
 		lib_dir                      = lib_dir,
 		use_builtin_prelude          = false,
-		use_embedded_libs            = len(cfg.check.lib_dir) == 0,
+		// Disk `lib_dir` remains primary when configured; keeping `use_embedded_libs = true`
+		// enables per-file embedded fallback for newer ES libs missing from older TS 5.x lib_dirs.
+		use_embedded_libs            = true,
 		emit_unresolved_module_diags = true,
 		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
 		extra_ambient_sources        = ambient_buf[:ambient_len],
@@ -393,25 +395,74 @@ _run_check_with_config :: proc(
 				reserve_size = 256 * mem.Kilobyte,
 			}) == nil {
 				ts_arena_inited = true
-				// Resolve solution-style referenced projects if present so scoped checks inherit
-				// concrete Compiler_Options AND all project ambient `.d.ts` files.
+				// Resolve solution-style referenced projects if present so scoped checks match
+				// each positional file to its owning referenced project's Compiler_Options and
+				// ambient `.d.ts` files instead of unconditionally picking `proj_cfgs[0]`.
 				effective_ts_path := abs_ts_path
-				if proj_cfgs, _ := tsconfig.collect_project_tsconfigs(&ts_arena, abs_ts_path, nil, {}, allocator); len(proj_cfgs) > 0 {
+				ambient_ts_path := abs_ts_path
+				if proj_cfgs, _ := tsconfig.collect_project_tsconfigs(&ts_arena, abs_ts_path, nil, {}, allocator); len(proj_cfgs) > 1 {
+					if tsconfig.tsconfig_discovery_cache_init(&disc_cache, cfg.project_root, allocator, extra_exts_buf[:extra_exts_len]) {
+						if sol_groups, sg_ok := _partition_files_by_solution_projects(
+							&disc_cache,
+							proj_cfgs,
+							root_files[:],
+							extra_exts_buf[:extra_exts_len],
+							allocator,
+						); sg_ok && len(sol_groups) > 0 {
+							defer tsconfig.tsconfig_file_groups_destroy(sol_groups, allocator)
+							if len(sol_groups) > 1 {
+								return _run_multi_group_check(
+									sol_groups,
+									&disc_cache,
+									true,
+									cfg,
+									load_cfg,
+									norm_root,
+									effective_threads,
+									json_mode,
+									collector,
+									stats_out,
+									io_ctx,
+									allocator,
+								)
+							}
+							if ts_cfg := tsconfig.tsconfig_discovery_cache_get(&disc_cache, sol_groups[0].tsconfig_path); ts_cfg != nil {
+								load_cfg.options = ts_cfg.options
+								if len(ts_cfg.config_dir) > 0 {
+									load_cfg.base_dir = ts_cfg.config_dir
+								}
+								load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+									&disc_cache.ts_arena,
+									sol_groups[0].tsconfig_path,
+									{},
+									allocator,
+								)
+								loaded_tsconfig_opts = true
+							}
+						}
+					}
+					if !loaded_tsconfig_opts {
+						effective_ts_path = proj_cfgs[0]
+					}
+				} else if len(proj_cfgs) == 1 {
 					effective_ts_path = proj_cfgs[0]
+					ambient_ts_path = proj_cfgs[0]
 				}
-				ts_res := tsconfig.load_tsconfig(&ts_arena, effective_ts_path)
-				load_cfg.options = ts_res.config.options
-				if len(ts_res.config.config_dir) > 0 {
-					load_cfg.base_dir = ts_res.config.config_dir
-				}
-				loaded_tsconfig_opts = true
+				if !loaded_tsconfig_opts {
+					ts_res := tsconfig.load_tsconfig(&ts_arena, effective_ts_path)
+					load_cfg.options = ts_res.config.options
+					if len(ts_res.config.config_dir) > 0 {
+						load_cfg.base_dir = ts_res.config.config_dir
+					}
+					loaded_tsconfig_opts = true
 
-				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
-					&ts_arena,
-					abs_ts_path,
-					{},
-					allocator,
-				)
+					load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+						&ts_arena,
+						ambient_ts_path,
+						{},
+						allocator,
+					)
+				}
 			}
 		} else {
 			// Auto-discover owning ancestor `tsconfig.json` per target file within `project_root`
@@ -1053,6 +1104,116 @@ _has_astro_prelude :: proc "contextless" (ambients: []program.Memory_File) -> bo
 		}
 	}
 	return false
+}
+
+@(private = "file", require_results)
+_rel_to_dir :: proc "contextless" (base_dir, path: string) -> (rel: string, under: bool) {
+	if len(base_dir) == 0 || len(path) == 0 {
+		return "", false
+	}
+	if base_dir == "/" {
+		if path[0] == '/' && len(path) > 1 {
+			return path[1:], true
+		}
+		return "", false
+	}
+	if len(path) > len(base_dir) + 1 && path[:len(base_dir)] == base_dir && path[len(base_dir)] == '/' {
+		return path[len(base_dir) + 1:], true
+	}
+	return "", false
+}
+
+// Partition scoped positional `files` across referenced projects of a solution-style
+// `tsconfig.json` by matching each file against each referenced project's `files`/`include`/`exclude`.
+// Any file matching none of the referenced projects falls back to `proj_cfgs[0]`.
+@(private = "file", require_results)
+_partition_files_by_solution_projects :: proc(
+	disc_cache: ^tsconfig.Tsconfig_Discovery_Cache,
+	proj_cfgs: []string,
+	files: []string,
+	extra_exts: []string,
+	allocator: mem.Allocator,
+) -> (
+	groups: []tsconfig.Tsconfig_File_Group,
+	ok: bool,
+) {
+	if disc_cache == nil || len(proj_cfgs) == 0 || len(files) == 0 {
+		return nil, false
+	}
+
+	out, o_err := make([dynamic]tsconfig.Tsconfig_File_Group, 0, min(len(proj_cfgs), len(files)), allocator)
+	if o_err != .None {
+		return nil, false
+	}
+	ts_to_idx, m_err := make(map[string]int, len(proj_cfgs), allocator)
+	if m_err != .None {
+		delete(out)
+		return nil, false
+	}
+	defer delete(ts_to_idx)
+
+	for f in files {
+		norm_f, nf_owned := _normalize_dir_slashes(f, allocator)
+		defer if nf_owned {
+			delete(norm_f, allocator)
+		}
+
+		matched_ts := ""
+		for proj_ts in proj_cfgs {
+			ts_cfg := tsconfig.tsconfig_discovery_cache_get(disc_cache, proj_ts)
+			if ts_cfg == nil {
+				continue
+			}
+			norm_dir, nd_owned := _normalize_dir_slashes(ts_cfg.config_dir, allocator)
+			defer if nd_owned {
+				delete(norm_dir, allocator)
+			}
+			rel_to_cfg, under_cfg := _rel_to_dir(norm_dir, norm_f)
+			if !under_cfg && !ts_cfg.has_files && !ts_cfg.has_include {
+				continue
+			}
+			match_target := rel_to_cfg if under_cfg else norm_f
+			if tsconfig.tsconfig_matches_file_with_extensions(ts_cfg, match_target, extra_exts) {
+				matched_ts = proj_ts
+				break
+			}
+		}
+		if len(matched_ts) == 0 {
+			matched_ts = proj_cfgs[0]
+		}
+
+		gidx, found := ts_to_idx[matched_ts]
+		if !found {
+			g_files, gf_err := make([dynamic]string, 0, 4, allocator)
+			if gf_err != .None {
+				tsconfig.tsconfig_file_groups_destroy(out[:], allocator)
+				return nil, false
+			}
+			cloned_ts, c_err := strings.clone(matched_ts, allocator)
+			if c_err != .None {
+				delete(g_files)
+				tsconfig.tsconfig_file_groups_destroy(out[:], allocator)
+				return nil, false
+			}
+			gidx = len(out)
+			if _, a_err := append(&out, tsconfig.Tsconfig_File_Group{
+				tsconfig_path = cloned_ts,
+				files         = g_files,
+			}); a_err != .None {
+				delete(cloned_ts, allocator)
+				delete(g_files)
+				tsconfig.tsconfig_file_groups_destroy(out[:], allocator)
+				return nil, false
+			}
+			ts_to_idx[cloned_ts] = gidx
+		}
+		if _, f_err := append(&out[gidx].files, f); f_err != .None {
+			tsconfig.tsconfig_file_groups_destroy(out[:], allocator)
+			return nil, false
+		}
+	}
+
+	return out[:], true
 }
 
 @(private = "file", require_results)

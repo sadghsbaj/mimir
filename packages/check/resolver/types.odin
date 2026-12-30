@@ -43,6 +43,7 @@ Resolve_Options :: struct {
 	allow_importing_ts_extensions: bool,
 	allow_arbitrary_extensions:    bool,
 	preserve_symlinks:             bool,
+	disable_default_type_roots:    bool,
 }
 
 // Classification of a resolved module target.
@@ -57,12 +58,13 @@ Resolved_Module_Kind :: enum u8 {
 
 // Outcome of resolving a module specifier or type reference directive.
 Resolved_Module :: struct {
-	resolved_path:               string,
-	package_name:                string,
-	matched_ambient:             string,
-	kind:                        Resolved_Module_Kind,
-	is_external_library:         bool,
-	resolved_using_ts_extension: bool,
+	resolved_path:                       string,
+	package_name:                        string,
+	matched_ambient:                     string,
+	kind:                                Resolved_Module_Kind,
+	is_external_library:                 bool,
+	resolved_using_ts_extension:         bool,
+	is_arbitrary_extension_substitution: bool,
 }
 
 // Return true iff m resolved to a file or ambient module declaration.

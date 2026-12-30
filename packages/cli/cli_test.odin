@@ -9795,3 +9795,167 @@ threads = 1
 		testing.expectf(t, strings.contains(c.stdout, `"passed":2`), "expected passed=2, got: %s", c.stdout)
 	}
 }
+
+@(test)
+test_cli_check_solution_tsconfig_positional_matching :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, merr := os.make_directory_temp("", "mimir-cli-sol-pos-*", alloc)
+	testing.expect_value(t, merr, nil)
+	if merr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "**/node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+
+	// Solution-style tsconfig.json referencing node (index 0) and renderer (index 1).
+	_write_file(t, tmp_dir, {"tsconfig.json"}, `{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.node.json" },
+    { "path": "./tsconfig.renderer.json" }
+  ]
+}
+`, alloc)
+
+	_write_file(t, tmp_dir, {"tsconfig.node.json"}, `{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["src/main/**/*"]
+}
+`, alloc)
+
+	_write_file(t, tmp_dir, {"tsconfig.renderer.json"}, `{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "jsx": "preserve",
+    "strict": true,
+    "noEmit": true,
+    "paths": {
+      "@renderer/*": ["./src/renderer/*"]
+    }
+  },
+  "include": ["src/renderer/**/*"]
+}
+`, alloc)
+
+	_write_file(t, tmp_dir, {"src", "main", "env.d.ts"}, "declare const NODE_ONLY_GLOBAL: string;\n", alloc)
+	_write_file(t, tmp_dir, {"src", "main", "index.ts"}, "export const mainId: string = NODE_ONLY_GLOBAL;\n", alloc)
+	_write_file(t, tmp_dir, {"src", "renderer", "env.d.ts"}, "declare const RENDERER_ONLY_GLOBAL: number;\ndeclare namespace JSX { interface IntrinsicElements { div: { children?: unknown }; } }\n", alloc)
+	_write_file(t, tmp_dir, {"src", "renderer", "util.ts"}, "export const label = 'ok';\n", alloc)
+	_write_file(t, tmp_dir, {"src", "renderer", "Menu.tsx"}, `import { label } from "@renderer/util";
+export const n: number = RENDERER_ONLY_GLOBAL;
+export const el = <div>{label}</div>;
+`, alloc)
+
+	// 1. Scoped positional check on a renderer file MUST match `tsconfig.renderer.json`
+	//    (inheriting `@renderer/*` path alias, DOM lib, JSX, and renderer's `env.d.ts`).
+	{
+		c := _run_capture({"check", "src/renderer/Menu.tsx"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "renderer positional check must match tsconfig.renderer.json: out=%s err=%s", c.stdout, c.stderr)
+	}
+
+	// 2. Scoped positional check spanning BOTH referenced projects runs both with their own configs!
+	{
+		c := _run_capture({"check", "src/main/index.ts", "src/renderer/Menu.tsx"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "multi-project positional check must pass both projects: out=%s err=%s", c.stdout, c.stderr)
+	}
+}
+
+@(test)
+test_cli_report_push_warns_on_missing_config :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, merr := os.make_directory_temp("", "mimir-cli-rep-warn-*", alloc)
+	testing.expect_value(t, merr, nil)
+	if merr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Save & restore report env vars to isolate from real user ~/.config/mimir/report.toml.
+	orig_cfg, had_cfg := os.lookup_env("MIMIR_REPORT_CONFIG", alloc)
+	defer {
+		if had_cfg {
+			_ = os.set_env("MIMIR_REPORT_CONFIG", orig_cfg)
+			delete(orig_cfg, alloc)
+		} else {
+			_ = os.unset_env("MIMIR_REPORT_CONFIG")
+		}
+	}
+	orig_xdg, had_xdg := os.lookup_env("XDG_DATA_HOME", alloc)
+	defer {
+		if had_xdg {
+			_ = os.set_env("XDG_DATA_HOME", orig_xdg)
+			delete(orig_xdg, alloc)
+		} else {
+			_ = os.unset_env("XDG_DATA_HOME")
+		}
+	}
+
+	missing_cfg, _ := os.join_path({tmp_dir, "missing", "report.toml"}, alloc)
+	defer delete(missing_cfg, alloc)
+	data_home, _ := os.join_path({tmp_dir, "xdg-data"}, alloc)
+	defer delete(data_home, alloc)
+
+	testing.expect_value(t, os.set_env("MIMIR_REPORT_CONFIG", missing_cfg), nil)
+	testing.expect_value(t, os.set_env("XDG_DATA_HOME", data_home), nil)
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, "[workspace]\ninclude = [\"src/**\"]\n", alloc)
+
+	// Create two local drafts.
+	{
+		c1 := _run_capture({"report", "new", "--title", "Missing config push text test"}, tmp_dir, alloc)
+		defer _capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Ok)
+
+		c2 := _run_capture({"report", "new", "--title", "Missing config push json test"}, tmp_dir, alloc)
+		defer _capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Ok)
+	}
+
+	// 1. Text `report push 0001` succeeds non-fatally and emits clear stderr warning.
+	{
+		cp := _run_capture({"report", "push", "0001"}, tmp_dir, alloc)
+		defer _capture_destroy(&cp)
+		testing.expectf(t, cp.code == .Ok, "push must succeed non-fatally: out=%s err=%s", cp.stdout, cp.stderr)
+		testing.expectf(t, strings.contains(cp.stderr, "warning: report config not found at "), "missing stderr warning: %s", cp.stderr)
+		testing.expectf(t, strings.contains(cp.stderr, "falling back to local backend ("), "missing local backend note: %s", cp.stderr)
+		testing.expectf(t, strings.contains(cp.stderr, "Run 'mimir report config' or run outside sandbox to sync with GitHub."), "missing remediation hint: %s", cp.stderr)
+	}
+
+	// 2. JSON `report push 0002 --json` emits warning on stderr AND includes config_exists/warning in summary JSON.
+	{
+		cp := _run_capture({"report", "push", "0002", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&cp)
+		testing.expectf(t, cp.code == .Ok, "json push must succeed non-fatally: out=%s err=%s", cp.stdout, cp.stderr)
+		testing.expect(t, strings.contains(cp.stderr, "warning: report config not found at "))
+		testing.expectf(t, strings.contains(cp.stdout, `"config_exists":false`), "expected config_exists:false in json summary: %s", cp.stdout)
+		testing.expectf(t, strings.contains(cp.stdout, `"warning":"warning: report config not found at `), "expected warning in json summary: %s", cp.stdout)
+	}
+}

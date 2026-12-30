@@ -1524,3 +1524,104 @@ test_is_arbitrary_extension_dts :: proc(t: ^testing.T) {
 	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d..ts"))
 	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d.html.js"))
 }
+
+@(test)
+test_default_type_roots_primary_before_containing_dir :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	fs: Mem_FS
+	mem_fs_init(&fs)
+	defer mem_fs_destroy(&fs)
+
+	// Project's own `@types/node@22` vs pnpm peer's `@types/node@24` next to electron.d.ts.
+	mem_fs_add_file(&fs, "/repo/apps/desktop/node_modules/@types/node/index.d.ts")
+	mem_fs_add_file(&fs, "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/electron/electron.d.ts")
+	mem_fs_add_file(&fs, "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/@types/node/index.d.ts")
+
+	// 1. Omitted `type_roots`: Primary default `<base_dir>/node_modules/@types` wins over containing_dir!
+	r_def: Resolver
+	resolver_init(&r_def, &a, mem_fs_hooks(&fs), Resolve_Options{
+		mode     = .Bundler,
+		base_dir = "/repo/apps/desktop",
+	})
+	defer resolver_destroy(&r_def)
+
+	tr_primary := resolve_type_reference_directive(
+		&r_def,
+		"node",
+		"/repo/node_modules/.pnpm/electron@45.8.2/node_modules/electron/electron.d.ts",
+	)
+	testing.expect_value(t, tr_primary.kind, Resolved_Module_Kind.Source_DTS)
+	testing.expect_value(t, tr_primary.resolved_path, "/repo/apps/desktop/node_modules/@types/node/index.d.ts")
+
+	// 2. Explicit `"typeRoots": []` (`disable_default_type_roots = true`): skips Primary lookup
+	//    and falls back to Secondary lookup from containing_dir.
+	r_empty: Resolver
+	resolver_init(&r_empty, &a, mem_fs_hooks(&fs), Resolve_Options{
+		mode                       = .Bundler,
+		base_dir                   = "/repo/apps/desktop",
+		disable_default_type_roots = true,
+	})
+	defer resolver_destroy(&r_empty)
+
+	tr_secondary := resolve_type_reference_directive(
+		&r_empty,
+		"node",
+		"/repo/node_modules/.pnpm/electron@45.8.2/node_modules/electron/electron.d.ts",
+	)
+	testing.expect_value(t, tr_secondary.kind, Resolved_Module_Kind.Source_DTS)
+	testing.expect_value(t, tr_secondary.resolved_path, "/repo/node_modules/.pnpm/electron@45.8.2/node_modules/@types/node/index.d.ts")
+}
+
+@(test)
+test_arbitrary_extension_substitution_flag :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	fs: Mem_FS
+	mem_fs_init(&fs)
+	defer mem_fs_destroy(&fs)
+
+	// Explicit `exports` `"types": "./index.d.css.ts"` (like `@fontsource/inter/400.css`).
+	mem_fs_add_file(&fs, "/proj/node_modules/@fontsource/inter/package.json", `{
+		"name": "@fontsource/inter",
+		"exports": {
+			"./400.css": {
+				"types": "./index.d.css.ts",
+				"default": "./400.css"
+			}
+		}
+	}`)
+	mem_fs_add_file(&fs, "/proj/node_modules/@fontsource/inter/index.d.css.ts")
+	mem_fs_add_file(&fs, "/proj/node_modules/@fontsource/inter/400.css")
+
+	// Direct synthesized arbitrary-extension substitutions.
+	mem_fs_add_file(&fs, "/proj/src/styles.d.css.ts")
+	mem_fs_add_file(&fs, "/proj/src/data.d.json.ts")
+	mem_fs_add_file(&fs, "/proj/src/main.ts")
+
+	r: Resolver
+	resolver_init(&r, &a, mem_fs_hooks(&fs), Resolve_Options{
+		mode     = .Bundler,
+		base_dir = "/proj",
+	})
+	defer resolver_destroy(&r)
+
+	r_exp := resolve_module(&r, "/proj/src/main.ts", "@fontsource/inter/400.css", .ESM_Import)
+	testing.expect_value(t, r_exp.kind, Resolved_Module_Kind.Source_DTS)
+	testing.expect_value(t, r_exp.resolved_path, "/proj/node_modules/@fontsource/inter/index.d.css.ts")
+	testing.expect(t, !r_exp.is_arbitrary_extension_substitution, "explicit exports types target must not set is_arbitrary_extension_substitution")
+
+	r_css := resolve_module(&r, "/proj/src/main.ts", "./styles.css", .ESM_Import)
+	testing.expect_value(t, r_css.kind, Resolved_Module_Kind.Source_DTS)
+	testing.expect_value(t, r_css.resolved_path, "/proj/src/styles.d.css.ts")
+	testing.expect(t, r_css.is_arbitrary_extension_substitution, "synthesized ./styles.css -> ./styles.d.css.ts must set is_arbitrary_extension_substitution")
+
+	r_json := resolve_module(&r, "/proj/src/main.ts", "./data.json", .ESM_Import)
+	testing.expect_value(t, r_json.kind, Resolved_Module_Kind.Source_DTS)
+	testing.expect_value(t, r_json.resolved_path, "/proj/src/data.d.json.ts")
+	testing.expect(t, r_json.is_arbitrary_extension_substitution, "synthesized ./data.json -> ./data.d.json.ts must set is_arbitrary_extension_substitution")
+}

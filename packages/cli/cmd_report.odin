@@ -628,9 +628,11 @@ _cmd_report_new :: proc(
 	deduplicated := false
 	push_url := ""
 	defer _report_delete_str(push_url, allocator)
+	fallback_warn := ""
+	defer _report_delete_str(fallback_warn, allocator)
 
 	if do_push {
-		pres, perr := _push_single_doc(&doc, project_root, reports_dir, allow_secrets, allocator)
+		pres, perr := _push_single_doc(&doc, project_root, reports_dir, allow_secrets, &fallback_warn, allocator)
 		if !report.report_err_ok(perr) {
 			defer report.report_error_destroy(&perr)
 			// Preserve local draft and surface its path in hint.
@@ -644,6 +646,10 @@ _cmd_report_new :: proc(
 			return _report_fail_msg(io_ctx, json_mode, perr.kind, perr.message, hint_with_draft)
 		}
 		defer report.push_result_destroy(&pres)
+		if len(fallback_warn) > 0 {
+			_ = _write_str(io_ctx.stderr, fallback_warn)
+			_ = _write_str(io_ctx.stderr, "\n")
+		}
 		pushed = true
 		deduplicated = pres.deduplicated
 		push_url = _report_clone_str(pres.url, allocator)
@@ -658,6 +664,10 @@ _cmd_report_new :: proc(
 		_ = _write_json_string(io_ctx.stdout, push_url)
 		_ = _write_str(io_ctx.stdout, `,"file_path":`)
 		_ = _write_json_string(io_ctx.stdout, doc.file_path)
+		if len(fallback_warn) > 0 {
+			_ = _write_str(io_ctx.stdout, `,"config_exists":false,"warning":`)
+			_ = _write_json_string(io_ctx.stdout, fallback_warn)
+		}
 		_ = _write_str(io_ctx.stdout, `,"report":`)
 		if _write_report_meta_json(io_ctx.stdout, &doc.meta) != .None {
 			return .IO_Error
@@ -1001,6 +1011,13 @@ _cmd_report_push :: proc(
 		return _report_fail_err(io_ctx, json_mode, &verr)
 	}
 
+	fallback_warn := _report_missing_config_warning(&ucfg, allocator)
+	defer _report_delete_str(fallback_warn, allocator)
+	if len(fallback_warn) > 0 {
+		_ = _write_str(io_ctx.stderr, fallback_warn)
+		_ = _write_str(io_ctx.stderr, "\n")
+	}
+
 	pushed_count := 0
 	skipped_count := 0
 
@@ -1122,6 +1139,10 @@ _cmd_report_push :: proc(
 		_ = _write_str(io_ctx.stdout, strconv.write_int(s_buf[:], i64(skipped_count), 10))
 		_ = _write_str(io_ctx.stdout, `,"dry_run":`)
 		_ = _write_str(io_ctx.stdout, "true" if dry_run else "false")
+		if len(fallback_warn) > 0 {
+			_ = _write_str(io_ctx.stdout, `,"config_exists":false,"warning":`)
+			_ = _write_json_string(io_ctx.stdout, fallback_warn)
+		}
 		if _write_str(io_ctx.stdout, "}\n") != .None {
 			return .IO_Error
 		}
@@ -2415,11 +2436,29 @@ _cmd_report_delete :: proc(
 // =============================================================================
 
 @(private = "file", require_results)
+_report_missing_config_warning :: proc(
+	ucfg: ^report.User_Config,
+	allocator: mem.Allocator,
+) -> string {
+	if ucfg == nil || ucfg.exists {
+		return ""
+	}
+	local_dir := ucfg.resolved_local_dir if len(ucfg.resolved_local_dir) > 0 else ucfg.local_dir
+	return fmt.aprintf(
+		"warning: report config not found at %s; falling back to local backend (%s). Run 'mimir report config' or run outside sandbox to sync with GitHub.",
+		ucfg.config_path,
+		local_dir,
+		allocator = allocator,
+	)
+}
+
+@(private = "file", require_results)
 _push_single_doc :: proc(
 	doc: ^report.Report_Doc,
 	project_root: string,
 	reports_dir: string,
 	allow_secrets: bool,
+	fallback_warn_out: ^string,
 	allocator: mem.Allocator,
 ) -> (
 	report.Push_Result,
@@ -2451,6 +2490,10 @@ _push_single_doc :: proc(
 	pres, perr := report.backend_push(&ucfg, doc, allocator)
 	if !report.report_err_ok(perr) {
 		return {}, perr
+	}
+
+	if fallback_warn_out != nil && !ucfg.exists {
+		fallback_warn_out^ = _report_missing_config_warning(&ucfg, allocator)
 	}
 
 	now_str := report.format_utc_rfc3339(time.now(), allocator)

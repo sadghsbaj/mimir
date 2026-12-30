@@ -184,9 +184,13 @@ resolve_type_reference_directive :: proc(
 	is_esm := r.opts.mode == .Bundler || _file_is_esm_module(r, containing_file, containing_dir)
 	res := Resolved_Module{}
 
-	// 1. Primary lookup: configured `type_roots`.
+	// 1. Primary lookup: configured `type_roots`, or default ancestor `<dir>/node_modules/@types`
+	//    walking up from `r.opts.base_dir` when `typeRoots` was omitted (matching TypeScript's
+	//    `GetEffectiveTypeRoots` + `resolveTypeReferenceDirective`).
 	if len(r.opts.type_roots) > 0 {
 		res = _resolve_from_type_roots(r, name, decl_mask, is_esm)
+	} else if !r.opts.disable_default_type_roots && len(r.opts.base_dir) > 0 {
+		res = _resolve_from_default_type_roots(r, name, decl_mask, is_esm)
 	}
 
 	// 2. Secondary lookup: relative path or ancestor `node_modules` (impl + `@types`).
@@ -1014,22 +1018,70 @@ _resolve_from_type_roots :: proc(
 	is_esm: bool,
 ) -> Resolved_Module {
 	for root in r.opts.type_roots {
-		root_buf: [1024]u8 = ---
-		norm_root := _normalize_path_buf(r.arena, root_buf[:], root)
-		if !_fs_dir_exists(r, norm_root) {
-			continue
+		if res := _resolve_from_single_type_root(r, root, name, ext_mask, is_esm, true); resolved_is_found(res) {
+			return res
 		}
+	}
+	return {}
+}
 
-		lookup := name
-		mangled_buf: [512]u8 = ---
-		if strings.has_suffix(norm_root, "/node_modules/@types") {
-			lookup = _mangle_scoped_buf(r.arena, mangled_buf[:], name)
+@(private = "file", require_results)
+_resolve_from_default_type_roots :: proc(
+	r: ^Resolver,
+	name: string,
+	ext_mask: _Ext_Mask,
+	is_esm: bool,
+) -> Resolved_Module {
+	base_buf: [1024]u8 = ---
+	dir := _normalize_path_buf(r.arena, base_buf[:], r.opts.base_dir)
+	for _ in 0 ..< 64 {
+		if len(dir) == 0 {
+			break
 		}
+		tr_buf: [1024]u8 = ---
+		tr_dir := _join_path_buf(r.arena, tr_buf[:], dir, "node_modules/@types")
+		if res := _resolve_from_single_type_root(r, tr_dir, name, ext_mask, is_esm, false); resolved_is_found(res) {
+			return res
+		}
+		if dir == "." || dir == "/" {
+			break
+		}
+		parent := dirname(dir)
+		if parent == dir || len(parent) == 0 {
+			break
+		}
+		dir = parent
+	}
+	return {}
+}
 
-		cand_buf: [1024]u8 = ---
-		candidate := _join_path_buf(r.arena, cand_buf[:], norm_root, lookup)
+@(private = "file", require_results)
+_resolve_from_single_type_root :: proc(
+	r: ^Resolver,
+	root: string,
+	name: string,
+	ext_mask: _Ext_Mask,
+	is_esm: bool,
+	allow_direct_file: bool,
+) -> Resolved_Module {
+	root_buf: [1024]u8 = ---
+	norm_root := _normalize_path_buf(r.arena, root_buf[:], root)
+	if !_fs_dir_exists(r, norm_root) {
+		return {}
+	}
 
-		// Try direct declaration file (e.g. `<typeRoot>/foo.d.ts`).
+	is_at_types_root := strings.has_suffix(norm_root, "/node_modules/@types") || norm_root == "node_modules/@types"
+	lookup := name
+	mangled_buf: [512]u8 = ---
+	if is_at_types_root {
+		lookup = _mangle_scoped_buf(r.arena, mangled_buf[:], name)
+	}
+
+	cand_buf: [1024]u8 = ---
+	candidate := _join_path_buf(r.arena, cand_buf[:], norm_root, lookup)
+
+	// Custom `typeRoots` may point to direct declaration files (e.g. `<typeRoot>/foo.d.ts`).
+	if allow_direct_file && !is_at_types_root {
 		if path, kind, found := _load_module_from_file(r, candidate, ext_mask, false, false, nil); found {
 			return Resolved_Module{
 				resolved_path       = path,
@@ -1037,17 +1089,17 @@ _resolve_from_type_roots :: proc(
 				is_external_library = _is_in_node_modules(path),
 			}
 		}
+	}
 
-		// Try directory (`package.json` `exports`/`types`/`typings` or `index.d.ts`).
-		pkg := get_package_json(r, candidate)
-		if pkg != nil && pkg.has_exports && r.opts.mode != .Node10 {
-			if res, status := _resolve_package_exports(r, pkg, ".", ext_mask, is_esm, 0); status == .Resolved {
-				return res
-			}
-		}
-		if res := _load_from_directory_worker(r, candidate, pkg, ext_mask, false); resolved_is_found(res) {
+	// Try directory (`package.json` `exports`/`types`/`typings` or `index.d.ts`).
+	pkg := get_package_json(r, candidate)
+	if pkg != nil && pkg.has_exports && r.opts.mode != .Node10 {
+		if res, status := _resolve_package_exports(r, pkg, ".", ext_mask, is_esm, 0); status == .Resolved {
 			return res
 		}
+	}
+	if res := _load_from_directory_worker(r, candidate, pkg, ext_mask, false); resolved_is_found(res) {
+		return res
 	}
 	return {}
 }
@@ -1074,12 +1126,14 @@ _load_relative_module :: proc(
 		parent := dirname(candidate)
 		if len(parent) == 0 || _fs_dir_exists(r, parent) {
 			resolved_using_ts := false
-			if path, kind, found := _load_module_from_file(r, candidate, ext_mask, strict_esm, from_config, &resolved_using_ts); found {
+			is_arbitrary_ext := false
+			if path, kind, found := _load_module_from_file(r, candidate, ext_mask, strict_esm, from_config, &resolved_using_ts, &is_arbitrary_ext); found {
 				return Resolved_Module{
-					resolved_path               = path,
-					kind                        = kind,
-					is_external_library         = _is_in_node_modules(path),
-					resolved_using_ts_extension = resolved_using_ts,
+					resolved_path                       = path,
+					kind                                = kind,
+					is_external_library                 = _is_in_node_modules(path),
+					resolved_using_ts_extension         = resolved_using_ts,
+					is_arbitrary_extension_substitution = is_arbitrary_ext,
 				}
 			}
 		}
@@ -1175,6 +1229,7 @@ _load_file_from_package_json_field :: proc(
 	ext_mask: _Ext_Mask,
 	pattern_ends_with_star: bool,
 	resolved_using_ts_out: ^bool,
+	is_arbitrary_ext_out: ^bool = nil,
 ) -> (
 	path: string,
 	kind: Resolved_Module_Kind,
@@ -1204,7 +1259,7 @@ _load_file_from_package_json_field :: proc(
 		}
 	}
 
-	return _load_file_no_implicit_extensions(r, candidate, ext_mask, !pattern_ends_with_star, resolved_using_ts_out)
+	return _load_file_no_implicit_extensions(r, candidate, ext_mask, !pattern_ends_with_star, resolved_using_ts_out, is_arbitrary_ext_out)
 }
 
 @(private = "file", require_results)
@@ -1215,19 +1270,20 @@ _load_module_from_file :: proc(
 	strict_esm: bool,
 	from_config: bool,
 	resolved_using_ts_out: ^bool,
+	is_arbitrary_ext_out: ^bool = nil,
 ) -> (
 	path: string,
 	kind: Resolved_Module_Kind,
 	found: bool,
 ) {
 	// 1. Extension substitution / explicit extension lookup (e.g. `./foo.js` -> `./foo.ts`).
-	if p, k, ok := _load_file_no_implicit_extensions(r, candidate, ext_mask, from_config, resolved_using_ts_out); ok {
+	if p, k, ok := _load_file_no_implicit_extensions(r, candidate, ext_mask, from_config, resolved_using_ts_out, is_arbitrary_ext_out); ok {
 		return p, k, true
 	}
 
 	// 2. Extensionless probing (e.g. `./foo` -> `./foo.ts`, or `./app.config` -> `./app.config.ts`).
 	if !strict_esm {
-		return _try_adding_extensions(r, candidate, "", ext_mask, from_config, resolved_using_ts_out)
+		return _try_adding_extensions(r, candidate, "", ext_mask, from_config, resolved_using_ts_out, is_arbitrary_ext_out)
 	}
 
 	return "", .Unresolved, false
@@ -1240,6 +1296,7 @@ _load_file_no_implicit_extensions :: proc(
 	ext_mask: _Ext_Mask,
 	from_config: bool,
 	resolved_using_ts_out: ^bool,
+	is_arbitrary_ext_out: ^bool = nil,
 ) -> (
 	path: string,
 	kind: Resolved_Module_Kind,
@@ -1257,7 +1314,7 @@ _load_file_no_implicit_extensions :: proc(
 		ext = base[dot_idx:]
 	}
 	stem := candidate[:len(candidate) - len(ext)]
-	return _try_adding_extensions(r, stem, ext, ext_mask, from_config, resolved_using_ts_out)
+	return _try_adding_extensions(r, stem, ext, ext_mask, from_config, resolved_using_ts_out, is_arbitrary_ext_out)
 }
 
 @(private = "file", require_results)
@@ -1268,6 +1325,7 @@ _try_adding_extensions :: proc(
 	ext_mask: _Ext_Mask,
 	from_config: bool,
 	resolved_using_ts_out: ^bool,
+	is_arbitrary_ext_out: ^bool = nil,
 ) -> (
 	path: string,
 	kind: Resolved_Module_Kind,
@@ -1319,6 +1377,7 @@ _try_adding_extensions :: proc(
 	case ".json":
 		if .Declaration in ext_mask {
 			if p, ok := _try_ext(r, stem, ".d.json.ts"); ok {
+				_set_ts_ext_flag(is_arbitrary_ext_out, true)
 				return p, .Source_DTS, true
 			}
 		}
@@ -1449,6 +1508,7 @@ _try_adding_extensions :: proc(
 			arb_buf: [64]u8 = ---
 			arb_ext := _concat3_buf(r.arena, arb_buf[:], ".d", orig_ext, ".ts")
 			if p, ok := _try_ext(r, stem, arb_ext); ok {
+				_set_ts_ext_flag(is_arbitrary_ext_out, true)
 				return p, .Source_DTS, true
 			}
 		}

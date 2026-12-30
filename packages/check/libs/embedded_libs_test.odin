@@ -402,3 +402,77 @@ test_per_file_embedded_fallback_for_missing_disk_libs :: proc(t: ^testing.T) {
 		testing.expect(t, _unit_declares_interface_member(f16_unit, "Float16Array", ""))
 	}
 }
+
+@(test)
+test_ts59_legacy_esnext_float16_disk_fallback :: proc(t: ^testing.T) {
+	// 1. Classic TS 5.9.x `lib/` layout: `lib.esnext.d.ts` references `esnext.float16`
+	//    (canonicalized to `lib.es2025.float16.d.ts`), while disk only has `lib.esnext.float16.d.ts`.
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-ts59-lib-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/lib.es5.d.ts", tmp_dir),
+		"interface Object {}\n",
+	), nil)
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/lib.esnext.d.ts", tmp_dir),
+		"/// <reference lib=\"es5\" />\n/// <reference lib=\"esnext.float16\" />\n",
+	), nil)
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/lib.esnext.float16.d.ts", tmp_dir),
+		"interface Ts59DiskFloat16Marker { fromLegacyFile: boolean; }\n",
+	), nil)
+
+	{
+		cache: Lib_Cache
+		testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+			lib_dir           = tmp_dir,
+			use_embedded_libs = false,
+		}, context.allocator), nil)
+		defer cache_destroy(&cache)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		roots := [1]string{"esnext"}
+		set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set, context.allocator)
+
+		testing.expect(t, !set.has_errors, "TS 5.9 lib.esnext.float16.d.ts disk fallback must load with zero errors")
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect(t, _embedded_index_of_unit(&set, "lib.es2025.float16.d.ts") >= 0)
+		testing.expect(t, _set_declares_interface_member(&set, "Ts59DiskFloat16Marker", "fromLegacyFile"), "must read legacy lib.esnext.float16.d.ts from disk")
+	}
+
+	// 2. TypeScript 5.x `src/lib/` source-tree layout: `esnext.float16.d.ts` (without `lib.` prefix).
+	src_dir, src_err := os.make_directory_temp("", "mimir-ts59-srclib-*", context.allocator)
+	testing.expect_value(t, src_err, nil)
+	defer delete(src_dir, context.allocator)
+	defer _ = os.remove_all(src_dir)
+
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/esnext.float16.d.ts", src_dir),
+		"interface Ts59SrcTreeFloat16 { srcTreeFlag: boolean; }\n",
+	), nil)
+
+	{
+		cache: Lib_Cache
+		testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+			lib_dir           = src_dir,
+			use_embedded_libs = false,
+		}, context.allocator), nil)
+		defer cache_destroy(&cache)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		unit, ok := cache_load_lib(&cache, "esnext.float16", &bag)
+		testing.expect(t, ok && unit != nil, "src/lib esnext.float16.d.ts fallback must succeed")
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect(t, _unit_declares_interface_member(unit, "Ts59SrcTreeFloat16", "srcTreeFlag"))
+	}
+}
