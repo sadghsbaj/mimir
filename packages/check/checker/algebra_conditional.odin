@@ -2506,7 +2506,7 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 
 	inst_ext := instantiate_type(c, data.extends_type, data.mapper)
 	if len(data.infer_params) == 0 && inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
-		base_check != ct.TYPE_ANY && inst_check != ct.TYPE_ANY {
+		inst_check != ct.TYPE_ANY {
 		true_is_never := data.true_type == ct.TYPE_NEVER
 		if !true_is_never && data.true_type == ct.TYPE_NONE {
 			if t_ast, _, ok := _get_conditional_branch_ast(c, data.decl, true); ok && t_ast != nil {
@@ -2516,7 +2516,7 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 		if true_is_never {
 			saved_diags_nv := c.diags
 			c.diags = nil
-			chk_sub := is_type_assignable_to(c, inst_check, inst_ext)
+			chk_sub := _relate_types(c, inst_check, inst_ext, .Strict_Subtype, false) != .False
 			c.diags = saved_diags_nv
 			if chk_sub {
 				return ct.TYPE_NEVER
@@ -2550,7 +2550,8 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 	if res == ct.TYPE_NEVER {
 		keep_never := len(data.infer_params) == 0 &&
 			inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
-			is_type_assignable_to(c, base_check, inst_ext)
+			base_check != ct.TYPE_ANY &&
+			_relate_types(c, base_check, inst_ext, .Strict_Subtype, false) != .False
 		c.diags = saved_diags
 		if keep_never {
 			return ct.TYPE_NEVER
@@ -3878,6 +3879,7 @@ _resolve_branch_base_constraint :: proc(
 			if !sub.is_no_infer && sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != id {
 				con_c := _resolve_branch_base_constraint(c, sub.constraint, act, depth + 1)
 				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN ||
+					(base_c == ct.TYPE_ANY && con_c != ct.TYPE_NONE && con_c != ct.TYPE_UNKNOWN && con_c != ct.TYPE_ANY) ||
 					(base_c == sub.base_type && ct.store_kind(&c.store, sub.base_type) == .Type_Parameter) {
 					return con_c
 				}

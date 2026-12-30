@@ -522,7 +522,7 @@ _check_object_expr :: proc(
 					_check_spread_overwrites_own_props(c, file_id, cur_own, spread_t)
 				}
 			}
-			if ct.store_kind(&c.store, spread_t) == .Mapped && !could_contain_type_variables(c, spread_t) {
+			if ct.store_kind(&c.store, spread_t) == .Mapped {
 				if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
 					spread_t = resolved
 				}
@@ -939,13 +939,12 @@ _merge_spread_props :: proc(
 		return
 	}
 	if sk == .Mapped {
-		// Concrete mapped types (e.g. `Record<string, string>` or `Record<'a' | 'b', number>`):
-		// materialize when concrete so index signatures & properties flow into the spread object!
-		if !could_contain_type_variables(c, spread_t) {
-			if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
-				_merge_spread_props(c, mark, fresh_diffs, resolved, generic_spreads)
-				return
-			}
+		// Concrete-key mapped types (e.g. `Record<string, string>`, `Omit<T, K>` with concrete keys):
+		// `resolve_mapped_type` defers instantiable constraints in O(1) while materializing concrete keys
+		// even when property value types contain type variables!
+		if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
+			_merge_spread_props(c, mark, fresh_diffs, resolved, generic_spreads)
+			return
 		}
 	}
 	if generic_spreads != nil && (sk == .Type_Parameter || sk == .Substitution || sk == .Indexed_Access || sk == .Conditional || sk == .Mapped) {
@@ -998,7 +997,7 @@ _try_collapse_nullable_union_spread :: proc(
 			return ct.TYPE_NONE, false, false
 		}
 		mk := ct.store_kind(&c.store, m)
-		if mk == .Mapped && !could_contain_type_variables(c, m) {
+		if mk == .Mapped {
 			if resolved := resolve_mapped_type(c, m); resolved != ct.TYPE_NONE && resolved != m {
 				rk := ct.store_kind(&c.store, resolved)
 				if rk == .Object || rk == .Intersection {
@@ -1064,7 +1063,7 @@ _merge_optional_spread_props :: proc(
 		_merge_intersection_spread_props(c, mark, fresh_diffs, spread_t, true, nil)
 		return
 	}
-	if sk == .Mapped && !could_contain_type_variables(c, spread_t) {
+	if sk == .Mapped {
 		if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
 			_merge_optional_spread_props(c, mark, fresh_diffs, resolved)
 		}
@@ -1154,11 +1153,9 @@ _collect_intersection_spread_members :: proc(
 		return
 	}
 	if sk == .Mapped {
-		if !could_contain_type_variables(c, spread_t) {
-			if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
-				_collect_intersection_spread_members(c, resolved, props, indexes, generic_spreads, depth + 1)
-				return
-			}
+		if resolved := resolve_mapped_type(c, spread_t); resolved != ct.TYPE_NONE && resolved != spread_t {
+			_collect_intersection_spread_members(c, resolved, props, indexes, generic_spreads, depth + 1)
+			return
 		}
 	}
 	if generic_spreads != nil && (sk == .Type_Parameter || sk == .Substitution || sk == .Indexed_Access || sk == .Conditional || sk == .Mapped) {
@@ -1344,9 +1341,21 @@ _spread_combine_types :: proc(
 	}
 	mb_mark := member_builder_push(c)
 	defer member_builder_pop(c, mb_mark)
-	_merge_spread_props(c, mb_mark, nil, left, nil)
-	_merge_spread_right_over_left(c, mb_mark, right)
+	generic_spreads: [dynamic]ct.Type_Id
+	defer if generic_spreads.allocator.procedure != nil {
+		delete(generic_spreads)
+	}
+	_merge_spread_props(c, mb_mark, nil, left, &generic_spreads)
+	_merge_spread_right_over_left(c, mb_mark, right, &generic_spreads)
 	member_builder_freeze(c, out_obj, mb_mark)
+	if len(generic_spreads) > 0 {
+		if obj_data := ct.store_object(&c.store, out_obj); obj_data != nil &&
+			(len(ct.object_props(&c.store, obj_data)) > 0 || len(ct.object_index_infos(&c.store, obj_data)) > 0) {
+			_, _ = append(&generic_spreads, out_obj)
+		}
+		inter, _ := ct.make_intersection(&c.store, generic_spreads[:])
+		return inter
+	}
 	return out_obj
 }
 
@@ -1355,6 +1364,7 @@ _merge_spread_right_over_left :: proc(
 	c: ^Checker,
 	mark: Member_Builder_Mark,
 	right: ct.Type_Id,
+	generic_spreads: ^[dynamic]ct.Type_Id = nil,
 ) {
 	rk := ct.store_kind(&c.store, right)
 	if rk == .Object {
@@ -1389,7 +1399,7 @@ _merge_spread_right_over_left :: proc(
 		return
 	}
 	if rk == .Intersection {
-		_merge_intersection_spread_props(c, mark, nil, right, false, nil)
+		_merge_intersection_spread_props(c, mark, nil, right, false, generic_spreads)
 	}
 }
 

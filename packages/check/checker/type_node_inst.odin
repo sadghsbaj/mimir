@@ -2129,7 +2129,7 @@ _flatten_boundary_mapper :: proc(
 	// Guard against nested eager boundary-flattening cascades (e.g. 14^k instantiation explosion
 	// on deeply parameterized state machines): bail cleanly so callers fall back to O(1) lazy
 	// `ct.combine_mappers`.
-	if c.flatten_mapper_depth >= 3 || c.instantiation_depth >= 12 {
+	if c.flatten_mapper_depth >= 2 || c.instantiation_depth >= 12 {
 		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, ct.TYPE_NONE, false, false, false
 	}
 	c.flatten_mapper_depth += 1
@@ -2465,7 +2465,7 @@ _remap_mapper_targets :: proc(
 	outer_mapper: ct.Mapper_Id,
 	depth: int = 0,
 ) -> (ct.Mapper_Id, bool, bool) {
-	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 || c.flatten_mapper_depth >= 3 || c.instantiation_depth >= 12 {
+	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 || c.flatten_mapper_depth >= 2 || c.instantiation_depth >= 12 {
 		return inner_mapper, false, false
 	}
 	if depth == 0 {

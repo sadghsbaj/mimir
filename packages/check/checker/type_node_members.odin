@@ -201,6 +201,21 @@ _validate_indexed_access_type :: proc(
 				is_type_assignable_to(c, idx_t, base_keys) {
 				return true
 			}
+			if ct.store_kind(&c.store, base_con) == .Mapped {
+				if bmd := ct.store_mapped(&c.store, base_con); bmd != nil && bmd.optional_mod != .Remove {
+					mb := get_mapped_base_constraint(c, base_con)
+					if mb == ct.TYPE_ANY || mb == ct.TYPE_NEVER {
+						return true
+					}
+					if mb != ct.TYPE_NONE && mb != ct.TYPE_ERROR && mb != ct.TYPE_UNKNOWN && mb != base_con {
+						mb_keys := eval_keyof_type(c, mb)
+						if mb_keys != ct.TYPE_NONE && mb_keys != ct.TYPE_ERROR && mb_keys != ct.TYPE_NEVER &&
+							is_type_assignable_to(c, idx_t, mb_keys) {
+							return true
+						}
+					}
+				}
+			}
 		}
 		// Key-remapped homomorphic mapped types (`keyof { [P in keyof T as Filter ? P : never]: V } <: keyof T`).
 		if _is_remapped_key_subset(c, idx_t, key_t, 0) {

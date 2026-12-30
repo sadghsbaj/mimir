@@ -1956,7 +1956,12 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int,
 	case .Conditional:
 		base_c := get_conditional_base_constraint(c, id)
 		if base_c != id && base_c != ct.TYPE_NONE {
-			res = base_c
+			if ct.store_kind(&c.store, base_c) == .Mapped {
+				next := _get_base_constraint_type_depth(c, base_c, depth + 1, &local_cutoff)
+				res = next if next != ct.TYPE_NONE else base_c
+			} else {
+				res = base_c
+			}
 		}
 	case .Mapped:
 		if resolved := resolve_mapped_type(c, id); resolved != id && resolved != ct.TYPE_NONE {

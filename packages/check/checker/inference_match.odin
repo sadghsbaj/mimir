@@ -3410,6 +3410,55 @@ _infer_from_signature :: proc(
 		delete(t_orig_tps, c.heap_alloc)
 	}
 
+	// Lexically shadow `t_orig_tps` against `state.infos`: a nested generic signature's own
+	// type parameters are lexically bound and cannot be outer call inference targets even when
+	// sharing a `Type_Id` via a recursive type alias.
+	Shadow_Info_Entry :: struct {
+		idx: int,
+		tp:  ct.Type_Id,
+	}
+	shadow_stack: [8]Shadow_Info_Entry = ---
+	shadow_len := 0
+	shadow_heap: [dynamic]Shadow_Info_Entry
+	shadow_use_heap := false
+	if t_orig_has_tps && len(state.infos) > 0 {
+		for &info, idx in state.infos {
+			if info.type_param != ct.TYPE_NONE && _id_in_slice(t_orig_tps, info.type_param) {
+				entry := Shadow_Info_Entry{idx = idx, tp = info.type_param}
+				info.type_param = ct.TYPE_NONE
+				if !shadow_use_heap {
+					if shadow_len < len(shadow_stack) {
+						shadow_stack[shadow_len] = entry
+						shadow_len += 1
+					} else {
+						hb, hb_err := make([dynamic]Shadow_Info_Entry, shadow_len, max(shadow_len * 2, 16), c.heap_alloc)
+						if hb_err == nil {
+							copy(hb[:], shadow_stack[:shadow_len])
+							shadow_heap = hb
+							shadow_use_heap = true
+							_, _ = append(&shadow_heap, entry)
+						}
+					}
+				} else {
+					_, _ = append(&shadow_heap, entry)
+				}
+			}
+		}
+	}
+	defer {
+		if shadow_use_heap {
+			for se in shadow_heap {
+				state.infos[se.idx].type_param = se.tp
+			}
+			delete(shadow_heap)
+		} else {
+			for i in 0 ..< shadow_len {
+				se := shadow_stack[i]
+				state.infos[se.idx].type_param = se.tp
+			}
+		}
+	}
+
 	// When a generic function (e.g. `identity: <T>(x: T) => T`) is passed as a callback to a
 	// non-generic target signature (e.g. `Array<number>.map<U>`'s `(value: number, ...) => U`),
 	// instantiate `s`'s type params from `t`'s params first so `s.return_type` yields `number` instead of raw `T`!
@@ -3443,7 +3492,9 @@ _infer_from_signature :: proc(
 				}
 			}
 		} else if len(s_orig_tps) == len(t_orig_tps) {
-			if align_m, am_err := ct.make_array_mapper(&c.store, s_orig_tps, t_orig_tps); am_err == nil && align_m != ct.MAPPER_ID_NONE {
+			if _type_slices_equal(s_orig_tps, t_orig_tps) {
+				s_aligned_to_t = true
+			} else if align_m, am_err := ct.make_array_mapper(&c.store, s_orig_tps, t_orig_tps); am_err == nil && align_m != ct.MAPPER_ID_NONE {
 				aligned_id := instantiate_signature(c, s_sig_id, align_m, true)
 				if aligned_s := ct.store_signature(&c.store, aligned_id); aligned_s != nil {
 					s = aligned_s^
@@ -3679,6 +3730,7 @@ _build_local_tparam_erase_mapper :: proc(c: ^Checker, tps: []ct.Type_Id) -> ct.M
 	defer if r_heap {
 		delete(reps, c.heap_alloc)
 	}
+	any_mapper := ct.MAPPER_ID_NONE
 	for tp, i in tps {
 		con := get_type_param_constraint(c, tp)
 		if con != ct.TYPE_NONE && con != tp {
@@ -3686,8 +3738,27 @@ _build_local_tparam_erase_mapper :: proc(c: ^Checker, tps: []ct.Type_Id) -> ct.M
 				pm, _ := ct.make_array_mapper(&c.store, tps[:i], reps[:i])
 				con = instantiate_type(c, con, pm)
 			}
+			// Break F-bounded self-referential constraints (e.g. `<S extends Array<S>>(x: S) => T`):
+			// replace remaining occurrences of `tps` inside `con` with `any` (matching `_erase_sig_to_base_constraints`).
 			if _type_mentions_any_tp_slice(c, con, tps) {
-				con = ct.TYPE_UNKNOWN
+				if any_mapper == ct.MAPPER_ID_NONE {
+					anys_stack: [8]ct.Type_Id = ---
+					anys, a_heap := _stack_or_heap_alloc(ct.Type_Id, anys_stack[:], len(tps), c.heap_alloc)
+					if len(anys) == len(tps) {
+						for j in 0 ..< len(anys) {
+							anys[j] = ct.TYPE_ANY
+						}
+						any_mapper, _ = ct.make_array_mapper(&c.store, tps, anys)
+					}
+					if a_heap {
+						delete(anys, c.heap_alloc)
+					}
+				}
+				if any_mapper != ct.MAPPER_ID_NONE {
+					con = instantiate_type(c, con, any_mapper)
+				} else {
+					con = ct.TYPE_UNKNOWN
+				}
 			}
 			reps[i] = con
 		} else {

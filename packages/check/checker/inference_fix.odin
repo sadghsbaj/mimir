@@ -2431,8 +2431,10 @@ could_contain_type_variables :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	state.overflow = false
 	res := _could_contain_type_vars_walk(c, id, &state, nil, nil, 0)
 	if res {
-		if h2 := ct.store_header(&c.store, id); h2 != nil {
-			h2.object_flags += {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+		if !state.overflow && !state.saw_unresolved {
+			if h2 := ct.store_header(&c.store, id); h2 != nil {
+				h2.object_flags += {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+			}
 		}
 		return true
 	}

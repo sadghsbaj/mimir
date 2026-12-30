@@ -1266,6 +1266,21 @@ eval_mapped_type :: proc(
 	if c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH || (md.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH) {
 		return mapped_id
 	}
+	if md.decl != binder.NODE_REF_NONE {
+		same_decl_count := 0
+		scan_n := min(c.mapped_eval_depth, len(c.mapped_eval_decls))
+		for i in 0 ..< scan_n {
+			if c.mapped_eval_decls[i] == md.decl {
+				same_decl_count += 1
+			}
+		}
+		if same_decl_count >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH {
+			return mapped_id
+		}
+	}
+	if c.mapped_eval_depth < len(c.mapped_eval_decls) {
+		c.mapped_eval_decls[c.mapped_eval_depth] = md.decl
+	}
 	c.mapped_eval_depth += 1
 	defer c.mapped_eval_depth -= 1
 
@@ -1791,6 +1806,9 @@ _eval_homomorphic_mapped_for_source :: proc(
 	if c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH || (data.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH) {
 		return ct.TYPE_ERROR
 	}
+	if c.mapped_eval_depth < len(c.mapped_eval_decls) {
+		c.mapped_eval_decls[c.mapped_eval_depth] = binder.NODE_REF_NONE
+	}
 	c.mapped_eval_depth += 1
 	defer c.mapped_eval_depth -= 1
 
@@ -1852,6 +1870,9 @@ _eval_homomorphic_mapped_for_source :: proc(
 _eval_homomorphic_mapped_tuple :: proc(c: ^Checker, data: ct.Mapped_Data, tuple_id: ct.Type_Id) -> ct.Type_Id {
 	if c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH || (data.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH) {
 		return ct.TYPE_ERROR
+	}
+	if c.mapped_eval_depth < len(c.mapped_eval_decls) {
+		c.mapped_eval_decls[c.mapped_eval_depth] = binder.NODE_REF_NONE
 	}
 	c.mapped_eval_depth += 1
 	defer c.mapped_eval_depth -= 1
