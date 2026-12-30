@@ -6,7 +6,7 @@
   "timestamp_utc": "2026-12-25T18:43:27Z",
   "host": {
     "host_id": "pi5-arm64",
-    "hostname": "raspiserver",
+    "hostname": "pi5",
     "os": "linux",
     "arch": "arm64",
     "cpu_model": "Cortex-A76",

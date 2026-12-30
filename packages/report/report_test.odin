@@ -108,7 +108,7 @@ test_slugify_title :: proc(t: ^testing.T) {
 @(test)
 test_validators :: proc(t: ^testing.T) {
 	// GitHub repo validator
-	testing.expect(t, validate_github_repo("colin/mimir"), "valid repo")
+	testing.expect(t, validate_github_repo("acme/mimir"), "valid repo")
 	testing.expect(t, validate_github_repo("my-org_1/mimir.js"), "valid repo with dot/underscore/hyphen")
 	testing.expect(t, !validate_github_repo(""), "empty repo rejected")
 	testing.expect(t, !validate_github_repo("noslash"), "missing slash rejected")
@@ -1211,7 +1211,7 @@ test_redteam_gh_edit_missing_label_without_word_label :: proc(t: ^testing.T) {
 	testing.expect(
 		t,
 		_is_missing_label_error(
-			"failed to update https://github.com/sadghsbaj/mimir/issues/1: 'status:verified' not found",
+			"failed to update https://github.com/acme/mimir/issues/1: 'status:verified' not found",
 			expected[:],
 			alloc,
 		),
@@ -1230,7 +1230,7 @@ test_redteam_gh_edit_missing_label_without_word_label :: proc(t: ^testing.T) {
 	testing.expect(
 		t,
 		!_is_missing_label_error(
-			"failed to update https://github.com/sadghsbaj/mimir/issues/1: issue not found",
+			"failed to update https://github.com/acme/mimir/issues/1: issue not found",
 			expected[:],
 			alloc,
 		),
@@ -1240,12 +1240,12 @@ test_redteam_gh_edit_missing_label_without_word_label :: proc(t: ^testing.T) {
 	// End-to-end backend_verify retry on exact live gh issue edit stderr!
 	st := Mock_Gh_State{
 		labels_view_json       = `{"state":"OPEN","labels":[{"name":"mimir-report"},{"name":"status:fixed"}]}`,
-		fail_first_edit_stderr = "failed to update https://github.com/sadghsbaj/mimir/issues/1: 'status:verified' not found",
+		fail_first_edit_stderr = "failed to update https://github.com/acme/mimir/issues/1: 'status:verified' not found",
 		alloc                  = alloc,
 	}
 	defer mock_gh_state_destroy(&st)
 	runner := Gh_Runner{exec = mock_gh_exec, user_data = &st, gh_bin = "gh"}
-	cfg := User_Config{backend = .Github, github_repo = "sadghsbaj/mimir", label = "mimir-report"}
+	cfg := User_Config{backend = .Github, github_repo = "acme/mimir", label = "mimir-report"}
 	env := Env_Info{mimir_version = MIMIR_VERSION, now_rfc3339 = "2026-12-25T15:00:00Z"}
 
 	verr := backend_verify(&cfg, "1", "live gh retry", true, 0, &env, alloc, &runner)

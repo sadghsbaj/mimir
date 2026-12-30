@@ -3558,7 +3558,7 @@ test_rt1_await_member_mutation_class_this_scope_and_negated_logical_dedup :: pro
 	alloc := context.allocator
 	rules := lint_core.default_rule_config()
 
-	// 1. Mutable object property re-checked after `await` must NOT FP (`tischtennis` partner.ts),
+	// 1. Mutable object property re-checked after `await` must NOT FP (regression check),
 	//    while a genuinely non-nullable property after `await` STILL flags X15004!
 	await_src := `
 interface Group { parent: Group | null; required: { x: number }; }
